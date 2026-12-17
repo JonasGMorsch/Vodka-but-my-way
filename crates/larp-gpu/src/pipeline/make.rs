@@ -2309,6 +2309,7 @@ pub fn wait_until_all_made() {
     super::shed_dxil();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
+    let _ = super::RENDER_PHASES_BUILT.set(std::time::Instant::now());
     tracing::info!(
         queued_at_its_start = waiting,
         ms = held_ms,
@@ -2642,6 +2643,7 @@ fn progress(baseline: ProgressCounts) {
                     end_startup();
                     sync_driver_compiler_priority(false);
                     super::blobs::startup_drained();
+                    let _ = super::STARTUP_DRAINED.set(Instant::now());
                     tracing::info!(
                         made,
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
