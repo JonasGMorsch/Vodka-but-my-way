@@ -26,6 +26,12 @@ use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// When the title's render phases were first built (the end of the launch's pipeline compile);
+/// `LARP_AUTO_ENTER` in the input layer presses A once after it.
+pub static RENDER_PHASES_BUILT: OnceLock<std::time::Instant> = OnceLock::new();
+/// When the launch's startup pipeline queue drained (warm cache: the menu then waits for the press).
+pub static STARTUP_DRAINED: OnceLock<std::time::Instant> = OnceLock::new();
+
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
