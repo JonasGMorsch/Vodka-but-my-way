@@ -22716,6 +22716,7 @@ impl Host {
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
                 if xefg {
+                    crate::xefg::order_after(&self.queues[crate::queues::GRAPHICS]);
                     crate::xefg::before_present();
                 }
                 let (base, flags) = present_params();
@@ -22839,11 +22840,17 @@ impl Host {
                     }
                 });
             }
+            let compute = crate::xefg::queue_for(&self.device, &self.queues[crate::queues::COMPUTE]);
+            let shared = compute.is_some();
+            let queue = compute.unwrap_or(&self.queues[crate::queues::GRAPHICS]);
             let swap_chain = if let Some(intel) =
-                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+                crate::xefg::swap_chain(&factory, &self.device, queue, hwnd, &desc)
             {
                 intel
             } else {
+                if shared {
+                    crate::xefg::compute_off();
+                }
                 factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?
