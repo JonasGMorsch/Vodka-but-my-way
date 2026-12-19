@@ -22685,6 +22685,9 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            if xefg {
+                crate::xefg::order_graphics_before(&self.queues[crate::queues::GRAPHICS]);
+            }
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -22736,7 +22739,7 @@ impl Host {
                     drain_flips(&p.swap_chain, held);
                 }
                 if xefg {
-                    crate::xefg::order_graphics_after(&self.queues[crate::queues::GRAPHICS]);
+                    crate::xefg::interpolation_done();
                     crate::xefg::after_present();
                 }
                 if flown != 0 {
