@@ -251,26 +251,47 @@ fn names_version(name: &str, asked: &str) -> bool {
     })
 }
 
-/// The provider `LARP_FSR_VERSION` pins, if it names one the runtime
-/// offers on this device: (id, name). Asked once.
+/// Which provider version to ask for: an explicit `LARP_FSR_VERSION` wins
+/// (`default`/`newest` asks for the runtime's newest); otherwise on RDNA 2
+/// the 3.1 provider is preferred (measured on RX 6800: 3.1.6 takes 0.94 ms
+/// in the upscale zone against 2.24 ms for the runtime's default 4.1.2).
+fn version_choice(explicit: Option<&str>, rdna2: bool) -> Option<String> {
+    let explicit = explicit.map(str::trim).filter(|v| !v.is_empty());
+    match explicit {
+        Some(v) if v.eq_ignore_ascii_case("default") || v.eq_ignore_ascii_case("newest") => None,
+        Some(v) => Some(v.to_owned()),
+        None if rdna2 => Some("3.1".to_owned()),
+        None => None,
+    }
+}
+
+/// The provider pinned by `LARP_FSR_VERSION` or the RDNA 2 default, if the
+/// runtime offers it on this device: (id, name). Asked once.
 fn pinned_version() -> Option<(u64, String)> {
     static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
     PINNED
         .get_or_init(|| {
-            let asked = std::env::var(PIN_SWITCH).unwrap_or_default();
-            let asked = asked.trim();
-            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
-                return None;
-            }
+            let explicit = std::env::var(PIN_SWITCH).ok();
+            let from_switch = explicit
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default") && !v.eq_ignore_ascii_case("newest"));
+            let asked = version_choice(explicit.as_deref(), larp_shader::emit::host_is_rdna2())?;
             let offered = ffx::versions(ffx::CREATE_UPSCALE);
-            let found = offered.iter().find(|(_, name)| names_version(name, asked)).cloned();
+            let found = offered.iter().find(|(_, name)| names_version(name, &asked)).cloned();
             match &found {
-                Some((_, name)) => tracing::info!(asked, version = %name, "FSR: the upscaler's version pinned by {PIN_SWITCH}"),
-                None => tracing::warn!(
-                    asked,
+                Some((_, name)) => tracing::info!(
+                    asked = %asked,
+                    version = %name,
+                    source = if from_switch { PIN_SWITCH } else { "RDNA 2 default" },
+                    "FSR: the upscaler's provider selected"
+                ),
+                None if from_switch => tracing::warn!(
+                    asked = %asked,
                     offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
                     "FSR: {PIN_SWITCH} names no version the runtime offers on this device; the newest is made"
                 ),
+                None => {}
             }
             found
         })
@@ -646,7 +667,18 @@ mod dispatch_tests {
 
 #[cfg(test)]
 mod provider_tests {
-    use super::names_version;
+    use super::{names_version, version_choice};
+
+    #[test]
+    fn provider_choice_prefers_3_1_on_rdna2_unless_overridden() {
+        assert_eq!(version_choice(None, true).as_deref(), Some("3.1"));
+        assert_eq!(version_choice(None, false), None);
+        assert_eq!(version_choice(Some(""), true).as_deref(), Some("3.1"));
+        assert_eq!(version_choice(Some(" default "), true), None);
+        assert_eq!(version_choice(Some("newest"), true), None);
+        assert_eq!(version_choice(Some(" 4.1 "), true).as_deref(), Some("4.1"));
+        assert_eq!(version_choice(Some("2.3"), false).as_deref(), Some("2.3"));
+    }
 
     #[test]
     fn pinned_version_matches_whole_numbers() {
