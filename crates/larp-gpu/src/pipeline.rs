@@ -2184,7 +2184,14 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
-    let stripped = !without && crate::shader_cache::postfx_strips(container).any();
+    let strips = crate::shader_cache::postfx_strips(container);
+    let stripped = !without && strips.any();
+    // A program whose screen effect is left out can still have a cheap
+    // stripped replacement (for example the 4K DoF composite, a discard when
+    // depth_of_field is off): prefer it over the full translated program.
+    if stripped && strips.dof && crate::shader_replace::apply_stripped(hash, stage, host).is_some() {
+        return Ok(true);
+    }
     if stripped && crate::shader_replace::has(hash, stage) {
         tracing::info!(
             stage,
