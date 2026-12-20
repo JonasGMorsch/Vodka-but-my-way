@@ -723,7 +723,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/postfx.rs", "tls", "STRIPS", ThreadScope),
     (
         "emit/shader/nonuniform.rs",
-        "for_index",
+        "policy",
         "POLICY",
         EnvCache("LARP_HEAP_NONUNIFORM"),
     ),
