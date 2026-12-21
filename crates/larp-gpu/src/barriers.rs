@@ -1635,6 +1635,58 @@ pub(crate) fn fed_snapshots<'a>(
     record_buffers_on(list, &after);
 }
 
+/// Before the fed-snapshot gather dispatches: slabs the dispatches write move
+/// from COPY_DEST (the zeroing/copy work before them) to UNORDERED_ACCESS;
+/// slabs only copied into move straight to shader reads.
+pub(crate) fn fed_snapshot_compute_before(
+    list: &ID3D12GraphicsCommandList7,
+    compute: bool,
+    dispatched: &[&ID3D12Resource],
+    copied_only: &[&ID3D12Resource],
+) {
+    use windows::core::Interface;
+    let mut barriers: smallvec::SmallVec<[Buffer; 8]> = smallvec::SmallVec::new();
+    for resource in dispatched {
+        barriers.push(Buffer {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        });
+    }
+    for resource in copied_only {
+        barriers.push(card_destination(compute, resource.as_raw()));
+    }
+    if !barriers.is_empty() {
+        record_buffers_on(list, &barriers);
+    }
+}
+
+/// After the gather dispatches: slabs written by them move from
+/// UNORDERED_ACCESS to shader reads.
+pub(crate) fn fed_snapshot_compute_after(
+    list: &ID3D12GraphicsCommandList7,
+    compute: bool,
+    dispatched: &[&ID3D12Resource],
+) {
+    use windows::core::Interface;
+    let read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let barriers: smallvec::SmallVec<[Buffer; 8]> = dispatched
+        .iter()
+        .map(|resource| Buffer {
+            sync: [SYNC_COMPUTE_SHADING, read_sync],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        })
+        .collect();
+    if !barriers.is_empty() {
+        record_buffers_on(list, &barriers);
+    }
+}
+
 /// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
 /// private `card_constants` slab (`HostList::card_constants_at` /
 /// `HostList::card_srv_padded`).

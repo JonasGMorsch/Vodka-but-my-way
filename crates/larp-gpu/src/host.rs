@@ -398,12 +398,10 @@ pub(crate) enum CopyClass {
     Taken = 2,
     /// Pieces' bytes (`crate::pieces`, [`Host::pieces_send`]).
     Pieces = 3,
-    /// Fed frame-heap CBV snapshots (`prelude_card_snapshot`).
-    Snapshots = 4,
 }
 
 /// How many [`CopyClass`]es there are.
-const COPY_CLASSES: usize = 5;
+const COPY_CLASSES: usize = 4;
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
@@ -2033,19 +2031,12 @@ pub(crate) fn copy_line(frames: f64) {
         return;
     }
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
-    let [h, o, t, w, sn] = [
-        CopyClass::Heap,
-        CopyClass::Object,
-        CopyClass::Taken,
-        CopyClass::Pieces,
-        CopyClass::Snapshots,
-    ]
-    .map(class);
+    let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
     say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of fed snapshots {:.1} ({:.2}); {:.1} lists, \
-         of them {:.1} for submissions with no call of their own to take them, {:.1} fence signals; host submissions \
-         put behind it {:.1}, of them {:.1} it had not reached",
+         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, of them {:.1} for submissions \
+         with no call of their own to take them, {:.1} fence signals; host submissions put behind it {:.1}, of them \
+         {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -2054,8 +2045,6 @@ pub(crate) fn copy_line(frames: f64) {
         t.1,
         w.0,
         w.1,
-        sn.0,
-        sn.1,
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_LIST_ALONE_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
@@ -6758,7 +6747,7 @@ struct FedSnapshot {
 }
 
 impl FedSnapshots {
-    fn record(&self, list: &ID3D12GraphicsCommandList7) {
+    fn record(&self, list: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, allow_dispatch: bool) {
         {
             use std::sync::atomic::Ordering::Relaxed;
             FED_SNAP_STATS[SNAP_BATCHES].fetch_add(1, Relaxed);
@@ -6774,71 +6763,142 @@ impl FedSnapshots {
                 }
             }
         }
-        crate::barriers::fed_snapshots(list, self.sources.iter().map(|s| &s.buffer), &self.destinations, || {
-            for copy in &self.copies {
-                let dst = &self.destinations[copy.slab_idx as usize];
-                let at = u64::from(copy.dst_offset);
-                let len = u64::from(copy.copy_len);
+        // SAFETY: plain query of a live open command list.
+        let compute = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        // Copies that read zeros (whole-slab zeroing and any pad copy) and
+        // payload copies, split out for the gather.
+        let mut zero_ops: Vec<(u32, u64, u32)> = Vec::new();
+        let mut payloads: Vec<(u32, u64, u32, u64, u32)> = Vec::new();
+        for copy in &self.copies {
+            if copy.copy_len != 0 {
+                payloads.push((copy.slab_idx, u64::from(copy.dst_offset), copy.src_idx, copy.src_offset, copy.copy_len));
+            }
+            if copy.pad_len != 0 {
+                zero_ops.push((
+                    copy.slab_idx,
+                    u64::from(copy.dst_offset) + u64::from(copy.copy_len),
+                    copy.pad_len,
+                ));
+            }
+        }
+        let host = host();
+        let mut gathered = false;
+        if allow_dispatch
+            && !payloads.is_empty()
+            && let Some(host) = host
+            && let Some(gather) = SnapGather::get(host)
+        {
+            let mut entries: Vec<ScatterEntry> = Vec::with_capacity(payloads.len());
+            let mut groups: Vec<(u32, u32, u32, u32)> = Vec::new();
+            let mut fallback: Vec<(u32, u64, u32, u64, u32)> = Vec::new();
+            for &(slab, at, src, src_off, len) in &payloads {
+                // ByteAddressBuffer accesses need 4-byte alignment and the
+                // shader addresses bytes in a u32.
+                if src_off % 4 == 0
+                    && at % 4 == 0
+                    && len % 4 == 0
+                    && src_off + u64::from(len) <= u64::from(u32::MAX)
+                    && at + u64::from(len) <= u64::from(u32::MAX)
+                {
+                    if let Some(group) = groups.iter_mut().find(|g| g.0 == slab && g.1 == src) {
+                        group.3 += 1;
+                    } else {
+                        groups.push((slab, src, entries.len() as u32, 1));
+                    }
+                    entries.push(ScatterEntry {
+                        src_off: src_off as u32,
+                        dst_off: at as u32,
+                        len_dw: len / 4,
+                        _pad: 0,
+                    });
+                } else {
+                    fallback.push((slab, at, src, src_off, len));
+                }
+            }
+            if !entries.is_empty()
+                && let Some((entries_va, data)) =
+                    gather.entries(host, started(), entries.len() * std::mem::size_of::<ScatterEntry>())
+            {
+                // SAFETY: `entries` lives for the copy; the mapped upload
+                // buffer is held until this submission finishes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>(), entries.len());
+                }
+                let zeros = self.zeros.expect("validated zero source");
                 // SAFETY: prelude_card_snapshot checked both ranges and the
                 // static zero source. Slots are disjoint. The list retains
                 // both slabs and source shadows until the flight lands.
                 unsafe {
-                    if len != 0 {
-                        let src = &self.sources[copy.src_idx as usize].buffer;
-                        list.CopyBufferRegion(dst, at, src, copy.src_offset, len);
+                    for &(slab, at, len) in &zero_ops {
+                        list.CopyBufferRegion(&self.destinations[slab as usize], at, zeros, 0, u64::from(len));
                     }
-                    if copy.pad_len != 0 {
-                        let zeros = self.zeros.expect("validated zero source");
-                        list.CopyBufferRegion(dst, at + len, zeros, 0, u64::from(copy.pad_len));
+                    for &(slab, at, src, src_off, len) in &fallback {
+                        list.CopyBufferRegion(
+                            &self.destinations[slab as usize],
+                            at,
+                            &self.sources[src as usize].buffer,
+                            src_off,
+                            u64::from(len),
+                        );
                     }
                 }
-            }
-        });
-    }
-}
-
-/// Records every fed frame-heap CBV snapshot copy of a submission on the copy
-/// queue ([`CopyBatch`]): the sources are fed-heap shadow buffers the copy
-/// queue fills, so the same queue's order puts those writes before these
-/// copies; the host queues then wait once on the copy queue's fence
-/// ([`Host::behind_copies`]). Returns whether any copy was recorded.
-fn record_fed_snapshots(host: &Host, batch: &mut CopyBatch, batches: &[FedSnapshots]) -> bool {
-    let mut copies: Vec<CopyUp<&ID3D12Resource>> = Vec::new();
-    let mut sent = false;
-    for snapshots in batches {
-        copies.clear();
-        for copy in &snapshots.copies {
-            let dst = &snapshots.destinations[copy.slab_idx as usize];
-            let at = u64::from(copy.dst_offset);
-            if copy.copy_len != 0 {
-                let src = &snapshots.sources[copy.src_idx as usize].buffer;
-                copies.push(CopyUp {
-                    class: CopyClass::Snapshots,
-                    to: dst,
-                    from: src,
-                    offset: copy.src_offset,
-                    at,
-                    len: u64::from(copy.copy_len),
-                });
-            }
-            if copy.pad_len != 0 {
-                let zeros = snapshots.zeros.expect("padded fed CBV snapshot has its zeros source");
-                copies.push(CopyUp {
-                    class: CopyClass::Snapshots,
-                    to: dst,
-                    from: zeros,
-                    offset: 0,
-                    at: at + u64::from(copy.copy_len),
-                    len: u64::from(copy.pad_len),
-                });
+                let mut dispatched_idx: Vec<usize> = groups.iter().map(|g| g.0 as usize).collect();
+                dispatched_idx.sort_unstable();
+                dispatched_idx.dedup();
+                let copied_only_idx: Vec<usize> = (0..self.destinations.len())
+                    .filter(|i| !dispatched_idx.contains(i))
+                    .collect();
+                let dispatched: Vec<&ID3D12Resource> =
+                    dispatched_idx.iter().map(|&i| &self.destinations[i]).collect();
+                let copied_only: Vec<&ID3D12Resource> =
+                    copied_only_idx.iter().map(|&i| &self.destinations[i]).collect();
+                crate::barriers::fed_snapshot_compute_before(list7, compute, &dispatched, &copied_only);
+                // SAFETY: open list, live root signature/PSO and buffers held
+                // by this submission; entry table is mapped and uploaded.
+                unsafe {
+                    list.SetComputeRootSignature(&gather.root);
+                    list.SetPipelineState(&gather.pso);
+                    list.SetComputeRootShaderResourceView(1, entries_va);
+                    for &(slab, src, base, count) in &groups {
+                        let source = &self.sources[src as usize].buffer;
+                        let destination = &self.destinations[slab as usize];
+                        list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(3, destination.GetGPUVirtualAddress());
+                        let mut done = 0u32;
+                        while done < count {
+                            let chunk = (count - done).min(65_535);
+                            let constants = [base + done, base + count];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(chunk, 1, 1);
+                            done += chunk;
+                        }
+                    }
+                }
+                crate::barriers::fed_snapshot_compute_after(list7, compute, &dispatched);
+                gathered = true;
             }
         }
-        if !copies.is_empty() {
-            batch.record(host, &copies, false);
-            sent = true;
+        if !gathered {
+            let zeros = self.zeros.expect("validated zero source");
+            crate::barriers::fed_snapshots(list7, std::iter::empty(), &self.destinations, || {
+                // SAFETY: as above; every slab is written before its release.
+                unsafe {
+                    for &(slab, at, len) in &zero_ops {
+                        list.CopyBufferRegion(&self.destinations[slab as usize], at, zeros, 0, u64::from(len));
+                    }
+                    for &(slab, at, src, src_off, len) in &payloads {
+                        list.CopyBufferRegion(
+                            &self.destinations[slab as usize],
+                            at,
+                            &self.sources[src as usize].buffer,
+                            src_off,
+                            u64::from(len),
+                        );
+                    }
+                }
+            });
         }
     }
-    sent
 }
 
 impl Recording {
@@ -8936,6 +8996,106 @@ impl Drop for IdleScatter {
     fn drop(&mut self) {
         let bytes = self.0.iter().fold(0u64, |sum, b| sum.saturating_add(b.cap_bytes));
         release_later(std::mem::take(&mut self.0), bytes);
+    }
+}
+
+/// A compute gather for fed frame-heap CBV snapshot copies: one dispatch per
+/// destination slab/source shadow group replaces dozens to hundreds of
+/// CopyBufferRegion calls in the prelude list. Same shader and root layout as
+/// [`HeapScatter`], kept separate so its buffers and failures stay its own.
+struct SnapGather {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    bufs: Mutex<Vec<SnapEntryBuf>>,
+}
+
+struct SnapEntryBuf {
+    until: u64,
+    _buffer: ID3D12Resource,
+    gpu_va: u64,
+    data: usize,
+    cap_bytes: usize,
+}
+
+static SNAP_GATHER: OnceLock<Option<SnapGather>> = OnceLock::new();
+
+impl SnapGather {
+    fn get(host: &Host) -> Option<&'static SnapGather> {
+        SNAP_GATHER
+            .get_or_init(|| {
+                let made = (|| -> windows::core::Result<Self> {
+                    use windows::core::s;
+                    let bytes = compile(HEAP_SCATTER_HLSL, s!("main"), s!("cs_5_1"))?;
+                    let root = root_signature_from_params(
+                        &host.device,
+                        &[
+                            root_param_constants(0, 2),
+                            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                        ],
+                    )?;
+                    // SAFETY: compiled bytecode and root signature live through the call.
+                    unsafe {
+                        let pso: ID3D12PipelineState =
+                            host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                                pRootSignature: std::mem::transmute_copy(&root),
+                                CS: D3D12_SHADER_BYTECODE {
+                                    pShaderBytecode: bytes.as_ptr().cast(),
+                                    BytecodeLength: bytes.len(),
+                                },
+                                ..Default::default()
+                            })?;
+                        Ok(Self {
+                            root,
+                            pso,
+                            bufs: Mutex::new(Vec::new()),
+                        })
+                    }
+                })();
+                match made {
+                    Ok(g) => {
+                        tracing::info!("fed snapshot gather: compute shader ready");
+                        Some(g)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "fed snapshot gather: unavailable, using copy prelude");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// A mapped upload buffer for this submission's entry table, kept until
+    /// the submission finishes. Returns `(gpu_va, data)`.
+    fn entries(&self, host: &Host, number: u64, need_bytes: usize) -> Option<(u64, *mut u8)> {
+        let finished = FINISHED.load(Ordering::Acquire);
+        let mut gone = Vec::new();
+        {
+            let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = bufs.iter_mut().find(|b| b.until <= finished && b.cap_bytes >= need_bytes) {
+                buf.until = number;
+                return Some((buf.gpu_va, buf.data as *mut u8));
+            }
+            if bufs.len() >= 8 {
+                gone.extend(bufs.extract_if(.., |b| b.until <= finished && b.cap_bytes < need_bytes));
+            }
+        }
+        drop(gone);
+        let cap = need_bytes.max(64 * 1024).next_multiple_of(64 * 1024);
+        let (buffer, data) = host.upload_buffer(Pool::Upload, cap as u64)?;
+        // SAFETY: a live upload buffer.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+        bufs.push(SnapEntryBuf {
+            until: number,
+            _buffer: buffer,
+            gpu_va,
+            data: data as usize,
+            cap_bytes: cap,
+        });
+        Some((gpu_va, data))
     }
 }
 
@@ -13624,7 +13784,7 @@ impl Host {
                     crate::barriers::record_batches(list7, &batches);
                 }
                 PreludeWork::FedSnapshots(batch) => {
-                    batch.record(list7.expect("barrier interface for fed snapshots"));
+                    batch.record(list, list7.expect("barrier interface for fed snapshots"), title.is_none());
                 }
                 PreludeWork::Fills(fills) => {
                     // Adjacent fills use separate scratch allocations. Order
@@ -17147,7 +17307,6 @@ impl Host {
             static SUBMIT_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
             static SUBMIT_LISTS: std::cell::RefCell<Vec<Option<ID3D12CommandList>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_PRELUDE: std::cell::RefCell<Vec<PreludeWork<CardFill>>> = const { std::cell::RefCell::new(Vec::new()) };
-            static SUBMIT_SNAPS: std::cell::RefCell<Vec<FedSnapshots>> = std::cell::RefCell::new(Vec::new());
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_RANGES: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -17161,12 +17320,6 @@ impl Host {
         let mut batch = SUBMIT_BATCH.take();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
-        let mut snap_batches = SUBMIT_SNAPS.take();
-        snap_batches.clear();
-        // Where the copy queue is a hardware queue of its own, fed snapshot
-        // copies go there instead of into graphics prelude lists; where it
-        // shares the graphics queue they stay in the prelude as before.
-        let snapshots_on_copies = crate::vendor::policy().copy_queue_parallel;
         let mut title_tail: Option<&HostList> = None;
         let fold_barriers = !own && !dred_on();
         #[cfg(feature = "diagnostics")]
@@ -17319,23 +17472,16 @@ impl Host {
             let repeat = list.repeat();
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
-            // Where the copy queue runs beside the graphics queue, fed
-            // frame-heap CBV snapshots are copied there once every fed-heap
-            // write of the submission is queued, not as a graphics prelude
-            // list (20 tiny lists and ~5000 copies a frame).
+            // Flush the batch here even if its draw was culled. A folded
+            // barrier-only list must not carry it into the next group.
             let snapshots = list.take_fed_snapshots(&mut noted);
             let has_snapshots = snapshots.is_some();
             if let Some(batch) = snapshots {
-                if snapshots_on_copies {
-                    snap_batches.push(batch);
-                } else {
-                    prelude.push(PreludeWork::FedSnapshots(batch));
-                }
+                prelude.push(PreludeWork::FedSnapshots(batch));
             }
-            let prelude_snapshots = has_snapshots && !snapshots_on_copies;
             let released = list.released();
             let write_mark = late && list.ends_at_write();
-            let folded = list.fold_barriers(fold_barriers && !released && !prelude_snapshots, unique, || {
+            let folded = list.fold_barriers(fold_barriers && !released && !has_snapshots, unique, || {
                 can_fold_here(title_tail.is_some(), !prelude.is_empty(), write_mark, || {
                     let next = runs.get(i + 1)?;
                     if next.released() {
@@ -17353,7 +17499,7 @@ impl Host {
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let separate = false;
-            let standalone = if send_title_list || prelude_snapshots || write_mark || separate {
+            let standalone = if send_title_list || has_snapshots || write_mark || separate {
                 let tail = title_tail.take();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
                 if let Some(title) = tail {
@@ -17512,14 +17658,6 @@ impl Host {
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
         }
-        let snapshots_sent = if snap_batches.is_empty() {
-            false
-        } else {
-            record_fed_snapshots(self, &mut copy_batch, &snap_batches)
-        };
-        debug_assert!(!snapshots_sent || snapshots_on_copies);
-        snap_batches.clear();
-        SUBMIT_SNAPS.set(snap_batches);
         copy_batch.flush(self, this_submission);
         // The last drain is taken: the uploads recorded for this call go to
         // the front of its helper lists.
@@ -17550,12 +17688,6 @@ impl Host {
         let card = self.card_before(
             &mut submitted, queue, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut(),
         );
-        if snapshots_sent {
-            // The lists read the snapshot slabs: the queue waits for the copy
-            // queue's fence, which covers the fed-heap writes and the snapshot
-            // copies queued behind them.
-            self.behind_copies(queue);
-        }
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -19547,8 +19679,8 @@ impl HostList {
             return None;
         }
         let host = host()?;
+        let zero_src = crate::ownedslab::zero_source()?;
         let pad_len = need - copy_len;
-        let zeros = if pad_len != 0 { Some(zeros_copy_source(host)?) } else { None };
         let room = need.next_multiple_of(256);
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, copy_len as u32, pad_len as u32);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_FILLS);
@@ -19564,9 +19696,21 @@ impl HostList {
                     return Ok(gpu);
                 }
                 if let Some((buffer, size, base)) = fresh.take() {
+                    let slab_idx = c.slabs.len() as u32;
                     c.slabs.push((buffer, size));
                     c.base = base;
                     c.used = 0;
+                    // One copy from the zero source covers every pad tail in
+                    // this slab; slots are disjoint and written once.
+                    c.pending.zeros = Some(zero_src);
+                    c.pending.copies.push(FedSnapshot {
+                        src_offset: 0,
+                        slab_idx,
+                        dst_offset: 0,
+                        src_idx: 0,
+                        copy_len: 0,
+                        pad_len: size as u32,
+                    });
                 }
                 if c.slabs.last().is_none_or(|(_, cap)| c.used + room > *cap) {
                     return Err(if c.slabs.is_empty() && room <= CARD_CONST_FIRST { CARD_CONST_FIRST } else { CARD_CONST_FULL });
@@ -19580,16 +19724,14 @@ impl HostList {
                         pending.sources.len() - 1
                     })
                 };
-                if zeros.is_some() {
-                    pending.zeros = zeros;
-                }
+                pending.zeros = Some(zero_src);
                 pending.copies.push(FedSnapshot {
                     src_offset,
                     slab_idx: (c.slabs.len() - 1) as u32,
                     dst_offset: c.used as u32,
                     src_idx: src_idx as u32,
                     copy_len: copy_len as u32,
-                    pad_len: pad_len as u32,
+                    pad_len: 0,
                 });
                 let gpu = c.base + c.used;
                 c.used += room;
