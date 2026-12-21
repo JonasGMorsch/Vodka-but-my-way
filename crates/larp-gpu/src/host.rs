@@ -455,6 +455,20 @@ enum HeapDrain {
 /// in which the copy engine moves more than 1 MiB.
 const EARLY_COPY_BYTES: u64 = 2 << 20;
 
+/// `LARP_EARLY_COPY_KB`: the pending bytes that make a copy batch worth
+/// sending during preparation (default 2048 KiB).
+fn early_copy_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_EARLY_COPY_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|kb| kb.saturating_mul(1024))
+            .filter(|&b| b != 0)
+            .unwrap_or(EARLY_COPY_BYTES)
+    })
+}
+
 impl<L> CopyBatch<L> {
     fn new() -> Self {
         Self {
@@ -495,7 +509,7 @@ impl<L> CopyBatch<L> {
     }
 
     fn flush_early(&self) -> bool {
-        self.pending_bytes() >= EARLY_COPY_BYTES
+        self.pending_bytes() >= early_copy_bytes()
     }
 
     fn contains(&self, class: CopyClass) -> bool {
@@ -13730,6 +13744,8 @@ impl Host {
         if prelude.is_empty() {
             return false;
         }
+        let _pref_prof = crate::prefprof::T::new(crate::prefprof::SUB_FLUSH_PRELUDE);
+        crate::prefprof::add(crate::prefprof::SUB_FLUSH_PRELUDE_CALLS, 1);
         if let Some(title) = tail {
             let name = if matches!(prelude.as_slice(), [PreludeWork::TitleBarriers(_)]) {
                 "layer: title's barriers"
@@ -13778,15 +13794,21 @@ impl Host {
                 crate::cardzones::layer(list, false, name);
             }
             match work {
-                PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
+                PreludeWork::Sync => {
+                    let _t = crate::prefprof::T::new(crate::prefprof::PREL_BAR);
+                    crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait"));
+                }
                 PreludeWork::TitleBarriers(batches) => {
+                    let _t = crate::prefprof::T::new(crate::prefprof::PREL_BAR);
                     let list7 = list7.expect("barrier interface for title barriers");
                     crate::barriers::record_batches(list7, &batches);
                 }
                 PreludeWork::FedSnapshots(batch) => {
+                    let _t = crate::prefprof::T::new(crate::prefprof::PREL_FED);
                     batch.record(list, list7.expect("barrier interface for fed snapshots"), title.is_none());
                 }
                 PreludeWork::Fills(fills) => {
+                    let _t = crate::prefprof::T::new(crate::prefprof::PREL_FILLS);
                     // Adjacent fills use separate scratch allocations. Order
                     // their sources once and transition each scratch buffer
                     // once, after all its copies.
@@ -13987,6 +14009,7 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let _drv = crate::prefprof::T::new(crate::prefprof::OBJ_DRIVER);
                     list.Close()?;
                     if let Some(batch) = coalesce {
                         batch.push(list.cast()?);
@@ -14026,7 +14049,14 @@ impl Host {
         batch: &mut CopyBatch,
         drain: HeapDrain,
     ) {
+        let early = matches!(drain, HeapDrain::Early);
+        let heap_send_at = crate::prefprof::on().then(std::time::Instant::now);
         crate::heapfeed::send(number, |copies| {
+            let _copy_prof = crate::prefprof::T::new(crate::prefprof::HEAP_COPY_RECORD);
+            if crate::prefprof::on() {
+                crate::prefprof::add(crate::prefprof::HEAP_SEND_COPIES, copies.len() as u64);
+                crate::prefprof::add(crate::prefprof::HEAP_SEND_BYTES, copies.iter().map(|c| c.len).sum::<u64>());
+            }
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut(), &mut submitted.scatter) {
                 return;
             }
@@ -14065,10 +14095,18 @@ impl Host {
             batch.record(self, copies, false);
             // The final drain still checks earlier writes, but the list
             // is flushed immediately afterward.
-            if matches!(drain, HeapDrain::Early) {
+            if early {
                 batch.heap.add(copies.len(), upload);
             }
         });
+        if let Some(at) = heap_send_at {
+            let us = at.elapsed().as_micros() as u64;
+            crate::prefprof::add(crate::prefprof::HEAP_SEND_TOTAL, us);
+            crate::prefprof::add(
+                if early { crate::prefprof::HEAP_SEND_EARLY } else { crate::prefprof::HEAP_SEND_FINAL },
+                us,
+            );
+        }
     }
 
     /// Keeps the surviving, disjoint bytes from the normal copy plan and
@@ -14603,10 +14641,18 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        let mips_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS);
         self.mips_send(number, coalesce.as_deref_mut());
-        if let Some(drained) = crate::texevents::take() {
+        drop(mips_prof);
+        let drain_prof = crate::prefprof::T::new(crate::prefprof::TEX_DRAIN);
+        let drain_take_prof = crate::prefprof::T::new(crate::prefprof::TEX_DRAIN_TAKE);
+        let drained = crate::texevents::take();
+        drop(drain_take_prof);
+        if let Some(drained) = drained {
             self.texture_drain(number, drained, coalesce);
         }
+        drop(drain_prof);
+        let due_prof = crate::prefprof::T::new(crate::prefprof::TEX_DUE);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -14616,8 +14662,10 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        drop(due_prof);
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
+        let linger_prof = crate::prefprof::T::new(crate::prefprof::TEX_LINGER);
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
@@ -14632,10 +14680,12 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        drop(linger_prof);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
+        let rec_prof = crate::prefprof::T::new(crate::prefprof::TEX_DRAIN_REC);
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -14698,6 +14748,7 @@ impl Host {
                     }
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let _drv = crate::prefprof::T::new(crate::prefprof::DRAIN_DRIVER);
                         list.Close()?;
                         if let Some(batch) = coalesce {
                             batch.push(list.cast()?);
@@ -14720,14 +14771,21 @@ impl Host {
             }
             keep_small(number, (lease, list), Vec::new());
         }
+        drop(rec_prof);
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
+        let tail_ret = crate::prefprof::T::new(crate::prefprof::TAIL_RETIRE);
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
+        drop(tail_ret);
+        let tail_mir = crate::prefprof::T::new(crate::prefprof::TAIL_MIRRORS);
         crate::descriptor::remake_batch(&drained.mirrors, crate::descriptor::host::By::Drain, false);
+        drop(tail_mir);
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
+        let tail_rem = crate::prefprof::T::new(crate::prefprof::TAIL_REMAKES);
         crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain, true);
+        drop(tail_rem);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -14748,14 +14806,18 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
+        let maint_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_MAINT);
         crate::mips::submission();
         crate::mips::land_needed();
+        drop(maint_prof);
+        let take_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_TAKE);
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         crate::mips::prepare_burst(&ops);
+        drop(take_prof);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -14809,6 +14871,7 @@ impl Host {
             GpuUpload { prepared: &'a crate::detile_gpu::Prepared, subresource: u32, into: usize },
             Copy { op_idx: usize, from: usize, into: usize },
         }
+        let resolve_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_RESOLVE);
         let mut complete = true;
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
@@ -14850,6 +14913,7 @@ impl Host {
             }),
         );
         self.texture_upload_order(crate::queues::SEND_MIP_HANDLES, private);
+        drop(resolve_prof);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -14857,6 +14921,7 @@ impl Host {
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
+        let close_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_CLOSE);
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
@@ -14981,6 +15046,7 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let _drv = crate::prefprof::T::new(crate::prefprof::MIPS_DRIVER);
                     list.Close()?;
                     if let Some(batch) = coalesce.as_deref_mut() {
                         batch.push(list.cast()?);
@@ -14992,6 +15058,7 @@ impl Host {
                 Ok(())
             })()
         };
+        drop(close_prof);
         if let Err(e) = sent {
             fail_hr(e.code(), format_args!("the mip handles' copies could not be sent ({e})"));
         }
@@ -15108,6 +15175,7 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let _drv = crate::prefprof::T::new(crate::prefprof::OBJ_DRIVER);
                     list.Close()?;
                     if let Some(batch) = coalesce {
                         batch.push(list.cast()?);
@@ -17163,6 +17231,7 @@ impl Host {
         submitted: Option<SubmissionGuard<'a>>,
     ) -> Option<(SubmissionGuard<'a>, Sent)> {
         sendprep::begin();
+        let submit_enter = crate::prefprof::on().then(std::time::Instant::now);
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -17182,6 +17251,10 @@ impl Host {
         let waiting = (detail.is_some() && submitted.is_none()).then(std::time::Instant::now);
         let mut submitted = submitted.unwrap_or_else(|| SubmissionGuard::lock(&self.submitted));
         let locked = std::time::Instant::now();
+        if let Some(enter) = submit_enter {
+            crate::prefprof::add(crate::prefprof::PRE_LOCK_WAIT, locked.duration_since(enter).as_micros() as u64);
+        }
+        let pre_prof = crate::prefprof::T::new(crate::prefprof::SUB_PRE);
         if let (Some(t), Some(begin)) = (detail, waiting) {
             t.locked(locked - begin);
         }
@@ -17195,6 +17268,7 @@ impl Host {
         thread_local! {
             static SUBMIT_COPIES: std::cell::RefCell<SubmitCopies> = std::cell::RefCell::new(SubmitCopies::default());
         }
+        let setup_prof = crate::prefprof::T::new(crate::prefprof::PRE_SETUP);
         let mut copies = SUBMIT_COPIES.take();
         prepare_copies(runs, late, &mut copies);
         crate::submitzones::to(crate::submitzones::Place::Blocked);
@@ -17214,7 +17288,9 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        drop(setup_prof);
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        let sweep_prof = crate::prefprof::T::new(crate::prefprof::PRE_SWEEP);
         tick();
         if crate::poolheap::reset_due() {
             // A frame count alone says nothing about GPU completion. Drain
@@ -17252,7 +17328,9 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        drop(sweep_prof);
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        let rest_prof = crate::prefprof::T::new(crate::prefprof::PRE_REST);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -17260,6 +17338,7 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        drop(rest_prof);
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -17267,6 +17346,7 @@ impl Host {
         // ([`Host::graphics_send`], [`Host::graphics_lists`]). Compute
         // lists go behind the graphics queue's work they need, and no more
         // ([`Host::compute_lists`]).
+        let order_prof = crate::prefprof::T::new(crate::prefprof::PRE_ORDER);
         if queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
         }
@@ -17287,6 +17367,7 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        drop(order_prof);
         // Coalesce pre-submission `GRAPHICS` helper lists into the submission's
         // `ExecuteCommandLists` batch when submitting title work asynchronously
         // on `GRAPHICS` (never mix helper sends into `execute_own` present copies).
@@ -17294,10 +17375,17 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
+        let object_prof = crate::prefprof::T::new(crate::prefprof::PRE_OBJECT);
         self.object_send(this_submission, prelude_sends.as_mut());
+        drop(object_prof);
         // The ranges shaders write are counted for it (with the relay).
+        let shadow_prof = crate::prefprof::T::new(crate::prefprof::PRE_SHADOW);
         crate::shadow::preparing(this_submission);
+        drop(shadow_prof);
         let started = std::time::Instant::now();
+        drop(pre_prof);
+        let sub_prof = crate::prefprof::T::new(crate::prefprof::SUB_TOTAL);
+        crate::prefprof::add(crate::prefprof::SUB_COUNT, 1);
         note_hitch_us(HITCH_PRE_PREP, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -17331,6 +17419,7 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         let mut copy_batch = CopyBatch::new();
         copy_batch.alone = prelude_sends.is_none();
+        let early_prof = crate::prefprof::T::new(crate::prefprof::SUB_EARLY);
         if !own {
             if crate::ownedslab::zeros_waiting() {
                 self.flush_slab_zeros(this_submission, &mut copy_batch, prelude_sends.as_mut());
@@ -17352,11 +17441,13 @@ impl Host {
                 copy_batch.publish(self, this_submission);
             }
         }
+        drop(early_prof);
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
+        let ask_prof = crate::prefprof::T::new(crate::prefprof::SUB_ASK);
         {
             let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, a, b| {
                 let span = copies.span(shadow);
@@ -17427,6 +17518,7 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        drop(ask_prof);
         let setup_done = detail.map(|_| (std::time::Instant::now(), settled));
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
@@ -17462,13 +17554,16 @@ impl Host {
             if !unique && matches!(*list.close_state(), closing::State::Closing(_)) {
                 list.finish_pending_close();
             }
+            let run_prof = crate::prefprof::T::new(crate::prefprof::SUB_RUN_DEFERRED);
             list.run_deferred(&mut batch, has_plans, &mut submitted.shadows);
+            drop(run_prof);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
             if let Some(firsts) = &mut firsts {
                 firsts.push(lists.len());
             }
+            let pq_prof = crate::prefprof::T::new(crate::prefprof::SUB_PRELUDE_QUEUE);
             let repeat = list.repeat();
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
@@ -17490,6 +17585,7 @@ impl Host {
                     Some((next.gpu_work.load(Ordering::Relaxed), next.repeat(), next.has_dirty(DIRTY_CARD_FILLS)))
                 })
             });
+            drop(pq_prof);
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
                 list.layouts_submitted();
@@ -17555,7 +17651,9 @@ impl Host {
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        let batch_flush_prof = crate::prefprof::T::new(crate::prefprof::SUB_BATCH_FLUSH);
         batch.flush();
+        drop(batch_flush_prof);
         let card_copies = std::mem::take(&mut batch.card_copies);
         SUBMIT_BATCH.set(batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
@@ -17565,11 +17663,9 @@ impl Host {
         // (`crate::shadow::take_snapshots`): the refreshes are done, the
         // lists have not gone to the card.
         {
-            #[cfg(feature = "diagnostics")]
-            let snapshots = std::time::Instant::now();
+            let snap_prof = crate::prefprof::T::new(crate::prefprof::SUB_SNAPSHOT_TAKE);
             crate::shadow::take_snapshots();
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
+            drop(snap_prof);
         }
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
         // Copies in the card's memory: what changed on their CPU side goes
@@ -17587,6 +17683,7 @@ impl Host {
             settled += settling.elapsed();
         }
         let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
+        let texsend_prof = crate::prefprof::T::new(crate::prefprof::SUB_TEX_SEND);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -17596,7 +17693,9 @@ impl Host {
         if copy_batch.needs_tiles_wait && self.tiles_after_copies() {
             copy_batch.publish(self, this_submission);
         }
+        let pool_prof = crate::prefprof::T::new(crate::prefprof::TEX_POOLHEAP);
         crate::poolheap::send(self);
+        drop(pool_prof);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
@@ -17613,6 +17712,9 @@ impl Host {
             static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
                 std::cell::RefCell::new(FastSet::default());
         }
+        let obj_prof = crate::prefprof::T::new(crate::prefprof::TEX_OBJECTS);
+        let mut obj_used: u64 = 0;
+        let mut obj_search = std::time::Duration::ZERO;
         SENT_OBJECTS.with(|cell| {
             let mut sent_objects = cell.borrow_mut();
             sent_objects.reuse();
@@ -17622,12 +17724,18 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 crate::barriers::submitted(l);
                 let used = l.take_open_uses();
+                obj_used += used.len() as u64;
                 for object in used.iter().filter(|o| o.in_class()) {
                     if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                         continue;
                     }
                     crate::bufobj::lock_event(object);
-                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                    let search_at = crate::prefprof::on().then(std::time::Instant::now);
+                    let closed = crate::shadow::object_written(object);
+                    if let Some(at) = search_at {
+                        obj_search += at.elapsed();
+                    }
+                    if matches!(closed, crate::bufobj::Closed::Sent) {
                         crate::bufobj::sent_at_submission(object.len as u64);
                     }
                 }
@@ -17635,42 +17743,61 @@ impl Host {
                 if !used.is_empty() {
                     crate::bufobj::submitting(used);
                 }
+                #[cfg(not(feature = "diagnostics"))]
+                l.recycle_open_uses(used);
             }
         });
+        if crate::prefprof::on() {
+            crate::prefprof::add(crate::prefprof::OBJ_USED, obj_used);
+            crate::prefprof::add(crate::prefprof::TEX_OBJ_SEARCH, obj_search.as_micros() as u64);
+        }
+        drop(obj_prof);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
+        drop(texsend_prof);
+        let finalsend_prof = crate::prefprof::T::new(crate::prefprof::SUB_FINAL_SEND);
         // Take the pieces and their mappings alongside the other late uploads.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+        let pieces_prof = crate::prefprof::T::new(crate::prefprof::FINAL_PIECES);
         if crate::ownedslab::zeros_waiting() {
             self.flush_slab_zeros(this_submission, &mut copy_batch, prelude_sends.as_mut());
         }
         self.pieces_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+        drop(pieces_prof);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        let small_prof = crate::prefprof::T::new(crate::prefprof::FINAL_SMALL);
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
+        drop(small_prof);
         // Drain all fed-heap writes pending at the end of preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
         }
+        let copy_prof = crate::prefprof::T::new(crate::prefprof::FINAL_COPY);
         copy_batch.flush(self, this_submission);
+        drop(copy_prof);
         // The last drain is taken: the uploads recorded for this call go to
         // the front of its helper lists.
+        let prel_prof = crate::prefprof::T::new(crate::prefprof::FINAL_PRELUDE);
         if let Some(prelude) = &mut prelude_sends {
             self.close_prelude_uploads(prelude);
         }
+        drop(prel_prof);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
         crate::heapfeed::cut(this_submission);
+        drop(finalsend_prof);
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
+        let signal_prof = crate::prefprof::T::new(crate::prefprof::SUB_SIGNAL);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
@@ -17701,11 +17828,16 @@ impl Host {
             self.sends_signal(&mut submitted, late);
             false
         };
+        drop(signal_prof);
         // Steal from the back while the closer drains the front.
+        let close_prof = crate::prefprof::T::new(crate::prefprof::SUB_CLOSE_JOIN);
         for list in runs.iter().rev() {
             list.finish_pending_close();
         }
+        drop(close_prof);
         let prepared = std::time::Instant::now();
+        drop(sub_prof);
+        let sendgroups_prof = crate::prefprof::T::new(crate::prefprof::SUB_SEND_GROUPS);
         if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
             t.preparation(started, initial, refreshed, prepared, late);
         }
@@ -17871,6 +18003,7 @@ impl Host {
             };
             sendprep::sent(&sent, runs.len());
             working(was_working);
+            drop(sendgroups_prof);
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
@@ -20438,6 +20571,16 @@ impl HostList {
         std::mem::take(&mut self.deferred().open_uses)
     }
 
+    /// Recycles a taken `open_uses` buffer so repeated submissions do not
+    /// allocate and free one each time.
+    pub(crate) fn recycle_open_uses(&self, mut used: Vec<std::sync::Arc<crate::bufobj::Object>>) {
+        used.clear();
+        let mut d = self.deferred();
+        if used.capacity() > d.open_uses.capacity() {
+            std::mem::swap(&mut d.open_uses, &mut used);
+        }
+    }
+
     /// What the list's refreshes are at: its number and how often
     /// `refreshed` was emptied since. While the key is the same, a refresh
     /// the list asked for is in `refreshed`.
@@ -22240,6 +22383,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        crate::prefprof::tick();
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let paced_us = crate::frame::take_paced_us(h_us[HITCH_FRAME_WAIT]);
@@ -22668,6 +22812,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::prefprof::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

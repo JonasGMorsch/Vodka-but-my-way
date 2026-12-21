@@ -380,7 +380,21 @@ const SHARD_SCRATCH_CAP: usize = 1 << 20;
 const MAX_SPAN_BYTES: u64 = 256 << 10;
 const CHUNK_BUDGET: usize = MAX_SPAN_BYTES as usize;
 /// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
+const MAX_BRIDGED_GAP_BYTES: u64 = 8 << 20;
+/// `LARP_HEAP_GAP_KB`: the total gap bytes one flush batch may bridge
+/// (default 1024 KiB; dense scenes bridge more per send than that, leaving
+/// thousands of unmerged small copies).
+fn max_bridged_gap() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_HEAP_GAP_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|kb| kb.saturating_mul(1024))
+            .filter(|&b| b != 0)
+            .unwrap_or(MAX_BRIDGED_GAP_BYTES)
+    })
+}
 
 static HEAP_SCATTER_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -430,6 +444,17 @@ fn coalesce_gap() -> u64 {
     });
     // Scatter entries are cheap. Avoid reading and staging unwritten bytes.
     explicit.unwrap_or_else(|| default_gap(heap_scatter_enabled()))
+}
+
+/// `LARP_HEAP_GAP_EMPTY=1`: bridge gaps even while no card-owned ranges are
+/// known, for runs that measured the heap's card-owned ranges as empty.
+pub(crate) fn gap_when_empty() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HEAP_GAP_EMPTY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
 }
 
 fn coalesce_on() -> bool {
@@ -1132,6 +1157,7 @@ impl Feed {
         if self.pending_small.is_empty() {
             return Ok(());
         }
+        let _prof = crate::prefprof::T::new(crate::prefprof::HEAP_FLUSH_PENDING);
         let Some(heap) = &self.heap else {
             self.pending_small.clear();
             self.reset_pending_bounds();
@@ -1152,7 +1178,7 @@ impl Feed {
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { coalesce_gap() };
+        let max_gap = if (self.cards_own.is_empty() && !gap_when_empty()) || check_active { 0 } else { coalesce_gap() };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -1161,7 +1187,7 @@ impl Feed {
             &self.cards_own,
             max_gap,
             MAX_SPAN_BYTES,
-            MAX_BRIDGED_GAP_BYTES,
+            max_bridged_gap(),
             &mut blocks,
         );
         for block in &blocks {
@@ -1816,10 +1842,15 @@ fn flush_sharded_batch(
     block_buf: &mut Vec<u8>,
     queued: &mut Vec<Queued>,
 ) -> Vec<(u64, u64)> {
+    let _prof = crate::prefprof::T::new(crate::prefprof::HEAP_FLUSH_SHARDED);
     if sorted {
-        coalesce_spans_sorted_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+        coalesce_spans_sorted_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, max_bridged_gap(), blocks);
     } else {
-        coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+        coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, max_bridged_gap(), blocks);
+    }
+    if crate::prefprof::on() {
+        crate::prefprof::add(crate::prefprof::HEAP_SMALL_WRITES, writes.len() as u64);
+        crate::prefprof::add(crate::prefprof::HEAP_BLOCKS, blocks.len() as u64);
     }
     let mut sequence = GroupSequence::default();
     let mut remaining = blocks.as_slice();
@@ -2315,6 +2346,7 @@ fn stage_pieces(
 /// Returns `(generation, small_min_at, small_max_end)`, the generation being
 /// the one every copy taken was queued in.
 fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64) {
+    let _prof = crate::prefprof::T::new(crate::prefprof::HEAP_TAKE_ALL);
     let shards = shards();
     if sc.scratch_pool.len() < shards.len() {
         sc.scratch_pool.resize_with(shards.len(), Vec::new);
@@ -2964,6 +2996,11 @@ pub fn regions(named: &[Region]) {
 /// calls): with the check, title memory is compared with what went up, the
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
+/// `(ranges, bytes)` of the current card-owned ranges, for diagnostics.
+pub(crate) fn cards_own_summary() -> (usize, usize) {
+    cards_own_mine(|own| own.map_or((0, 0), |r| (r.len(), r.iter().map(|&(a, b)| b.saturating_sub(a)).sum())))
+}
+
 pub fn flipped() {
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
@@ -3996,11 +4033,13 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
+    let _prof = crate::prefprof::T::new(crate::prefprof::HEAPFEED_SEND);
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
         static CHUNKS: std::cell::RefCell<Vec<Piece>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut queued = SPARE.take();
+    let takeq_prof = crate::prefprof::T::new(crate::prefprof::HEAP_TAKE_QUEUED);
     let mut made = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
@@ -4025,6 +4064,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    drop(takeq_prof);
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::landed();
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty() || !sc.lost.is_empty()).then(|| {
@@ -4063,7 +4103,11 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         } = &mut *sc;
         let mut uploads = SubmitUploads { staging, made: &mut made, chunks: &mut chunks };
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
-        let max_gap = if cards_own_slice.is_empty() { 0 } else { direct::bridge(coalesce_gap()) };
+        let max_gap = if cards_own_slice.is_empty() && !gap_when_empty() {
+            0
+        } else {
+            direct::bridge(coalesce_gap())
+        };
         let mut bounds = (small_min, small_max);
         if !lost.is_empty() {
             // Behind the shards' own entries of the pool.
@@ -4071,6 +4115,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             let scratch = &mut scratch_pool[SHARDS_MADE];
             retake(lost, heap_start, cards_own_slice, SHARDS_MADE, scratch, writes, &mut bounds);
         }
+        let part_prof = crate::prefprof::T::new(crate::prefprof::HEAP_PARTITION);
         let clean_sorted = partition_overlapping_small_writes(
             queued.iter().map(|q| (q.at, q.at.saturating_add(q.len), q.seq)),
             writes,
@@ -4080,11 +4125,14 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             conflict_seqs,
             queued_spans,
         );
+        drop(part_prof);
         clear_submit_batch(queued_spans);
         if !writes.is_empty() {
+            let skip_prof = crate::prefprof::T::new(crate::prefprof::HEAP_PARTITION);
             let barriers = build_skip_ranges(
                 cards_own_slice, heap_start, &queued, overlap_writes, bounds, max_gap, skip_ranges,
             );
+            drop(skip_prof);
             *lost = flush_sharded_batch(
                 writes,
                 clean_sorted,
@@ -4171,6 +4219,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         SPARE.set(queued);
         return;
     }
+    let lie_prof = crate::prefprof::T::new(crate::prefprof::HEAP_LIE);
     if crate::cardzones::times() {
         lie(&queued, &chunks);
     }
@@ -4208,6 +4257,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             .collect();
         send(&copies);
     }
+    drop(lie_prof);
+    let retire_prof = crate::prefprof::T::new(crate::prefprof::HEAP_RETIRE);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {
@@ -4220,6 +4271,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             crate::host::retire(chunk.buffer);
         }
     }
+    drop(retire_prof);
     CHUNKS.set(chunks);
     SPARE.set(queued);
 }
