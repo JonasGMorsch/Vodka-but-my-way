@@ -1576,7 +1576,7 @@ fn find_zero_pointer_loops(code: &[u8], at: usize) -> Vec<(usize, usize, u8, u8)
             let ptr = gpr_number(mov.op1_register());
             let limit = gpr_number(cmp.op1_register());
             let ok = clz.code() == Code::Clzeroq
-                && mov.code() == Code::Mov_r64_rm64
+                && mov.code() == Code::Mov_rm64_r64
                 && mov.op0_kind() == OpKind::Register
                 && mov.op0_register() == Register::RAX
                 && mov.op1_kind() == OpKind::Register
@@ -2039,6 +2039,30 @@ mod clzero_patch_tests {
             }
         }
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn finds_pointer_register_zero_loops() {
+        // The title's four pointer-register clzero loops (1.0.2.1):
+        // mov rax,P; add P,40h; clzero rax; cmp P,L; jb back (15 bytes).
+        let loops: [([u8; 15], u8, u8); 4] = [
+            ([0x4c, 0x89, 0xd0, 0x49, 0x83, 0xc2, 0x40, 0x0f, 0x01, 0xfc, 0x4d, 0x39, 0xda, 0x72, 0xf1], 10, 11),
+            ([0x4c, 0x89, 0xc8, 0x49, 0x83, 0xc1, 0x40, 0x0f, 0x01, 0xfc, 0x4d, 0x39, 0xd1, 0x72, 0xf1], 9, 10),
+            ([0x4c, 0x89, 0xc0, 0x49, 0x83, 0xc0, 0x40, 0x0f, 0x01, 0xfc, 0x4d, 0x39, 0xc8, 0x72, 0xf1], 8, 9),
+            ([0x48, 0x89, 0xd0, 0x48, 0x83, 0xc2, 0x40, 0x0f, 0x01, 0xfc, 0x4c, 0x39, 0xc2, 0x72, 0xf1], 2, 8),
+        ];
+        let mut code = vec![0xCCu8; 7];
+        for (bytes, _, _) in &loops {
+            code.extend_from_slice(bytes);
+            code.extend_from_slice(&[0x90, 0x90, 0x90, 0x90, 0xC3, 0xCC, 0xCC, 0xCC]);
+        }
+        let found = find_zero_pointer_loops(&code, 0x1000);
+        assert_eq!(found.len(), loops.len(), "{found:?}");
+        for (i, &(bytes, ptr, limit)) in loops.iter().enumerate() {
+            let off = 7 + i * 23 + 7;
+            assert_eq!(found[i], (off, 8, ptr, limit), "loop {i}");
+            assert_eq!(&code[off..off + 3], &bytes[7..10]);
+        }
     }
 
     #[test]
