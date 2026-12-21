@@ -1591,6 +1591,21 @@ fn card_copy_barriers_after(
 
 type SnapshotBarriers = smallvec::SmallVec<[Buffer; 8]>;
 
+/// A fed frame-heap constant snapshot reads a CPU-written range: no shader
+/// writer is in flight there (`FedCbvCopy::FrameSnapshot` only), so the copy
+/// only has to wait for prior copies/clears, not every shader read of the
+/// whole fed-heap buffer. Keeping shader sync here drained the graphics
+/// pipeline on each prelude (~0.9 ms/frame on fast-drive).
+fn snapshot_source(resource: *mut core::ffi::c_void) -> Buffer {
+    Buffer {
+        sync: [SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY],
+        access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
 fn snapshot_barriers(
     compute: bool,
     sources: impl Iterator<Item = *mut core::ffi::c_void>,
@@ -1603,7 +1618,7 @@ fn snapshot_barriers(
     let mut after: SnapshotBarriers = slabs.map(|dst| card_destination(compute, dst)).collect();
     for src in sources {
         if !before.iter().any(|b| b.resource == src) {
-            let barrier = card_source(compute, src);
+            let barrier = snapshot_source(src);
             before.push(barrier);
             after.push(reversed(barrier));
         }

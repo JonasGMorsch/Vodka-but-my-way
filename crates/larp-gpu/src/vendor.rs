@@ -313,10 +313,12 @@ impl HostPolicy {
                 Some("1") => true,
                 _ => nvidia_wine || rdna2,
             },
-            // Limit long runs of independent builds on RDNA 2 (#4910).
+            // Keep the runtime override, but no default cap: capped batches
+            // (4 and 8 measured) slowed fast-drive RT builds on RX 6800;
+            // rc.4's zero-initialized post-build staging keeps the staging fix.
             rt_max_concurrent_builds: setting("LARP_RT_MAX_BATCH")
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(if rdna2 { 4 } else { 0 }),
+                .unwrap_or(0),
             stage_post_build_in_vram: match setting("LARP_RT_STAGE_POST_BUILD").as_deref().map(str::trim) {
                 Some("0") => false,
                 Some("1") => true,
@@ -1010,7 +1012,7 @@ mod tests {
                 let rdna2 = amd && id == 0x73df;
                 assert_eq!(p.order_rt_position_copies, rdna2 || (nv && wine));
                 assert_eq!(p.stage_post_build_in_vram, rdna2);
-                assert_eq!(p.rt_max_concurrent_builds, if rdna2 { 4 } else { 0 });
+                assert_eq!(p.rt_max_concurrent_builds, 0);
                 for flag in [p.limit_pager_budget, p.whole_buffers, p.keep_updatable_rt_whole] {
                     assert_eq!(flag, nv && wine);
                 }
