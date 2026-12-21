@@ -1225,6 +1225,10 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 #[cfg(windows)]
 const ZERO_THUNK_SIZE: usize = 128;
+/// One pointer-register zeroing thunk (saves one scratch GPR, zeros a line,
+/// advances the pointer and loops) fits in this slot of its page.
+#[cfg(windows)]
+const ZERO_PTR_THUNK_SIZE: usize = 256;
 #[cfg(windows)]
 const THUNK_STATS_PAGE_OFFSET: usize = 4096;
 #[cfg(windows)]
@@ -1466,6 +1470,164 @@ fn emit_zero_thunks(block: *mut u8, with_stats: bool) -> anyhow::Result<usize> {
     Ok(block as usize)
 }
 
+/// Emits the thunk for a pointer-register zeroing loop:
+/// `mov rax,P; add P,0x40; clzero rax; cmp P,L; jb L` with the `clzero; cmp;
+/// jb` replaced by a `call` here. On entry `rax` holds the line to zero and
+/// `P` has already been advanced by 0x40; the thunk zeroes the line at
+/// `rax` (aligned down to 64, as `clzero` does), compares and repeats until
+/// `P >= L`, leaving `rax`, `P` and the flags as the original loop would,
+/// and restoring the scratch register it uses. `L` and every other register
+/// are untouched.
+#[cfg(windows)]
+fn build_zero_pointer_thunk(ptr: u8, limit: u8, scratch: u8) -> Vec<u8> {
+    let mut code = Vec::with_capacity(192);
+    let rex = |w: bool, r: u8, b: u8| -> u8 {
+        0x40 | if w { 8 } else { 0 } | ((r & 8) >> 1) | ((b & 8) >> 3)
+    };
+    let push = |code: &mut Vec<u8>, reg: u8| {
+        if reg >= 8 {
+            code.extend_from_slice(&[0x41, 0x50 | (reg & 7)]);
+        } else {
+            code.push(0x50 | reg);
+        }
+    };
+    let pop = |code: &mut Vec<u8>, reg: u8| {
+        if reg >= 8 {
+            code.extend_from_slice(&[0x41, 0x58 | (reg & 7)]);
+        } else {
+            code.push(0x58 | reg);
+        }
+    };
+    // mov dst, src (`89 /r`, r/m = dst, reg = src)
+    let mov = |code: &mut Vec<u8>, dst: u8, src: u8| {
+        code.extend_from_slice(&[rex(true, src, dst), 0x89, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+    };
+    // `mov rS, rax; and rS, -64;` and eight zero qwords at [rS + off]
+    let zero_line = |code: &mut Vec<u8>| {
+        mov(code, scratch, 0);
+        code.extend_from_slice(&[rex(true, 0, scratch), 0x83, 0xE0 | (scratch & 7), 0xC0]);
+        for off in (0u8..64).step_by(8) {
+            code.extend_from_slice(&[
+                rex(true, 0, scratch),
+                0xC7,
+                0x40 | (scratch & 7),
+                off,
+                0,
+                0,
+                0,
+                0,
+            ]);
+        }
+    };
+    // cmp ptr, limit (`39 /r`, r/m = ptr, reg = limit)
+    let cmp = |code: &mut Vec<u8>, a: u8, b: u8| {
+        code.extend_from_slice(&[
+            rex(true, b, a),
+            0x39,
+            0xC0 | ((b & 7) << 3) | (a & 7),
+        ]);
+    };
+    let add = |code: &mut Vec<u8>, reg: u8, imm: u8| {
+        code.extend_from_slice(&[rex(true, 0, reg), 0x83, 0xC0 | (reg & 7), imm]);
+    };
+    push(&mut code, scratch);
+    // First turn: rax is the line to zero, ptr already advanced.
+    zero_line(&mut code);
+    cmp(&mut code, ptr, limit);
+    code.push(0x72);
+    let jb_first = code.len();
+    code.push(0);
+    pop(&mut code, scratch);
+    code.push(0xC3);
+    let again = code.len();
+    code[jb_first] = (again as isize - (jb_first as isize + 1)) as i8 as u8;
+    // Further turns: load rax from ptr, zero, advance, compare.
+    mov(&mut code, 0, ptr);
+    zero_line(&mut code);
+    add(&mut code, ptr, LINE as u8);
+    cmp(&mut code, ptr, limit);
+    code.push(0x72);
+    let jb_again = code.len();
+    code.push(0);
+    pop(&mut code, scratch);
+    code.push(0xC3);
+    code[jb_again] = (again as isize - (jb_again as isize + 1)) as i8 as u8;
+    code
+}
+
+/// Pointer-register zeroing loops: `mov rax,P; add P,0x40; clzero rax;
+/// cmp P,L; jb back`, the other loop idiom the title's compiler emits. Each
+/// site is `(offset of clzero, 8 bytes to replace, pointer reg, limit reg)`.
+#[cfg(windows)]
+fn find_zero_pointer_loops(code: &[u8], at: usize) -> Vec<(usize, usize, u8, u8)> {
+    let mut sites = Vec::new();
+    let mut i = 7usize;
+    while i + 8 <= code.len() {
+        if code[i] == 0x0F && code[i + 1] == 0x01 && code[i + 2] == 0xFC {
+            let start = i - 7;
+            let end = (i + 16).min(code.len());
+            let ip = (at + start) as u64;
+            let mut decoder = Decoder::with_ip(64, &code[start..end], ip, DecoderOptions::NONE);
+            let mov = decoder.decode();
+            let add = decoder.decode();
+            let clz = decoder.decode();
+            let cmp = decoder.decode();
+            let jb = decoder.decode();
+            let ptr = gpr_number(mov.op1_register());
+            let limit = gpr_number(cmp.op1_register());
+            let ok = clz.code() == Code::Clzeroq
+                && mov.code() == Code::Mov_r64_rm64
+                && mov.op0_kind() == OpKind::Register
+                && mov.op0_register() == Register::RAX
+                && mov.op1_kind() == OpKind::Register
+                && matches!(add.code(), Code::Add_rm64_imm8 | Code::Add_rm64_imm32)
+                && add.op0_kind() == OpKind::Register
+                && add.try_immediate(1).is_ok_and(|v| v == LINE)
+                && cmp.code() == Code::Cmp_rm64_r64
+                && cmp.op0_kind() == OpKind::Register
+                && cmp.op1_kind() == OpKind::Register
+                && jb.code() == Code::Jb_rel8_64
+                && jb.near_branch_target() == ip
+                && ptr.is_some_and(|p| p != 0 && p != 4)
+                && limit.is_some_and(|l| l != 4)
+                && ptr == gpr_number(add.op0_register())
+                && ptr == gpr_number(cmp.op0_register())
+                && ptr != limit;
+            if ok {
+                sites.push((i, 8, ptr.unwrap() as u8, limit.unwrap() as u8));
+                i += 8;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    sites
+}
+
+#[cfg(windows)]
+fn patch_zero_pointer_sites(
+    code: &mut [u8],
+    at: usize,
+    thunks: usize,
+    sites: &[(usize, usize, u8, u8)],
+    pairs: &[(u8, u8, usize)],
+) -> anyhow::Result<usize> {
+    for &(off, len, ptr, limit) in sites {
+        let Some(&(_, _, slot)) = pairs.iter().find(|&&(p, l, _)| p == ptr && l == limit) else {
+            continue;
+        };
+        let target = thunks + slot * ZERO_PTR_THUNK_SIZE;
+        let rel = target as i64 - (at + off + 5) as i64;
+        let Ok(rel) = i32::try_from(rel) else {
+            anyhow::bail!("clzero pointer thunk out of rel32 reach");
+        };
+        code[off] = 0xE8;
+        code[off + 1..off + 5].copy_from_slice(&rel.to_le_bytes());
+        fill_nops(&mut code[off + 5..off + len]);
+    }
+    Ok(sites.len())
+}
+
 #[cfg(windows)]
 fn find_zero_loops(code: &[u8], at: usize) -> Vec<(usize, usize, u8)> {
     let mut sites = Vec::new();
@@ -1532,7 +1694,13 @@ pub(crate) unsafe fn patch_clzero_loops(
     if !clzero_patch_enabled() {
         return Ok(0);
     }
-    let mut section_sites: Vec<(usize, usize, Vec<(usize, usize, u8)>)> = Vec::new();
+    let mut section_sites: Vec<(
+        usize,
+        usize,
+        Vec<(usize, usize, u8)>,
+        Vec<(usize, usize, u8, u8)>,
+    )> = Vec::new();
+    let mut pairs: Vec<(u8, u8, usize)> = Vec::new();
     for section in info
         .sections
         .iter()
@@ -1545,8 +1713,15 @@ pub(crate) unsafe fn patch_clzero_loops(
         }
         let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
         let sites = find_zero_loops(code, start);
-        if !sites.is_empty() {
-            section_sites.push((start, len, sites));
+        let pointer_sites = find_zero_pointer_loops(code, start);
+        for &(_, _, ptr, limit) in &pointer_sites {
+            if !pairs.iter().any(|&(p, l, _)| p == ptr && l == limit) {
+                let slot = pairs.len();
+                pairs.push((ptr, limit, slot));
+            }
+        }
+        if !sites.is_empty() || !pointer_sites.is_empty() {
+            section_sites.push((start, len, sites, pointer_sites));
         }
     }
     if section_sites.is_empty() {
@@ -1562,8 +1737,55 @@ pub(crate) unsafe fn patch_clzero_loops(
             .unwrap_or_else(|e| e.into_inner())
             .push(thunks + THUNK_STATS_PAGE_OFFSET);
     }
+    // Separate page for the pointer-register loops (each thunk up to 256
+    // bytes); at most 16 distinct (pointer, limit) pairs in a page.
+    let ptr_thunks = if pairs.is_empty() {
+        None
+    } else {
+        let usable: Vec<(u8, u8, usize)> = pairs
+            .iter()
+            .copied()
+            .filter(|&(_, _, slot)| slot < 4096 / ZERO_PTR_THUNK_SIZE)
+            .collect();
+        if usable.is_empty() {
+            None
+        } else {
+            let ptr_block =
+                crate::tls::near_block(base, info.size_of_image as usize, 4096)?;
+            let ptr_base = ptr_block as usize;
+            unsafe { std::ptr::write_bytes(ptr_block, 0xCC, 4096) };
+            for &(ptr, limit, slot) in &usable {
+                let scratch = (1u8..16)
+                    .find(|&r| r != ptr && r != limit)
+                    .expect("a scratch register");
+                let code = build_zero_pointer_thunk(ptr, limit, scratch);
+                debug_assert!(code.len() <= ZERO_PTR_THUNK_SIZE);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        code.as_ptr(),
+                        ptr_block.add(slot * ZERO_PTR_THUNK_SIZE),
+                        code.len(),
+                    );
+                }
+            }
+            let mut old = 0;
+            if unsafe { VirtualProtect(ptr_block as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
+                anyhow::bail!(
+                    "VirtualProtect(clzero pointer thunks) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            unsafe { FlushInstructionCache(GetCurrentProcess(), ptr_block as _, 4096) };
+            pairs.retain(|p| usable.contains(p));
+            Some(ptr_base)
+        }
+    };
     let mut patched = 0;
-    for (start, len, sites) in section_sites {
+    let mut patched_pointer = 0;
+    for (start, len, sites, pointer_sites) in section_sites {
+        if sites.is_empty() && (ptr_thunks.is_none() || pointer_sites.is_empty()) {
+            continue;
+        }
         let mut old = 0;
         if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
             anyhow::bail!(
@@ -1572,7 +1794,17 @@ pub(crate) unsafe fn patch_clzero_loops(
             );
         }
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        let res = patch_zero_loop_sites(code, start, thunks, &sites);
+        let res = if sites.is_empty() {
+            Ok(0)
+        } else {
+            patch_zero_loop_sites(code, start, thunks, &sites)
+        };
+        if let Some(ptr_base) = ptr_thunks {
+            if !pointer_sites.is_empty() {
+                patched_pointer +=
+                    patch_zero_pointer_sites(code, start, ptr_base, &pointer_sites, &pairs)?;
+            }
+        }
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
@@ -1581,10 +1813,11 @@ pub(crate) unsafe fn patch_clzero_loops(
     }
     tracing::info!(
         patched,
+        patched_pointer,
         stats = with_stats,
         "clzero: patched zeroing loops into native thunks"
     );
-    Ok(patched)
+    Ok(patched + patched_pointer)
 }
 
 #[cfg(all(test, windows))]
@@ -1805,6 +2038,73 @@ mod clzero_patch_tests {
                 assert!(buf.0[64 * 3..].iter().all(|&b| b == 0x5A));
             }
         }
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn pointer_zero_loop_thunks_decode_cleanly() {
+        for ptr in [1u8, 2, 3, 8, 9, 10, 14] {
+            for limit in [1u8, 2, 8, 11, 15] {
+                if ptr == limit || ptr == 4 || limit == 4 {
+                    continue;
+                }
+                let scratch = (1u8..16).find(|&r| r != ptr && r != limit).unwrap();
+                let bytes = build_zero_pointer_thunk(ptr, limit, scratch);
+                assert!(bytes.len() <= ZERO_PTR_THUNK_SIZE);
+                let mut dec = Decoder::with_ip(64, &bytes, 0x10_0000, DecoderOptions::NONE);
+                while dec.can_decode() {
+                    let _ = dec.decode();
+                    assert_ne!(dec.last_error(), DecoderError::InvalidInstruction);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn pointer_zero_loop_thunk_zeroes_lines_and_leaves_pointer_and_flags() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let bytes = build_zero_pointer_thunk(10, 11, 1);
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as *mut u8;
+        assert!(!page.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len());
+            FlushInstructionCache(GetCurrentProcess(), page as _, bytes.len());
+        }
+        #[repr(C, align(64))]
+        struct Buf([u8; 64 * 6]);
+        let mut buf = Buf([0x5A; 64 * 6]);
+        // Leave the first line as a guard; the loop starts at offset 64.
+        let start = buf.0.as_mut_ptr().wrapping_add(64);
+        // Entry to the patched site: rax holds the first clzero line, the
+        // pointer is already advanced by 64 (to start + 64), limit is
+        // start + 192, so 3 lines are zeroed.
+        let limit = start.wrapping_add(192) as u64;
+        let mut rax = start as u64;
+        let mut r10 = start.wrapping_add(64) as u64;
+        let mut r11 = limit;
+        let mut rcx = 0x1234_5678_9ABC_DEF0u64;
+        unsafe {
+            std::arch::asm!(
+                "call {thunk}",
+                thunk = in(reg) page as u64,
+                inout("rax") rax,
+                inout("r10") r10,
+                inout("r11") r11,
+                inout("rcx") rcx,
+            );
+        }
+        assert_eq!(r10, limit);
+        assert_eq!(r11, limit);
+        assert_eq!(rax, start.wrapping_add(128) as u64);
+        assert_eq!(rcx, 0x1234_5678_9ABC_DEF0u64);
+        assert!(buf.0[..64].iter().all(|&b| b == 0x5A));
+        assert!(buf.0[64..256].iter().all(|&b| b == 0));
+        assert!(buf.0[256..].iter().all(|&b| b == 0x5A));
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
 }
