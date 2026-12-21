@@ -113,6 +113,7 @@ pub mod reflex;
 pub mod streamline;
 pub mod regions;
 mod residency;
+mod residency_priority;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
