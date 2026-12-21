@@ -1591,39 +1591,22 @@ fn card_copy_barriers_after(
 
 type SnapshotBarriers = smallvec::SmallVec<[Buffer; 8]>;
 
-/// A fed frame-heap constant snapshot reads a CPU-written range: no shader
-/// writer is in flight there (`FedCbvCopy::FrameSnapshot` only), so the copy
-/// only has to wait for prior copies/clears, not every shader read of the
-/// whole fed-heap buffer. Keeping shader sync here drained the graphics
-/// pipeline on each prelude (~0.9 ms/frame on fast-drive).
-fn snapshot_source(resource: *mut core::ffi::c_void) -> Buffer {
-    Buffer {
-        sync: [SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY],
-        access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
-        resource,
-        offset: 0,
-        size: u64::MAX,
-    }
-}
-
+/// A fed frame-heap constant snapshot reads a CPU-written range: its shadow
+/// buffer is written by the copy queue and the submission waits for that
+/// fence before the graphics/compute queue starts, so no write to the source
+/// is in flight on this queue (`FedCbvCopy::FrameSnapshot` only). Reading it
+/// needs no access transition: a buffer starts in COMMON after each
+/// ExecuteCommandLists and both shader reads and the copy read are reads.
+/// The earlier source transition waited for prior COPY/CLEAR work on the
+/// shared fed-heap shadow buffer and cost ~0.85 ms/frame on fast-drive.
+/// Only the private slabs need a barrier from COPY_DEST to shader reads.
 fn snapshot_barriers(
     compute: bool,
-    sources: impl Iterator<Item = *mut core::ffi::c_void>,
     slabs: impl Iterator<Item = *mut core::ffi::c_void>,
-) -> (SnapshotBarriers, SnapshotBarriers) {
-    let mut before = SnapshotBarriers::new();
+) -> SnapshotBarriers {
     // Buffer access resets across ExecuteCommandLists. Each private slab
     // starts here with was_readable = false, including pooled slabs.
-    // Distinct shadow slices can share a source, so deduplicate by buffer.
-    let mut after: SnapshotBarriers = slabs.map(|dst| card_destination(compute, dst)).collect();
-    for src in sources {
-        if !before.iter().any(|b| b.resource == src) {
-            let barrier = snapshot_source(src);
-            before.push(barrier);
-            after.push(reversed(barrier));
-        }
-    }
-    (before, after)
+    slabs.map(|dst| card_destination(compute, dst)).collect()
 }
 
 #[cfg(all(test, windows))]
@@ -1632,8 +1615,8 @@ pub(crate) fn snapshot_barrier_counts<'a>(
     sources: impl Iterator<Item = &'a ID3D12Resource>,
     slabs: &[ID3D12Resource],
 ) -> (usize, usize) {
-    let (before, after) = snapshot_barriers(compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
-    (before.len(), after.len())
+    let after = snapshot_barriers(compute, slabs.iter().map(Interface::as_raw));
+    (sources.count(), after.len())
 }
 
 /// One pair of groups around all disjoint copies. The read-only zero
@@ -1646,10 +1629,8 @@ pub(crate) fn fed_snapshots<'a>(
 ) {
     // SAFETY: the caller supplies the open graphics or compute prelude.
     let compute = unsafe { list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    let (before, after) = snapshot_barriers(compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
-    if !before.is_empty() {
-        record_buffers_on(list, &before);
-    }
+    let _ = sources;
+    let after = snapshot_barriers(compute, slabs.iter().map(Interface::as_raw));
     copy();
     record_buffers_on(list, &after);
 }
@@ -4008,30 +3989,19 @@ mod copy_source_layout_tests {
     }
 
     #[test]
-    fn fed_prelude_orders_each_source_once_and_only_releases_fresh_slabs_after_copy() {
-        let [a, b, x, y] = [1usize, 2, 3, 4].map(|v| v as *mut core::ffi::c_void);
+    fn fed_prelude_releases_fresh_slabs_after_copy_without_touching_read_only_sources() {
+        let [x, y] = [3usize, 4].map(|v| v as *mut core::ffi::c_void);
         for compute in [false, true] {
-            let (before, after) = snapshot_barriers(compute, [a, b, a].into_iter(), [x, y].into_iter());
-            assert_eq!(before.len(), 2);
-            assert_eq!(after.len(), 4);
+            let after = snapshot_barriers(compute, [x, y].into_iter());
+            assert_eq!(after.len(), 2);
             let shader = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
-            let writers = shader | SYNC_CLEAR_UAV | SYNC_COPY;
             let reads = if compute { shader } else { shader | SYNC_DRAW };
-            for (i, src) in [a, b].into_iter().enumerate() {
-                assert_eq!(before[i].resource, src);
-                assert_eq!(before[i].sync, [writers, SYNC_COPY]);
-                assert_eq!(before[i].access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
-                assert_eq!(after[i + 2].resource, src);
-                assert_eq!(after[i + 2].sync, [SYNC_COPY, writers]);
-                assert_eq!(after[i + 2].access, [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST]);
-            }
             for (i, dst) in [x, y].into_iter().enumerate() {
                 assert_eq!(after[i].resource, dst);
                 assert_eq!(after[i].sync, [SYNC_COPY, reads]);
                 assert_eq!(after[i].access, [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE]);
             }
-            let (before, after) = snapshot_barriers(compute, std::iter::empty(), [x].into_iter());
-            assert!(before.is_empty());
+            let after = snapshot_barriers(compute, [x].into_iter());
             assert_eq!(after.len(), 1);
         }
     }

@@ -170,7 +170,7 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, resumes};
+pub(super) use host::{configure, patch, resumes, site_counts};
 
 #[cfg(windows)]
 mod host {
@@ -290,6 +290,28 @@ mod host {
     pub(in super::super) fn configure() {
         let on = std::env::var_os(SWITCH).is_none() || larp_core::switch::on(SWITCH);
         ON.store(on, Relaxed);
+        tracing::info!(
+            on,
+            "console instructions: insertq immediate sites call native thunks where they fault ({SWITCH}=0 emulates them each time)"
+        );
+    }
+
+    /// Sites whose bytes were replaced by a call, and sites refused, for the
+    /// periodic info stats line (`LARP_CLZERO_STATS`).
+    pub(in super::super) fn site_counts() -> (u64, u64) {
+        let mut patched = 0;
+        let mut refused = 0;
+        for slot in &TRIED {
+            let v = slot.load(Relaxed);
+            if v != 0 {
+                if v & 1 == 1 {
+                    patched += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        (patched, refused)
     }
 
     pub(super) fn tried_in(table: &[AtomicU64], at: u64) -> Option<bool> {

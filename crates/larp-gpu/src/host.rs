@@ -13438,6 +13438,10 @@ impl Host {
         if let Some(title) = tail {
             let name = if matches!(prelude.as_slice(), [PreludeWork::TitleBarriers(_)]) {
                 "layer: title's barriers"
+            } else if prelude.iter().all(|w| matches!(w, PreludeWork::FedSnapshots(_))) {
+                "layer: fed snapshots"
+            } else if prelude.iter().all(|w| matches!(w, PreludeWork::Fills(_))) {
+                "layer: fills"
             } else {
                 "layer: submission maintenance"
             };
@@ -13473,7 +13477,8 @@ impl Host {
                 let name = match &work {
                     PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
                     PreludeWork::TitleBarriers(_) => "layer: title's barriers",
-                    PreludeWork::Fills(_) | PreludeWork::FedSnapshots(_) => "layer: preludes",
+                    PreludeWork::Fills(_) => "layer: fills",
+                    PreludeWork::FedSnapshots(_) => "layer: fed snapshots",
                 };
                 crate::cardzones::layer(list, false, name);
             }

@@ -1319,12 +1319,22 @@ fn maybe_start_clzero_stats_reporter() {
                     } else {
                         0.0
                     };
+                    let kind = |i: usize| BY_KIND.get(i).map_or(0, |k| k.load(Relaxed));
+                    let (insertq_patched, insertq_refused) = insertq_thunk::site_counts();
                     tracing::info!(
                         aligned_hits = aligned,
                         unaligned_fallbacks = unaligned,
                         aligned_pct = format_args!("{aligned_pct:.4}%"),
                         veh_emulated = emulated,
                         veh_queries = QUERIES.load(Relaxed),
+                        emulated_clzero = kind(0),
+                        emulated_monitorx = kind(1),
+                        emulated_mwaitx = kind(2),
+                        emulated_other = kind(3),
+                        wait_sites_patched = SITES_PATCHED.load(Relaxed),
+                        wait_sites_refused = SITES_REFUSED.load(Relaxed),
+                        insertq_sites_patched = insertq_patched,
+                        insertq_sites_refused = insertq_refused,
                         "clzero thunk stats"
                     );
                 }
