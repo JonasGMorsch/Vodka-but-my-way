@@ -6503,6 +6503,71 @@ const SPARE_MOST_TIGHT: u64 = 32 << 20;
 
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
+/// Fed CBV snapshot counters since the last periodic line: batches, payload
+/// copies, payload bytes, pad copies, pad bytes, slot hits in one list, new
+/// slots, keys another list of the same frame already snapshotted, destinations.
+static FED_SNAP_STATS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+const SNAP_BATCHES: usize = 0;
+const SNAP_COPIES: usize = 1;
+const SNAP_BYTES: usize = 2;
+const SNAP_PADS: usize = 3;
+const SNAP_PAD_BYTES: usize = 4;
+const SNAP_HITS: usize = 5;
+const SNAP_NEW: usize = 6;
+const SNAP_REPEATS: usize = 7;
+const SNAP_DESTS: usize = 8;
+
+/// Counts keys first snapshotted by one list of a frame and asked again by
+/// another list of the same frame (diagnostics for cross-list sharing).
+fn fed_snap_probe_new(key: (usize, u64, u32, u32)) {
+    use std::collections::HashSet;
+    static SEEN: std::sync::Mutex<Option<(u64, HashSet<(usize, u64, u32, u32)>)>> =
+        std::sync::Mutex::new(None);
+    let frame = crate::frame::current();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, set) = seen.get_or_insert_with(|| (frame, HashSet::new()));
+    if *at != frame {
+        *at = frame;
+        set.clear();
+    }
+    if !set.insert(key) {
+        FED_SNAP_STATS[SNAP_REPEATS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// One line per second with `LARP_CARD_TIMES`: how many fed frame-heap CBV
+/// snapshot batches, copies and bytes each frame took, and how much was reused.
+pub(crate) fn fed_snapshot_line(frames: f64) {
+    let s: [u64; FED_SNAP_STATS.len()] = std::array::from_fn(|i| {
+        FED_SNAP_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed)
+    });
+    if s.iter().all(|&v| v == 0) {
+        return;
+    }
+    let n = |v: u64| v as f64 / frames;
+    let kb = |v: u64| v as f64 / 1024.0 / frames;
+    macro_rules! say {
+        ($($line:tt)*) => {
+            if crate::cardzones::times() { tracing::info!($($line)*) } else { tracing::debug!($($line)*) }
+        };
+    }
+    say!(
+        "fed CBV snapshots per frame: batches {:.1}, payload copies {:.1} ({:.1} KB), pad copies {:.1} ({:.1} KB), \
+         destinations {:.1}, new slots {:.1}, reused in a list {:.1}, repeated by another list of the frame {:.1}",
+        n(s[SNAP_BATCHES]),
+        n(s[SNAP_COPIES]),
+        kb(s[SNAP_BYTES]),
+        n(s[SNAP_PADS]),
+        kb(s[SNAP_PAD_BYTES]),
+        n(s[SNAP_DESTS]),
+        n(s[SNAP_NEW]),
+        n(s[SNAP_HITS]),
+        n(s[SNAP_REPEATS]),
+    );
+}
+
 const CARD_CONST_FIRST: u64 = 256 << 10;
 /// Overflow slab size for `HostList::card_constants` (`1 MiB`).
 const CARD_CONST_FULL: u64 = 1 << 20;
@@ -6683,6 +6748,21 @@ struct FedSnapshot {
 
 impl FedSnapshots {
     fn record(&self, list: &ID3D12GraphicsCommandList7) {
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            FED_SNAP_STATS[SNAP_BATCHES].fetch_add(1, Relaxed);
+            FED_SNAP_STATS[SNAP_DESTS].fetch_add(self.destinations.len() as u64, Relaxed);
+            for c in &self.copies {
+                if c.copy_len != 0 {
+                    FED_SNAP_STATS[SNAP_COPIES].fetch_add(1, Relaxed);
+                    FED_SNAP_STATS[SNAP_BYTES].fetch_add(u64::from(c.copy_len), Relaxed);
+                }
+                if c.pad_len != 0 {
+                    FED_SNAP_STATS[SNAP_PADS].fetch_add(1, Relaxed);
+                    FED_SNAP_STATS[SNAP_PAD_BYTES].fetch_add(u64::from(c.pad_len), Relaxed);
+                }
+            }
+        }
         crate::barriers::fed_snapshots(list, self.sources.iter().map(|s| &s.buffer), &self.destinations, || {
             for copy in &self.copies {
                 let dst = &self.destinations[copy.slab_idx as usize];
@@ -19397,6 +19477,7 @@ impl HostList {
                 // Epoch changes invalidate draw bindings, but cannot change
                 // the pre-list bytes. Check before allocating another slab.
                 if let Some(&gpu) = c.slots.get(&key) {
+                    FED_SNAP_STATS[SNAP_HITS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(gpu);
                 }
                 if let Some((buffer, size, base)) = fresh.take() {
@@ -19430,6 +19511,8 @@ impl HostList {
                 let gpu = c.base + c.used;
                 c.used += room;
                 c.slots.insert(key, gpu);
+                FED_SNAP_STATS[SNAP_NEW].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                fed_snap_probe_new(key);
                 Ok(gpu)
             });
             match result {
@@ -22180,6 +22263,7 @@ impl Meter {
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
+        fed_snapshot_line(frames);
         crate::draw::srv_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
