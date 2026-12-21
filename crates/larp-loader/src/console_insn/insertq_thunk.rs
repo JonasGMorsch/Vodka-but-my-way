@@ -1,6 +1,6 @@
-//! `insertq` done natively: where it first faults, the instruction becomes a
-//! call to a thunk of SSE2 code that does its work, so it no longer raises
-//! an exception at every execution.
+//! SSE4a `insertq`/`extrq` done natively: where the instruction first faults,
+//! it becomes a call to a thunk of SSE2 code that does its work, so it no
+//! longer raises an exception at every execution.
 //!
 //! The title runs `insertq` (SSE4a, the console's processor has it) in code
 //! that runs every frame: on a host without SSE4a each execution was an
@@ -146,6 +146,69 @@ fn layout(dst: usize, src: usize, len: u8, index: u8) -> Option<Layout> {
     })
 }
 
+/// The slot of the thunk for `extrq xmm<dst>, len, index`: called in place of
+/// it, it shifts `dst`'s low quadword right by `index`, keeps the low `len`
+/// bits (`len & 63 == 0` is all 64) and zeros the high quadword; every other
+/// register and the flags stay as they were. Fields past bit 63 simply give
+/// the bits up to 63, as the emulator does.
+fn layout_extrq(dst: usize, len: u8, index: u8) -> Option<Layout> {
+    if dst > 15 {
+        return None;
+    }
+    let d = dst as u8;
+    let index = u32::from(index & 63);
+    let mask = super::field_mask(len);
+    // `prefix [REX] 0F op ModRM`, with `reg` in ModRM.reg and `rm` in ModRM.rm.
+    let sse = |code: &mut Vec<u8>, prefix: u8, op: u8, reg: u8, rm: u8, mode: u8| {
+        code.push(prefix);
+        let rex = 0x40 | (reg >> 3) << 2 | rm >> 3;
+        if rex != 0x40 {
+            code.push(rex);
+        }
+        code.extend_from_slice(&[0x0F, op, mode | (reg & 7) << 3 | (rm & 7)]);
+    };
+    let mut code = Vec::with_capacity(SLOT);
+    code.extend_from_slice(&PROLOG);
+    // psrlq xmm<d>, index (both lanes; the high one is masked to zero below)
+    sse(&mut code, 0x66, 0x73, 2, d, 0xC0);
+    code.push(index as u8);
+    // pand xmm<d>, [rip + mask]
+    sse(&mut code, 0x66, 0xDB, d, 5, 0x00);
+    let mask_disp = code.len();
+    code.extend_from_slice(&[0; 4]);
+    code.extend_from_slice(&EPILOG);
+    let ret = code.len();
+    code.push(0xC3);
+    // mask: the low `len` bits kept, the high quadword zeroed.
+    code.resize(code.len().next_multiple_of(16), 0xCC);
+    let mask_at = code.len();
+    code.extend_from_slice(&mask.to_le_bytes());
+    code.extend_from_slice(&0u64.to_le_bytes());
+    let disp = (mask_at - (mask_disp + 4)) as i32;
+    code[mask_disp..mask_disp + 4].copy_from_slice(&disp.to_le_bytes());
+    let unwind = code.len();
+    code.extend_from_slice(&[
+        0x01,
+        PROLOG.len() as u8,
+        1,
+        0,
+        PROLOG.len() as u8,
+        0x12,
+        0,
+        0,
+    ]);
+    let unwind_ret = code.len();
+    code.extend_from_slice(&[0x01, 0, 0, 0]);
+    let functions = code.len();
+    (functions + 2 * 12 <= SLOT).then_some(Layout {
+        bytes: code,
+        ret,
+        unwind,
+        unwind_ret,
+        functions,
+    })
+}
+
 /// The bytes a site of `n` bytes becomes: `call rel32` to the thunk, then a
 /// NOP over the rest, where the thunk returns.
 fn site_bytes(rel: i32, n: usize) -> Option<[u8; 8]> {
@@ -170,24 +233,31 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, resumes, site_counts};
+pub(super) use host::{configure, patch, patch_extrq, resumes, site_counts};
 
 #[cfg(windows)]
 mod host {
-    use super::{Layout, SITES, SLOT, SWITCH, layout, site_bytes, span};
+    use super::{Layout, SITES, SLOT, SWITCH, layout, layout_extrq, site_bytes, span};
     use std::sync::atomic::{
         AtomicBool, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
         RtlAddFunctionTable,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Memory::{
         MEM_IMAGE, MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
         PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, VirtualFree, VirtualProtect, VirtualQuery,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread,
+        SuspendThread, THREAD_SUSPEND_RESUME,
+    };
 
     /// Current thunk page and the bytes taken from it (mutated only while
     /// `REPLACING` is held).
@@ -385,6 +455,26 @@ mod host {
         len: u8,
         index: u8,
     ) {
+        unsafe { patch_site(at, next, dst, src, len, index, false) }
+    }
+
+    /// The same for `extrq xmm<dst>, len, index` ([`layout_extrq`]).
+    ///
+    /// # Safety
+    /// As [`patch`].
+    pub(in super::super) unsafe fn patch_extrq(at: u64, next: u64, dst: usize, len: u8, index: u8) {
+        unsafe { patch_site(at, next, dst, 0, len, index, true) }
+    }
+
+    unsafe fn patch_site(
+        at: u64,
+        next: u64,
+        dst: usize,
+        src: usize,
+        len: u8,
+        index: u8,
+        extract: bool,
+    ) {
         if !ON.load(Relaxed) || tried_in(&TRIED, at).is_some() || !has_free_slot_in(&TRIED) {
             return;
         }
@@ -397,16 +487,22 @@ mod host {
                 tried: &TRIED,
             };
             // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
-            match unsafe { replace_with(&state, at, next, dst, src, len, index) } {
+            let result = if extract {
+                unsafe { replace_with_extrq(&state, at, next, dst, len, index) }
+            } else {
+                unsafe { replace_with(&state, at, next, dst, src, len, index) }
+            };
+            let name = if extract { "extrq" } else { "insertq" };
+            match result {
                 Ok(()) => tracing::debug!(
                     at = format_args!("{at:#x}"),
-                    "console instruction: insertq calls a native thunk"
+                    "console instruction: {name} calls a native thunk"
                 ),
                 Err(why) => {
                     remember_in(&TRIED, at, false);
                     tracing::debug!(
                         at = format_args!("{at:#x}"),
-                        "console instruction: insertq left to emulation: {why}"
+                        "console instruction: {name} left to emulation: {why}"
                     );
                 }
             }
@@ -428,14 +524,32 @@ mod host {
         if !matches!(n, 6 | 7) {
             return Err("not 6 or 7 bytes");
         }
-        let (start, width) = span(at, n).ok_or("its bytes cross a 16-byte boundary")?;
-        if width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
-            return Err("no 16-byte compare-exchange");
+        let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
+        replace_located(state, at, next, slot)
+    }
+
+    /// [`patch_extrq`]'s work against explicit pool/table state.
+    pub(super) unsafe fn replace_with_extrq(
+        state: &State<'_>,
+        at: u64,
+        next: u64,
+        dst: usize,
+        len: u8,
+        index: u8,
+    ) -> Result<(), &'static str> {
+        let n = next.wrapping_sub(at) as usize;
+        if !matches!(n, 6 | 7) {
+            return Err("not 6 or 7 bytes");
         }
+        let slot = layout_extrq(dst, len, index).ok_or("not an XMM register")?;
+        replace_located(state, at, next, slot)
+    }
+
+    fn replace_located(state: &State<'_>, at: u64, next: u64, slot: Layout) -> Result<(), &'static str> {
+        let n = next.wrapping_sub(at) as usize;
         if !in_image_code(at) {
             return Err("not code of a mapped image");
         }
-        let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
         if !has_free_slot_in(state.tried) {
             return Err("no slot left to remember it");
         }
@@ -452,13 +566,128 @@ mod host {
         if !remember_in(state.tried, at, true) {
             return Err("no slot left to remember it");
         }
-        // SAFETY: `start..start + width` holds the site, in an image's code.
-        let written =
-            unsafe { exchange(start, width, (at - start) as usize, &old[..n], &new[..n]) };
+        // Most sites sit in one naturally aligned 8- or 16-byte word and
+        // change with one compare-exchange. A site spanning two 16-byte words
+        // (or a host without cmpxchg16b for a 16-byte span) has no single
+        // atomic word: pause the other threads while its bytes change (they
+        // stop at instruction boundaries, so each later runs the new call).
+        let atomic = span(at, n)
+            .filter(|&(_, width)| width == 8 || std::arch::is_x86_feature_detected!("cmpxchg16b"));
+        // SAFETY: the span holds the site, in an image's code.
+        let written = match atomic {
+            Some((start, width)) => unsafe {
+                exchange(start, width, (at - start) as usize, &old[..n], &new[..n])
+            },
+            None => unsafe { exchange_suspended(at, &old[..n], &new[..n]) },
+        };
         if written.is_err() {
             forget_patch_in(state.tried, at);
         }
         written
+    }
+
+    /// Replaces `old` with `new` at `at` between suspending every other
+    /// thread of this process and resuming them. Used only where no aligned
+    /// 8/16-byte compare-exchange covers the site. The calling thread holds
+    /// `REPLACING`; no allocation or lock of the title's happens while the
+    /// others are suspended.
+    ///
+    /// # Safety
+    /// `at..at + old.len()` is code of the process and holds `old`.
+    pub(super) unsafe fn exchange_suspended(at: u64, old: &[u8], new: &[u8]) -> Result<(), &'static str> {
+        let pid = unsafe { GetCurrentProcessId() };
+        let tid = unsafe { GetCurrentThreadId() };
+        // Allocate before any thread is suspended.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err("no thread snapshot");
+        }
+        let mut tids: Vec<u32> = Vec::new();
+        // SAFETY: THREADENTRY32 is plain data; dwSize is its own size.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        // SAFETY: `entry` is writable and `snapshot` is open.
+        if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid && entry.th32ThreadID != tid {
+                    tids.push(entry.th32ThreadID);
+                }
+                // SAFETY: as above.
+                if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        // SAFETY: our snapshot handle.
+        unsafe { CloseHandle(snapshot) };
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(tids.len());
+        for tid in tids {
+            // SAFETY: opens a thread of this process for suspending.
+            let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
+            if handle.is_null() {
+                continue;
+            }
+            // SAFETY: suspends a thread that is not this one.
+            if unsafe { SuspendThread(handle) } != u32::MAX {
+                handles.push(handle);
+            } else {
+                // SAFETY: our handle.
+                unsafe { CloseHandle(handle) };
+            }
+        }
+        let page = 4096u64;
+        let start = at & !(page - 1);
+        let end = (at + new.len() as u64 + page - 1) & !(page - 1);
+        let mut saved = [0u32; 2];
+        let mut pages = 0usize;
+        let mut protected = true;
+        let mut p = start;
+        while p < end {
+            if pages == saved.len() {
+                protected = false;
+                break;
+            }
+            let mut was = 0u32;
+            // SAFETY: code page(s) of the process, made writable while paused.
+            if unsafe { VirtualProtect(p as *const _, page as usize, PAGE_EXECUTE_READWRITE, &mut was) } == 0 {
+                protected = false;
+                break;
+            }
+            saved[pages] = was;
+            pages += 1;
+            p += page;
+        }
+        let mut result = Err("its protection cannot be changed");
+        if protected {
+            // SAFETY: these bytes were read from the site by the caller.
+            let here = unsafe { std::slice::from_raw_parts(at as *const u8, old.len()) };
+            if here == old {
+                // SAFETY: paused threads cannot observe a partial write, and
+                // their instruction pointers are at instruction boundaries.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
+                    FlushInstructionCache(GetCurrentProcess(), at as *const _, new.len());
+                }
+                result = Ok(());
+            } else {
+                result = Err("its bytes are not the instruction's");
+            }
+        }
+        for (i, &was) in saved[..pages].iter().enumerate() {
+            let mut ignored = 0u32;
+            let page_at = start + i as u64 * page;
+            // SAFETY: restores the protection found above (also after a
+            // failure on a later page).
+            unsafe { VirtualProtect(page_at as *const _, page as usize, was, &mut ignored) };
+        }
+        for handle in handles {
+            // SAFETY: our suspended thread handle.
+            unsafe {
+                ResumeThread(handle);
+                CloseHandle(handle);
+            }
+        }
+        result
     }
 
     fn in_image_code(at: u64) -> bool {
@@ -967,6 +1196,96 @@ mod tests {
         // SAFETY: the handler added above; the test page.
         unsafe {
             RemoveVectoredExceptionHandler(veh);
+            VirtualFree(page as _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// `extrq` thunks run natively for the fields (including whole-quadword
+    /// and edge masks) and match the emulator: low quadword shifted and
+    /// masked, high quadword zero, every other XMM lane unchanged.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn extrq_thunks_do_what_the_emulator_does() {
+        use super::layout_extrq;
+        use std::arch::x86_64::__m128i;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let fields = [
+            (8u8, 0u8),
+            (0x18, 0),
+            (0x10, 0x10),
+            (0x10, 0x30),
+            (8, 8),
+            (0, 0),
+            (1, 63),
+            (63, 1),
+        ];
+        let d0 = 0x0123_4567_89AB_CDEFu64;
+        // SAFETY: one RWX scratch page for the slot under test.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as *mut u8;
+        assert!(!page.is_null());
+        for dst in [1usize, 9] {
+            for &(len, index) in &fields {
+                let slot = layout_extrq(dst, len, index).expect("an extrq thunk");
+                // SAFETY: slot.bytes fits the scratch page.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), page, slot.bytes.len());
+                }
+                let want = super::super::extrq(d0, len, index);
+                let thunk = page as u64;
+                // xmm1 and xmm9 carry the inputs; the thunk writes one of them.
+                let mut x1: __m128i = unsafe { std::mem::transmute([d0, 0x5555u64]) };
+                let mut x9: __m128i = unsafe { std::mem::transmute([d0, 0x5555u64]) };
+                // SAFETY: `thunk` is a leaf ending in `ret`; xmm1 and xmm9 are declared inout.
+                unsafe {
+                    std::arch::asm!(
+                        "call {thunk}",
+                        thunk = in(reg) thunk,
+                        inout("xmm1") x1,
+                        inout("xmm9") x9,
+                    );
+                }
+                let got: [u64; 2] = unsafe { std::mem::transmute(if dst == 1 { x1 } else { x9 }) };
+                assert_eq!(got, [want, 0], "dst {dst} len {len} index {index}");
+                let other: [u64; 2] = unsafe { std::mem::transmute(if dst == 1 { x9 } else { x1 }) };
+                assert_eq!(other, [d0, 0x5555u64]);
+            }
+        }
+        // SAFETY: our scratch page.
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn suspended_exchange_patches_bytes_across_a_sixteen_byte_boundary() {
+        use super::host::exchange_suspended;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: one RWX test page.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as *mut u8;
+        assert!(!page.is_null());
+        let old = [0xF2u8, 0x0F, 0x78, 0xC0, 0x08, 0x08];
+        let new = [0xE8u8, 1, 2, 3, 4, 0x90];
+        // SAFETY: bytes at offset 14 of the page; guard bytes around them.
+        unsafe {
+            std::ptr::write_bytes(page, 0xCC, 64);
+            std::ptr::copy_nonoverlapping(old.as_ptr(), page.add(14), old.len());
+        }
+        // SAFETY: code page(s) we own, holding `old` at offset 14 (mod 16 = 14).
+        let result = unsafe { exchange_suspended(page as u64 + 14, &old, &new) };
+        assert_eq!(result, Ok(()));
+        // SAFETY: plain reads of our page.
+        unsafe {
+            let patched = std::slice::from_raw_parts(page.add(14), new.len());
+            assert_eq!(patched, new);
+            assert_eq!(*page.add(13), 0xCC);
+            assert_eq!(*page.add(14 + new.len()), 0xCC);
             VirtualFree(page as _, 0, MEM_RELEASE);
         }
     }

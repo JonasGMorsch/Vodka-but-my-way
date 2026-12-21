@@ -742,10 +742,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     }
     let (name, bit) = op.kind();
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
-        tracing::debug!(
-            at = format_args!("{rip:#x}"),
-            "console instruction: emulating {name}"
-        );
+        if clzero_stats_enabled() {
+            tracing::info!(
+                at = format_args!("{rip:#x}"),
+                "console instruction: emulating {name}"
+            );
+        } else {
+            tracing::debug!(
+                at = format_args!("{rip:#x}"),
+                "console instruction: emulating {name}"
+            );
+        }
     }
     if let Some(kind) = BY_KIND.get(op.tally()) {
         kind.fetch_add(1, Relaxed);
@@ -849,6 +856,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             }
         }
         Op::Extrq { dst, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: the instruction the processor ran, ending at `next`.
+                unsafe { insertq_thunk::patch_extrq(ctx.Rip, next, dst, len, index) };
+            }
             // SAFETY: an exception's context carries the XMM registers.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let (len, index) = match field {
