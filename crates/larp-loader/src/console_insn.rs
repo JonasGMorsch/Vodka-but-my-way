@@ -1756,7 +1756,7 @@ pub(crate) unsafe fn patch_clzero_loops(
             unsafe { std::ptr::write_bytes(ptr_block, 0xCC, 4096) };
             for &(ptr, limit, slot) in &usable {
                 let scratch = (1u8..16)
-                    .find(|&r| r != ptr && r != limit)
+                    .find(|&r| r != 4 && r != ptr && r != limit)
                     .expect("a scratch register");
                 let code = build_zero_pointer_thunk(ptr, limit, scratch);
                 debug_assert!(code.len() <= ZERO_PTR_THUNK_SIZE);
