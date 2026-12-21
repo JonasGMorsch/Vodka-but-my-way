@@ -551,7 +551,7 @@ fn array_adaptation_keeps_plane_and_lod_and_bundle_order() {
 }
 
 fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
-    if !crate::cardzones::draws_by_pipeline() {
+    if !(cfg!(feature = "diagnostics") && crate::cardzones::draws_by_pipeline()) {
         return;
     }
     if uav {
@@ -584,7 +584,8 @@ fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
 
 #[inline]
 fn inc_promoted_more(idx: usize, n: u64) {
-    if crate::cardzones::draws_by_pipeline() {
+    // Pure diagnostics: keep the shared atomic counters out of release builds.
+    if cfg!(feature = "diagnostics") && crate::cardzones::draws_by_pipeline() {
         PROMOTED_MORE_STATS[idx].fetch_add(n, Ordering::Relaxed);
     }
 }
@@ -595,14 +596,14 @@ const BUNDLE_SLOTS_AT_ONCE: u32 = 64;
 
 #[inline]
 fn inc_promoted_srv(idx: usize) {
-    if crate::cardzones::draws_by_pipeline() {
+    if cfg!(feature = "diagnostics") && crate::cardzones::draws_by_pipeline() {
         PROMOTED_SRV_STATS[idx].fetch_add(1, Ordering::Relaxed);
     }
 }
 
 #[inline]
 fn inc_promoted_table_srv(idx: usize) {
-    if crate::cardzones::draws_by_pipeline() {
+    if cfg!(feature = "diagnostics") && crate::cardzones::draws_by_pipeline() {
         PROMOTED_TABLE_SRV_STATS[idx].fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -5028,13 +5029,17 @@ enum Steady {
     Held { writes: bool },
     Object,
     Texture,
+    /// A buffer view with nothing to make readable at any use.
+    FreeBuffer,
+    /// A texture view with nothing to make readable at any use.
+    FreeTexture,
 }
 
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
-            Steady::Read | Steady::Any => Lasts::Buffers,
-            Steady::Texture => Lasts::Textures,
+            Steady::Read | Steady::Any | Steady::FreeBuffer => Lasts::Buffers,
+            Steady::Texture | Steady::FreeTexture => Lasts::Textures,
             Steady::Held { .. } => Lasts::List,
             Steady::Object => Lasts::Opening,
         }
@@ -5079,28 +5084,24 @@ impl Seen {
     /// Whether slot `n`'s view was made readable for a use of `kind` in
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
-    fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
-        self.ready_with(n, kind, texture, |seen| {
-            if texture { seen.textures_now(list) } else { seen.refreshes_now(list) }
-        })
-    }
-
     #[inline]
-    fn ready_with(
-        &mut self,
-        n: usize,
-        kind: ResourceType,
-        texture: bool,
-        sync: impl FnOnce(&mut Self),
-    ) -> Option<Lasts> {
-        // Test the local bitset before syncing: `sync` can only clear bits,
+    fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        // Test the local bitset before syncing: syncing can only clear bits,
         // never set them, so a 0 bit avoids atomic loads on `HostList`.
         if texture {
             if kind != ResourceType::Srv || !self.texture.test(n) {
                 return None;
             }
-            sync(self);
-            self.texture.test(n).then_some(Lasts::Textures)
+            let writes = list.texture_writes();
+            if writes != self.textures {
+                self.textures = writes;
+                self.texture.clear();
+                self.textures_emptied += 1;
+                if !self.texture.test(n) {
+                    return None;
+                }
+            }
+            Some(Lasts::Textures)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
@@ -5108,20 +5109,36 @@ impl Seen {
             if !self.write.test(n) {
                 return None;
             }
-            sync(self);
-            self.write.test(n).then_some(Lasts::Buffers)
+            let refresh = list.refresh_key().1;
+            if refresh != self.refresh {
+                self.refresh = refresh;
+                self.read.clear();
+                self.write.clear();
+                self.buffers_emptied += 1;
+                if !self.write.test(n) {
+                    return None;
+                }
+            }
+            Some(Lasts::Buffers)
+        } else if self.owned_read.test(n) {
+            Some(Lasts::List)
+        } else if self.object_read.test(n) {
+            Some(Lasts::Opening)
         } else {
-            if self.owned_read.test(n) {
-                return Some(Lasts::List);
-            }
-            if self.object_read.test(n) {
-                return Some(Lasts::Opening);
-            }
             if !self.read.test(n) {
                 return None;
             }
-            sync(self);
-            self.read.test(n).then_some(Lasts::Buffers)
+            let refresh = list.refresh_key().1;
+            if refresh != self.refresh {
+                self.refresh = refresh;
+                self.read.clear();
+                self.write.clear();
+                self.buffers_emptied += 1;
+                if !self.read.test(n) {
+                    return None;
+                }
+            }
+            Some(Lasts::Buffers)
         }
     }
 
@@ -5164,9 +5181,13 @@ impl Seen {
                     self.texture.set(n);
                 }
             }
-            Steady::Texture => {
+            Steady::Texture | Steady::FreeTexture => {
                 self.textures_now(list);
                 self.texture.set(n);
+            }
+            Steady::FreeBuffer => {
+                self.refreshes_now(list);
+                self.read.set(n);
             }
         }
     }
@@ -5241,10 +5262,12 @@ struct Bits {
 }
 
 impl Bits {
+    #[inline(always)]
     fn test(&self, n: usize) -> bool {
         self.words.get(n / 64).is_some_and(|w| w & 1 << (n % 64) != 0)
     }
 
+    #[inline(always)]
     fn set(&mut self, n: usize) {
         let at = n / 64;
         if at >= self.words.len() {
@@ -5256,6 +5279,7 @@ impl Bits {
         self.words[at] |= 1 << (n % 64);
     }
 
+    #[inline]
     fn clear(&mut self) {
         for &at in &self.set {
             self.words[at as usize] = 0;
@@ -8967,7 +8991,12 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
+                let used = if cfg!(feature = "diagnostics") {
+                    &plan.table_used
+                } else {
+                    &plan.sampler_used
+                };
+                self.sampler_tables(list, used, compute);
                 None
             };
             #[cfg(feature = "diagnostics")]
@@ -16884,6 +16913,14 @@ fn readable(
                 if steady_texture_read(side, placed.is_some(), copy.flags(), copy.rest(), depth_read_sticky()) {
                     steady = Some(Steady::Texture);
                 }
+            } else if placed.is_none() && alias.is_none() {
+                // No host copy and no alias: nothing was made readable and
+                // nothing is owed at a later use in the list.
+                steady = Some(if view.is_buffer() {
+                    Steady::FreeBuffer
+                } else {
+                    Steady::FreeTexture
+                });
             }
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {
@@ -16933,7 +16970,17 @@ fn readable(
                 }
             }
         }
-        _ => {}
+        _ => {
+            if kind == ResourceType::Srv {
+                // No branch above made anything readable or noted a use:
+                // nothing is owed at later uses in the list either.
+                steady = Some(if view.is_buffer() {
+                    Steady::FreeBuffer
+                } else {
+                    Steady::FreeTexture
+                });
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     drawstat::add(found, 1);

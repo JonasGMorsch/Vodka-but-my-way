@@ -675,6 +675,9 @@ pub(crate) struct Plan {
     pub(crate) structure_user: [Option<(u8, u32)>; larp_shader::emit::sites::RTAS_VIEWS as usize],
     /// The used-resource entries read through tables.
     pub(crate) table_used: Vec<larp_shader::UsedResource>,
+    /// The sampler-kind entries of `table_used`: the only ones a bind
+    /// mirrors into a bound sampler heap (`State::sampler_tables`).
+    pub(crate) sampler_used: Vec<larp_shader::UsedResource>,
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
@@ -808,6 +811,11 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let sampler_used: Vec<_> = table_used
+            .iter()
+            .filter(|u| u.kind == larp_shader::ResourceType::Sampler)
+            .copied()
+            .collect();
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -885,6 +893,7 @@ impl Plan {
             biased,
             structure_user,
             table_used,
+            sampler_used,
             tables,
         }
     }

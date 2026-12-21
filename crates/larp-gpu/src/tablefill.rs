@@ -829,25 +829,32 @@ pub(crate) fn add(n: N, by: u64) {
     add_slow(n, by);
 }
 
-#[cold]
-#[inline(never)]
+#[inline]
 fn add_slow(n: N, by: u64) {
     LOCAL.with(|l| {
         let c = &l.counts[n as usize];
         c.set(c.get() + by);
-        l.adds.set(l.adds.get() + 1);
-        if l.adds.get() == TOGETHER {
-            l.adds.set(0);
-            for (total, mine) in TOTAL.iter().zip(&l.counts) {
-                match mine.replace(0) {
-                    0 => {}
-                    v => {
-                        total.fetch_add(v, Relaxed);
-                    }
-                }
-            }
+        let adds = l.adds.get() + 1;
+        if adds == TOGETHER {
+            flush_local(l);
+        } else {
+            l.adds.set(adds);
         }
     });
+}
+
+#[cold]
+#[inline(never)]
+fn flush_local(l: &Local) {
+    l.adds.set(0);
+    for (total, mine) in TOTAL.iter().zip(&l.counts) {
+        match mine.replace(0) {
+            0 => {}
+            v => {
+                total.fetch_add(v, Relaxed);
+            }
+        }
+    }
 }
 
 /// The counts since the last call with `seen`, per frame.
