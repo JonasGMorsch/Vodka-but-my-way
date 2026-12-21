@@ -398,10 +398,12 @@ pub(crate) enum CopyClass {
     Taken = 2,
     /// Pieces' bytes (`crate::pieces`, [`Host::pieces_send`]).
     Pieces = 3,
+    /// Fed frame-heap CBV snapshots (`prelude_card_snapshot`).
+    Snapshots = 4,
 }
 
 /// How many [`CopyClass`]es there are.
-const COPY_CLASSES: usize = 4;
+const COPY_CLASSES: usize = 5;
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
@@ -2031,12 +2033,19 @@ pub(crate) fn copy_line(frames: f64) {
         return;
     }
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
-    let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    let [h, o, t, w, sn] = [
+        CopyClass::Heap,
+        CopyClass::Object,
+        CopyClass::Taken,
+        CopyClass::Pieces,
+        CopyClass::Snapshots,
+    ]
+    .map(class);
     say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, of them {:.1} for submissions \
-         with no call of their own to take them, {:.1} fence signals; host submissions put behind it {:.1}, of them \
-         {:.1} it had not reached",
+         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of fed snapshots {:.1} ({:.2}); {:.1} lists, \
+         of them {:.1} for submissions with no call of their own to take them, {:.1} fence signals; host submissions \
+         put behind it {:.1}, of them {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -2045,6 +2054,8 @@ pub(crate) fn copy_line(frames: f64) {
         t.1,
         w.0,
         w.1,
+        sn.0,
+        sn.1,
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_LIST_ALONE_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
@@ -6784,6 +6795,50 @@ impl FedSnapshots {
             }
         });
     }
+}
+
+/// Records every fed frame-heap CBV snapshot copy of a submission on the copy
+/// queue ([`CopyBatch`]): the sources are fed-heap shadow buffers the copy
+/// queue fills, so the same queue's order puts those writes before these
+/// copies; the host queues then wait once on the copy queue's fence
+/// ([`Host::behind_copies`]). Returns whether any copy was recorded.
+fn record_fed_snapshots(host: &Host, batch: &mut CopyBatch, batches: &[FedSnapshots]) -> bool {
+    let mut copies: Vec<CopyUp<&ID3D12Resource>> = Vec::new();
+    let mut sent = false;
+    for snapshots in batches {
+        copies.clear();
+        for copy in &snapshots.copies {
+            let dst = &snapshots.destinations[copy.slab_idx as usize];
+            let at = u64::from(copy.dst_offset);
+            if copy.copy_len != 0 {
+                let src = &snapshots.sources[copy.src_idx as usize].buffer;
+                copies.push(CopyUp {
+                    class: CopyClass::Snapshots,
+                    to: dst,
+                    from: src,
+                    offset: copy.src_offset,
+                    at,
+                    len: u64::from(copy.copy_len),
+                });
+            }
+            if copy.pad_len != 0 {
+                let zeros = snapshots.zeros.expect("padded fed CBV snapshot has its zeros source");
+                copies.push(CopyUp {
+                    class: CopyClass::Snapshots,
+                    to: dst,
+                    from: zeros,
+                    offset: 0,
+                    at: at + u64::from(copy.copy_len),
+                    len: u64::from(copy.pad_len),
+                });
+            }
+        }
+        if !copies.is_empty() {
+            batch.record(host, &copies, false);
+            sent = true;
+        }
+    }
+    sent
 }
 
 impl Recording {
@@ -17092,6 +17147,7 @@ impl Host {
             static SUBMIT_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
             static SUBMIT_LISTS: std::cell::RefCell<Vec<Option<ID3D12CommandList>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_PRELUDE: std::cell::RefCell<Vec<PreludeWork<CardFill>>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SUBMIT_SNAPS: std::cell::RefCell<Vec<FedSnapshots>> = std::cell::RefCell::new(Vec::new());
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_RANGES: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -17105,6 +17161,12 @@ impl Host {
         let mut batch = SUBMIT_BATCH.take();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
+        let mut snap_batches = SUBMIT_SNAPS.take();
+        snap_batches.clear();
+        // Where the copy queue is a hardware queue of its own, fed snapshot
+        // copies go there instead of into graphics prelude lists; where it
+        // shares the graphics queue they stay in the prelude as before.
+        let snapshots_on_copies = crate::vendor::policy().copy_queue_parallel;
         let mut title_tail: Option<&HostList> = None;
         let fold_barriers = !own && !dred_on();
         #[cfg(feature = "diagnostics")]
@@ -17257,16 +17319,23 @@ impl Host {
             let repeat = list.repeat();
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
-            // Flush the batch here even if its draw was culled. A folded
-            // barrier-only list must not carry it into the next group.
+            // Where the copy queue runs beside the graphics queue, fed
+            // frame-heap CBV snapshots are copied there once every fed-heap
+            // write of the submission is queued, not as a graphics prelude
+            // list (20 tiny lists and ~5000 copies a frame).
             let snapshots = list.take_fed_snapshots(&mut noted);
             let has_snapshots = snapshots.is_some();
             if let Some(batch) = snapshots {
-                prelude.push(PreludeWork::FedSnapshots(batch));
+                if snapshots_on_copies {
+                    snap_batches.push(batch);
+                } else {
+                    prelude.push(PreludeWork::FedSnapshots(batch));
+                }
             }
+            let prelude_snapshots = has_snapshots && !snapshots_on_copies;
             let released = list.released();
             let write_mark = late && list.ends_at_write();
-            let folded = list.fold_barriers(fold_barriers && !released && !has_snapshots, unique, || {
+            let folded = list.fold_barriers(fold_barriers && !released && !prelude_snapshots, unique, || {
                 can_fold_here(title_tail.is_some(), !prelude.is_empty(), write_mark, || {
                     let next = runs.get(i + 1)?;
                     if next.released() {
@@ -17284,7 +17353,7 @@ impl Host {
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let separate = false;
-            let standalone = if send_title_list || has_snapshots || write_mark || separate {
+            let standalone = if send_title_list || prelude_snapshots || write_mark || separate {
                 let tail = title_tail.take();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
                 if let Some(title) = tail {
@@ -17443,6 +17512,14 @@ impl Host {
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
         }
+        let snapshots_sent = if snap_batches.is_empty() {
+            false
+        } else {
+            record_fed_snapshots(self, &mut copy_batch, &snap_batches)
+        };
+        debug_assert!(!snapshots_sent || snapshots_on_copies);
+        snap_batches.clear();
+        SUBMIT_SNAPS.set(snap_batches);
         copy_batch.flush(self, this_submission);
         // The last drain is taken: the uploads recorded for this call go to
         // the front of its helper lists.
@@ -17473,6 +17550,12 @@ impl Host {
         let card = self.card_before(
             &mut submitted, queue, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut(),
         );
+        if snapshots_sent {
+            // The lists read the snapshot slabs: the queue waits for the copy
+            // queue's fence, which covers the fed-heap writes and the snapshot
+            // copies queued behind them.
+            self.behind_copies(queue);
+        }
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }

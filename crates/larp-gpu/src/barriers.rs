@@ -1632,13 +1632,7 @@ pub(crate) fn fed_snapshots<'a>(
     let _ = sources;
     let after = snapshot_barriers(compute, slabs.iter().map(Interface::as_raw));
     copy();
-    // Diagnostics only: LARP_FED_SNAP_BARRIERS=0 drops the slab release
-    // barrier to measure what it costs on the GPU.
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var("LARP_FED_SNAP_BARRIERS").map_or(true, |v| v.trim() != "0"));
-    if on {
-        record_buffers_on(list, &after);
-    }
+    record_buffers_on(list, &after);
 }
 
 /// Scoped enhanced buffer barriers before copying a GPU shadow into the list's

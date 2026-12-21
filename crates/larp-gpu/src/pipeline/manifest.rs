@@ -427,8 +427,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PATCH_WAITS",
     // Loader: runs insertq natively where it first faults, not a shader.
     "LARP_PATCH_INSERTQ",
-    // Diagnostics: fed CBV snapshot prelude barrier switch.
-    "LARP_FED_SNAP_BARRIERS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
