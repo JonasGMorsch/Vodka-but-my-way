@@ -14637,7 +14637,7 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+    fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) -> Option<u64> {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
@@ -14648,8 +14648,9 @@ impl Host {
         let drain_take_prof = crate::prefprof::T::new(crate::prefprof::TEX_DRAIN_TAKE);
         let drained = crate::texevents::take();
         drop(drain_take_prof);
+        let mut remake_seq = None;
         if let Some(drained) = drained {
-            self.texture_drain(number, drained, coalesce);
+            remake_seq = self.texture_drain(number, drained, coalesce);
         }
         drop(drain_prof);
         let due_prof = crate::prefprof::T::new(crate::prefprof::TEX_DUE);
@@ -14681,10 +14682,16 @@ impl Host {
             }
         }
         drop(linger_prof);
+        remake_seq
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
+    fn texture_drain(
+        &self,
+        number: u64,
+        mut drained: crate::texevents::Drained,
+        coalesce: Option<&mut PreludeSends>,
+    ) -> Option<u64> {
         let rec_prof = crate::prefprof::T::new(crate::prefprof::TEX_DRAIN_REC);
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
@@ -14780,12 +14787,14 @@ impl Host {
         );
         drop(tail_ret);
         let tail_mir = crate::prefprof::T::new(crate::prefprof::TAIL_MIRRORS);
-        crate::descriptor::remake_batch(&drained.mirrors, crate::descriptor::host::By::Drain, false);
+        let mirrors = std::mem::take(&mut drained.mirrors);
+        let remake_seq = crate::descriptor::remake_batch_offload(mirrors, crate::descriptor::host::By::Drain, false);
         drop(tail_mir);
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
         let tail_rem = crate::prefprof::T::new(crate::prefprof::TAIL_REMAKES);
         crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain, true);
         drop(tail_rem);
+        remake_seq
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -17696,28 +17705,15 @@ impl Host {
         let pool_prof = crate::prefprof::T::new(crate::prefprof::TEX_POOLHEAP);
         crate::poolheap::send(self);
         drop(pool_prof);
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, prelude_sends.as_mut());
-        // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
-        // one while a write lock on it was open, against the lock now; and
-        // the check's sweep, once a frame.
-        // An object a list used under an open write lock: the title wrote
-        // the bytes the list reads before it recorded the use, and the
-        // close that would send them up has not come or comes later. Its
-        // bytes as they are now go up ahead of this submission, as the
-        // console's GPU reads them when the list runs.
-        // Each object goes up once a submission however many of its lists used it: every
-        // upload lands ahead of all of them and reads the same title memory.
+        // Buffer objects (`crate::bufobj`): collect the open-use objects of
+        // this submission now and start their uploads on the kept workers, so
+        // that copy runs while the texture sends below are prepared; the join
+        // sits after the texture send and before the copy list records them.
         thread_local! {
             static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
                 std::cell::RefCell::new(FastSet::default());
         }
-        let obj_prof = crate::prefprof::T::new(crate::prefprof::TEX_OBJECTS);
         let mut obj_used: u64 = 0;
-        let mut obj_search = std::time::Duration::ZERO;
-        // Collect the submission's open-use objects first: each object's
-        // upload copy is independent, so large batches spread over the kept
-        // threads (sized from the host's logical CPUs).
         let mut object_jobs: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
         SENT_OBJECTS.with(|cell| {
             let mut sent_objects = cell.borrow_mut();
@@ -17743,30 +17739,24 @@ impl Host {
                 l.recycle_open_uses(used);
             }
         });
-        let object_bytes: usize = object_jobs.iter().map(|o| o.len as usize).sum();
-        if object_jobs.len() >= 2 && object_bytes >= (256 << 10) {
+        let object_pending = (!object_jobs.is_empty()).then(|| {
+            crate::shadow::wide_for_each_async(object_jobs, |object| {
+                crate::bufobj::lock_event(&object);
+                let closed = crate::shadow::object_written(&object);
+                if matches!(closed, crate::bufobj::Closed::Sent) {
+                    crate::bufobj::sent_at_submission(object.len as u64);
+                }
+            })
+        });
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        let remake_seq = self.texture_send(this_submission, prelude_sends.as_mut());
+        let obj_prof = crate::prefprof::T::new(crate::prefprof::TEX_OBJECTS);
+        let mut obj_search = std::time::Duration::ZERO;
+        if let Some(pending) = object_pending {
             let started = crate::prefprof::on().then(std::time::Instant::now);
-            crate::shadow::wide_for_each(object_jobs, |object| {
-                crate::bufobj::lock_event(&object);
-                let closed = crate::shadow::object_written(&object);
-                if matches!(closed, crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
-            });
+            pending.join();
             if let Some(at) = started {
-                obj_search += at.elapsed();
-            }
-        } else {
-            for object in object_jobs {
-                crate::bufobj::lock_event(&object);
-                let search_at = crate::prefprof::on().then(std::time::Instant::now);
-                let closed = crate::shadow::object_written(&object);
-                if let Some(at) = search_at {
-                    obj_search += at.elapsed();
-                }
-                if matches!(closed, crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
+                obj_search = at.elapsed();
             }
         }
         if crate::prefprof::on() {
@@ -17857,6 +17847,9 @@ impl Host {
             list.finish_pending_close();
         }
         drop(close_prof);
+        // The texture-drain mirror batch ran beside the uploads and copy
+        // recording; its slots must be in place before the lists execute.
+        crate::descriptor::remake_batch_join(remake_seq);
         let prepared = std::time::Instant::now();
         drop(sub_prof);
         let sendgroups_prof = crate::prefprof::T::new(crate::prefprof::SUB_SEND_GROUPS);

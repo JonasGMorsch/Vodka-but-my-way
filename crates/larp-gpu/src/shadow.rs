@@ -1612,6 +1612,45 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     }
 }
 
+/// A queued [`wide_for_each_async`] batch whose caller still has work to do
+/// before it needs the batch's results.
+pub(crate) trait WideJoin: Send + Sync {
+    fn join(&self);
+}
+
+impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideJoin for WideBatch<T, F> {
+    fn join(&self) {
+        self.wait_done();
+        if let Some(panic) = self.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+pub(crate) struct WidePending(std::sync::Arc<dyn WideJoin>);
+
+impl WidePending {
+    pub(crate) fn join(self) {
+        self.0.join();
+    }
+}
+
+/// Queues `work` over `items` on the kept wide workers ahead of queued
+/// background batches and returns at once. The caller prepares other work and
+/// calls [`WidePending::join`] before it needs the results.
+pub(crate) fn wide_for_each_async<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
+    items: Vec<T>,
+    work: F,
+) -> WidePending {
+    let workers = workers();
+    let batch = std::sync::Arc::new(WideBatch::new(items, work));
+    let task: std::sync::Arc<dyn WideTask> = batch.clone();
+    let join: std::sync::Arc<dyn WideJoin> = batch;
+    workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_front(task);
+    workers.more.notify_all();
+    WidePending(join)
+}
+
 /// Runs `jobs` through the same chunked pool as typed batches.
 fn wide(jobs: Vec<Job>) {
     wide_for_each(jobs, |job| job());

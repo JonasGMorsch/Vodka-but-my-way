@@ -239,8 +239,10 @@ fn budget_mb(ram: Option<u64>) -> usize {
         // Streaming repeats many decoded zlib blocks across camera changes;
         // a 2 GiB working set on large-RAM hosts lifts reuse from ~18% at
         // 768 MiB to ~29% (measured on the fast-drive route) without
-        // competing with the title's memory.
-        Some(48..) => 2048,
+        // competing with the title's memory. On 48 GiB+ hosts a 4 GiB set
+        // keeps the working set across longer camera revisits; resources
+        // shed it under memory pressure (`release_decoded`).
+        Some(48..) => 4096,
         Some(24..) => 512,
         Some(15..) => 192,
         _ => 0,
@@ -258,7 +260,7 @@ fn budget() -> usize {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
-            .min(2048);
+            .min(8192);
         tracing::info!(mb, "dstorage: decoded zlib working set");
         mb * MIB / SHARDS
     })

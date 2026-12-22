@@ -467,10 +467,7 @@ impl BatchHeap {
     }
 }
 
-pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
-    if handles.is_empty() {
-        return;
-    }
+fn remake_batch_sync(handles: &[u64], by: host::By, force_level_refresh: bool) {
     let mut last: Option<BatchHeap> = None;
     let mut batch = host::RemakeBatch::new(force_level_refresh, handles.len());
     for &handle in handles {
@@ -484,6 +481,103 @@ pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: b
             // Preserve first-bind replay, including a concurrent publication.
             with_host_or_pending(handle, |host, index| host.remake(index, handle, by, Some(&mut batch)));
         }
+    }
+}
+
+pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
+    if !handles.is_empty() {
+        remake_batch_sync(handles, by, force_level_refresh);
+    }
+}
+
+/// Textures whose levels or records changed are mirrored in descriptor slots
+/// on the submitting thread, but no later preparation step reads those slots
+/// before the submission's command lists are executed. A kept worker takes
+/// that batch while the submit thread records the texture/object uploads and
+/// the copy list, hiding the driver's descriptor creation behind that work.
+struct RemakeJob {
+    handles: Vec<u64>,
+    by: host::By,
+    force_level_refresh: bool,
+}
+
+struct RemakeOffload {
+    state: std::sync::Mutex<RemakeOffloadState>,
+    work: std::sync::Condvar,
+    done: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct RemakeOffloadState {
+    jobs: std::collections::VecDeque<(u64, RemakeJob)>,
+    next: u64,
+    completed: u64,
+}
+
+fn remake_worker(worker: std::sync::Arc<RemakeOffload>) {
+    loop {
+        let (seq, job) = {
+            let mut state = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = state.jobs.pop_front() {
+                    break job;
+                }
+                state = worker.work.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            remake_batch_sync(&job.handles, job.by, job.force_level_refresh);
+        }));
+        let mut state = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.completed = seq;
+        worker.done.notify_all();
+    }
+}
+
+fn remake_offload() -> Option<&'static RemakeOffload> {
+    static OFFLOAD: std::sync::OnceLock<Option<std::sync::Arc<RemakeOffload>>> = std::sync::OnceLock::new();
+    OFFLOAD
+        .get_or_init(|| {
+            let offload = std::sync::Arc::new(RemakeOffload {
+                state: std::sync::Mutex::new(RemakeOffloadState::default()),
+                work: std::sync::Condvar::new(),
+                done: std::sync::Condvar::new(),
+            });
+            let worker = offload.clone();
+            std::thread::Builder::new()
+                .name("larp-remake".into())
+                .spawn(move || remake_worker(worker))
+                .ok()
+                .map(|_| offload)
+        })
+        .as_deref()
+}
+
+/// Hands a drain's mirror batch to the kept worker (or runs it inline if no
+/// worker could start). Returns the sequence to wait for with
+/// [`remake_batch_join`] before the lists are handed to the card.
+pub(crate) fn remake_batch_offload(handles: Vec<u64>, by: host::By, force_level_refresh: bool) -> Option<u64> {
+    if handles.is_empty() {
+        return None;
+    }
+    let Some(offload) = remake_offload() else {
+        remake_batch_sync(&handles, by, force_level_refresh);
+        return None;
+    };
+    let mut state = offload.state.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = state.next;
+    state.next += 1;
+    state.jobs.push_back((seq, RemakeJob { handles, by, force_level_refresh }));
+    offload.work.notify_one();
+    Some(seq)
+}
+
+pub(crate) fn remake_batch_join(seq: Option<u64>) {
+    let Some(seq) = seq else { return };
+    let Some(offload) = remake_offload() else { return };
+    let mut state = offload.state.lock().unwrap_or_else(|e| e.into_inner());
+    while state.completed < seq {
+        state = offload.done.wait(state).unwrap_or_else(|e| e.into_inner());
     }
 }
 
