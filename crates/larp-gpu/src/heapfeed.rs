@@ -379,11 +379,14 @@ const SHARD_SCRATCH_CAP: usize = 1 << 20;
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
 const CHUNK_BUDGET: usize = MAX_SPAN_BYTES as usize;
-/// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 8 << 20;
+/// Maximum total gap bytes bridged across one flush batch. Dense 960p
+/// fast-drive frames queue ~14-17k small writes in one flush; an 8 MiB
+/// budget ran out mid-flush and split the rest into ~1,000 small copies
+/// (its CPU record cost and copy-queue overhead showed as a burst at the
+/// dense-cluster onset), so the budget leaves room for the whole flush.
+const MAX_BRIDGED_GAP_BYTES: u64 = 32 << 20;
 /// `LARP_HEAP_GAP_KB`: the total gap bytes one flush batch may bridge
-/// (default 1024 KiB; dense scenes bridge more per send than that, leaving
-/// thousands of unmerged small copies).
+/// (default 32 MiB).
 fn max_bridged_gap() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
