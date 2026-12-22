@@ -236,7 +236,11 @@ fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), 
 
 fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
-        Some(48..) => 768,
+        // Streaming repeats many decoded zlib blocks across camera changes;
+        // a 2 GiB working set on large-RAM hosts lifts reuse from ~18% at
+        // 768 MiB to ~29% (measured on the fast-drive route) without
+        // competing with the title's memory.
+        Some(48..) => 2048,
         Some(24..) => 512,
         Some(15..) => 192,
         _ => 0,

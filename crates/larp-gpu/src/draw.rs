@@ -4936,13 +4936,15 @@ impl StagedMemo {
         let ways = &self.data.entries[index];
         let i = usize::from(ways[0].key != key || ways[0].epoch < self.first_valid);
         let e = ways[i];
-        let c = record.carried;
-        let rec_has_carried = (c[0] | c[1] | c[2] | c[3] | c[4]) != 0;
         let result = if key != 0
             && e.epoch >= self.first_valid
             && e.key == key
-            && e.has_carried() == rec_has_carried
-            && (!rec_has_carried || carried_eq(self.data.details[index][i], c))
+            && {
+                let c = record.carried;
+                let rec_has_carried = (c[0] | c[1] | c[2] | c[3] | c[4]) != 0;
+                e.has_carried() == rec_has_carried
+                    && (!rec_has_carried || carried_eq(self.data.details[index][i], c))
+            }
             && shape.is_none_or(|expected| e.shape == expected)
             && let Some(n) = crate::descriptor::stage::numbered_in(base, slots, e.slot)
             && seen.named.test(n)

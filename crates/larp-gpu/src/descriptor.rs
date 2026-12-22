@@ -2116,7 +2116,28 @@ fn read_records_single_pass<T, O>(
     mut read: impl FnMut(u64) -> [u64; 4],
     pack: impl Fn([u64; 4]) -> O,
 ) {
-    for (entry, slot) in entries.iter().zip(out) {
+    // Each record read waits for its stripe and then its slot: both are
+    // scattered over the title's heaps. Look a few entries ahead so those
+    // cache misses overlap the validation of the current one.
+    const AHEAD: usize = 4;
+    for (i, (entry, slot)) in entries.iter().zip(out).enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(next) = entries.get(i + AHEAD) {
+            let handle = handle_of(next);
+            if handle != 0 && handle <= u64::MAX - 31 {
+                use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                let counter = stripe(handle);
+                // SAFETY: prefetch hints never fault; both addresses are
+                // inside this process's address space while the entries live.
+                unsafe {
+                    _mm_prefetch(std::ptr::from_ref(counter).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(handle as *const i8, _MM_HINT_T0);
+                    if handle & 63 == 32 {
+                        _mm_prefetch((handle + 32) as *const i8, _MM_HINT_T0);
+                    }
+                }
+            }
+        }
         let handle = handle_of(entry);
         *slot = if handle == 0 || handle > u64::MAX - 31 {
             pack([0; 4])
