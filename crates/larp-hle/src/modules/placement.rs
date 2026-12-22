@@ -52,11 +52,13 @@
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
 //!
-//! `LARP_AUDIO_CORES` defaults to `fast` (follow the frame pool). `primary`
-//! avoids SMT siblings for audio alone and `all` leaves layer audio workers unbound.
-//! With `LARP_CORES=title`, title audio threads keep their translated masks
-//! even when `LARP_AUDIO_CORES=primary` is set.
-//! `LARP_AUDIO_MMCSS=1` opts APU, DSP and time-critical title threads into
+//! `LARP_AUDIO_CORES` defaults to `auto` (`primary` when the bound domain has
+//! at least 8 physical cores, else `fast`). `fast` follows the frame pool,
+//! `primary` avoids SMT siblings for audio alone, and `all` leaves layer audio
+//! workers unbound. With `LARP_CORES=title`, title audio threads keep their
+//! translated masks even when `primary` or `auto` is set.
+//! `LARP_AUDIO_MMCSS` defaults to `auto` (enabled on hosts with at least 12
+//! physical fast cores) and opts APU, DSP and time-critical title threads into
 //! Pro Audio. XMA decoders retain their separate `LARP_AUDIO_PRIORITY` policy.
 //!
 //! `LARP_PRIORITY_BOOST=title` limits the title's wake-boost requests to its
@@ -360,6 +362,7 @@ struct Placement {
     bound: Option<usize>,
     primary: Option<usize>,
     physical: usize,
+    total_fast_physical: usize,
 }
 
 fn placement() -> Placement {
@@ -373,6 +376,17 @@ fn bound_to() -> Option<usize> {
 
 pub(crate) fn physical_fast_cores() -> usize {
     physical_or_estimate(placement().physical, effective_frame_threads())
+}
+
+pub(crate) fn total_fast_physical_cores() -> usize {
+    let p = placement();
+    if p.total_fast_physical != 0 { p.total_fast_physical } else { physical_fast_cores() }
+}
+
+pub(crate) fn bind_fast_thread() {
+    let thread = current_thread();
+    let _ = disable_thread_power_throttling(thread);
+    bind(thread, Side::Layer);
 }
 
 fn physical_or_estimate(physical: usize, logical: usize) -> usize {
@@ -393,6 +407,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
         let available = siblings & frame;
         all | (available & available.wrapping_neg())
     });
+    let total_fast_physical = cores.iter().filter(|&&(_, siblings)| siblings & fast & allowed != 0).count();
     let restrict = |mask: u64| (mask != 0 && mask != allowed).then_some(mask as usize);
     let bound = match mode {
         Mode::Fast => restrict(frame),
@@ -403,6 +418,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
         bound,
         primary: restrict(primary),
         physical: primary.count_ones() as usize,
+        total_fast_physical,
     }
 }
 
@@ -479,6 +495,7 @@ fn current_thread() -> *mut c_void {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum AudioCores {
+    Auto,
     Fast,
     Primary,
     All,
@@ -487,9 +504,10 @@ enum AudioCores {
 impl AudioCores {
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
-            Some("primary") => Self::Primary,
-            Some("all") => Self::All,
-            _ => Self::Fast,
+            Some(s) if s.eq_ignore_ascii_case("fast") => Self::Fast,
+            Some(s) if s.eq_ignore_ascii_case("primary") => Self::Primary,
+            Some(s) if s.eq_ignore_ascii_case("all") => Self::All,
+            _ => Self::Auto,
         }
     }
 
@@ -500,14 +518,21 @@ impl AudioCores {
 
     fn mask(self, selected: Placement) -> Option<usize> {
         match self {
+            Self::Auto => {
+                if selected.physical >= 8 {
+                    selected.primary.or(selected.bound)
+                } else {
+                    selected.bound
+                }
+            }
             Self::Fast => selected.bound,
             Self::Primary => selected.primary.or(selected.bound),
             Self::All => None,
         }
     }
 
-    fn overrides_title(self, mode: Mode) -> bool {
-        self == Self::Primary && mode != Mode::Title
+    fn overrides_title(self, mode: Mode, physical: usize) -> bool {
+        mode != Mode::Title && (self == Self::Primary || (self == Self::Auto && physical >= 8))
     }
 }
 
@@ -579,11 +604,29 @@ fn register_pro_audio() -> Option<ProAudio> {
     None
 }
 
-// Keep real-time MMCSS scheduling opt-in on hybrid and small CPUs, where
-// boosting more workers can starve the threads they depend on.
+fn resolve_audio_mmcss(value: Option<&str>, total_fast_physical: usize) -> bool {
+    if let Some(s) = value.map(str::trim) {
+        if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
+            return false;
+        }
+    }
+    total_fast_physical >= 12
+}
+
+// Enable real-time MMCSS scheduling automatically on >=12-core fast hosts
+// where Pro Audio workers cannot starve title/frame threads, and keep it
+// opt-in on hybrid and smaller CPUs.
 pub(crate) fn audio_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
+    *ON.get_or_init(|| {
+        resolve_audio_mmcss(
+            std::env::var("LARP_AUDIO_MMCSS").ok().as_deref(),
+            total_fast_physical_cores(),
+        )
+    })
 }
 
 /// Keep the returned guard for the whole worker loop. XMA can opt out of
@@ -1033,7 +1076,7 @@ fn set_thread_priority(
     }
     if priority == THREAD_PRIORITY_TIME_CRITICAL {
         let eco_qos_disabled = disable_thread_power_throttling(thread);
-        if AudioCores::get().overrides_title(mode()) {
+        if AudioCores::get().overrides_title(mode(), placement().physical) {
             bind_audio(thread, AudioCores::Primary);
         }
         static LOGGED: OnceLock<()> = OnceLock::new();
@@ -1215,10 +1258,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn audio_cores_mode_parsing_defaults_to_fast() {
-        for value in [None, Some("fast"), Some("invalid")] {
-            assert_eq!(AudioCores::parse(value), AudioCores::Fast);
+    fn audio_cores_mode_parsing_defaults_to_auto() {
+        for value in [None, Some("auto"), Some("invalid")] {
+            assert_eq!(AudioCores::parse(value), AudioCores::Auto);
         }
+        assert_eq!(AudioCores::parse(Some("fast")), AudioCores::Fast);
         assert_eq!(AudioCores::parse(Some(" primary ")), AudioCores::Primary);
         assert_eq!(AudioCores::parse(Some("all")), AudioCores::All);
     }
@@ -1233,9 +1277,35 @@ pub(crate) mod tests {
 
     #[test]
     fn primary_audio_preserves_translated_title_masks() {
-        assert!(!AudioCores::Primary.overrides_title(Mode::Title));
-        assert!(AudioCores::Primary.overrides_title(Mode::Fast));
-        assert!(!AudioCores::All.overrides_title(Mode::Fast));
+        assert!(!AudioCores::Primary.overrides_title(Mode::Title, 8));
+        assert!(AudioCores::Primary.overrides_title(Mode::Fast, 8));
+        assert!(AudioCores::Auto.overrides_title(Mode::Fast, 8));
+        assert!(!AudioCores::Auto.overrides_title(Mode::Fast, 6));
+        assert!(!AudioCores::Auto.overrides_title(Mode::Title, 8));
+        assert!(!AudioCores::All.overrides_title(Mode::Fast, 8));
+    }
+
+    #[test]
+    fn multi_core_audio_defaults_to_primary_mask_full_dsp_count_and_pro_audio_mmcss() {
+        let cores: Vec<_> = (0..16).map(|i| (0u8, 3u64 << (2 * i))).collect();
+        let allowed = 0xffff_ffffu64;
+        let fast = fastest_mask(&cores).unwrap();
+        let selected = select_cores(&cores, allowed, 0x0000_ffff, fast, Mode::Fast);
+        assert_eq!(selected.physical, 8);
+        assert_eq!(selected.total_fast_physical, 16);
+        assert_eq!(AudioCores::Auto.mask(selected), Some(0x0000_5555));
+
+        let six_core: Vec<_> = (0..6).map(|i| (1u8, 3u64 << (2 * i))).collect();
+        let six_fast = fastest_mask(&six_core).unwrap();
+        let six_selected = select_cores(&six_core, 0x0fff, six_fast, six_fast, Mode::Fast);
+        assert_eq!(six_selected.physical, 6);
+        assert_eq!(AudioCores::Auto.mask(six_selected), six_selected.bound);
+
+        assert!(super::resolve_audio_mmcss(None, 16));
+        assert!(super::resolve_audio_mmcss(None, 12));
+        assert!(!super::resolve_audio_mmcss(Some("0"), 16));
+        assert!(!super::resolve_audio_mmcss(None, 8));
+        assert!(super::resolve_audio_mmcss(Some("1"), 8));
     }
 
     #[test]
@@ -1345,10 +1415,15 @@ pub(crate) mod tests {
         // Each process reads the opt-in once. Exercise all settings without
         // changing the environment under other tests.
         let Ok(expected) = std::env::var("VODKA_TEST_AUDIO_MMCSS") else {
-            for value in [None, Some("0"), Some("1")] {
+            let default_expected = if super::resolve_audio_mmcss(None, super::total_fast_physical_cores()) {
+                "1"
+            } else {
+                "0"
+            };
+            for (value, exp) in [(None, default_expected), (Some("0"), "0"), (Some("1"), "1")] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child.args(["--exact", std::thread::current().name().unwrap()])
-                    .env("VODKA_TEST_AUDIO_MMCSS", value.unwrap_or("0"))
+                    .env("VODKA_TEST_AUDIO_MMCSS", exp)
                     .env_remove("LARP_AUDIO_MMCSS");
                 if let Some(value) = value {
                     child.env("LARP_AUDIO_MMCSS", value);

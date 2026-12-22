@@ -575,6 +575,8 @@ fn start_raw_input_thread() {
                     CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
                     KillTimer, MSG, RegisterClassExW, SetTimer, WM_TIMER, WNDCLASSEXW,
                 };
+                // Bind raw input and Frame Warp updates to the fast domain and opt out of EcoQoS.
+                crate::modules::placement::bind_fast_thread();
                 // SAFETY: raising this lightweight I/O thread avoids mouse jitter under heavy CPU load.
                 unsafe {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);

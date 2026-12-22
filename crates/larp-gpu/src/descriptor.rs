@@ -624,6 +624,36 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back a slice of `(heap, first, n)` dynamic slot chunks under a single
+/// `SHADER_HEAPS.read()` acquisition and one `HostHeap::next` lock per contiguous
+/// heap run (normally one lock total per recycled list).
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    if ranges.len() == 1 {
+        let (heap, first, n) = ranges[0];
+        release_dynamic(heap, first, n);
+        return;
+    }
+    let heaps = SHADER_HEAPS.read();
+    let mut i = 0;
+    while i < ranges.len() {
+        let heap = ranges[i].0;
+        let mut end = i + 1;
+        while end < ranges.len() && ranges[end].0 == heap {
+            end += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(&ranges[i..end]);
+        }
+        i = end;
+    }
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         if self.desc.shader_visible() {

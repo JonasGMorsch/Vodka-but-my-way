@@ -7045,6 +7045,7 @@ fn give_sizes(
             };
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
+            l.bump_indirect_epoch();
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             let offset = 8 * u64::from(slot.index);

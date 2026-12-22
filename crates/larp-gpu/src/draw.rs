@@ -1011,6 +1011,14 @@ pub(crate) struct State {
     /// Used with [`DrawFlags::host_view_cache`] off alone, where it expires
     /// with `const_raw_srv`: on, [`State::host_views`] has these views.
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64, bool), u32>,
+    /// `(HostList::id, refresh_epoch, indirect_epoch, gpu_write_epoch, stage::buffer_seq, objects_emptied)`
+    /// scoping `card_cbv_gpu_cache` and `card_const_raw_srv`.
+    card_cbv_key: (u64, u64, u64, u64, u64, u64),
+    /// Per-epoch GPU VAs from `HostList::card_constants` keyed by `(title_addr, size)`.
+    card_cbv_gpu_cache: crate::host::FastMap<(u64, u32), u64>,
+    /// Per-epoch dynamic raw SRV slots from `HostList::card_constants_at`
+    /// keyed by `(heap_key, title_addr, size, in_bundle)`.
+    card_const_raw_srv: crate::host::FastMap<(usize, u64, u32, bool), u32>,
     /// The slots of the host list's own by what they show ([`HostViewKey`]):
     /// kept until the list gives its slots back, as `byte_views` is, and
     /// across every epoch of the title's side. With the cache off and the
@@ -3684,11 +3692,30 @@ impl UploadBlock {
 #[cfg(feature = "diagnostics")]
 static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+fn take_single_slot(
+    singles: &mut SingleSlots,
+    bundle_slots: &mut SingleSlots,
+    dynamic: &mut Vec<(usize, u32, u32)>,
+    heap_key: usize,
+    host: &crate::descriptor::host::HostHeap,
+) -> Option<u32> {
+    if let Some(index) = singles.take(heap_key) {
+        return Some(index);
+    }
+    if let Some(index) = bundle_slots.run(heap_key, 1) {
+        return Some(index);
+    }
+    let (first, n) = host.dynamic_batch(1, SINGLES_AT_ONCE)?;
+    dynamic.push((heap_key, first, n));
+    #[cfg(feature = "diagnostics")]
+    crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
+    *singles = SingleSlots { heap: heap_key, remaining: first + 1..first + n };
+    Some(first)
+}
+
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
@@ -3718,9 +3745,10 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        let mut taken = std::mem::take(&mut self.dynamic);
+        crate::descriptor::release_dynamic_batch(&taken);
+        taken.clear();
+        self.dynamic = taken;
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -3741,6 +3769,9 @@ impl State {
         self.cbv_gpu_cache.clear();
         self.const_raw_srv.clear();
         self.table_const_raw_srv.clear();
+        self.card_cbv_key = (0, 0, 0, 0, 0, 0);
+        self.card_cbv_gpu_cache.clear();
+        self.card_const_raw_srv.clear();
         // The slots they name are given back.
         self.host_views.clear();
         self.srv_cache_key = (0, 0, 0, 0);
@@ -6723,6 +6754,8 @@ const HAD_INLINE_WORDS: usize = 32;
 struct SentSlot {
     value: u64,
     kind: Option<Arg>,
+    /// Last constant block index. Another signature can reassign the block.
+    block: u8,
 }
 
 /// Stored words for a root-constants parameter (typically 1-2 per pipeline),
@@ -6793,7 +6826,9 @@ struct Sent {
     // Arguments visited by this bind, including elided ones. A later stage
     // can write after an earlier stage already sent a static argument.
     visited: u64,
-    /// Constant word buffers only for root params bound as `Arg::Constants`.
+    /// One bit per block used under the current signature. Forgetting a
+    /// single word invalidates the contents but keeps the block assigned.
+    used_blocks: [u64; 2],
     const_params: [Vec<(u32, ConstWords)>; 2],
 }
 
@@ -6805,6 +6840,7 @@ impl Default for Sent {
             dirty: [0; 2],
             epochs: [(0, 0, 0, 0); 2],
             visited: 0,
+            used_blocks: [0; 2],
             const_params: [Vec::new(), Vec::new()],
         }
     }
@@ -6817,6 +6853,7 @@ impl Sent {
     fn begin(&mut self, compute: bool, epochs: (u64, u64, u64, u64)) {
         let bp = usize::from(compute);
         self.valid[bp] = 0;
+        self.used_blocks[bp] = 0;
         self.dirty[bp] = 0;
         self.epochs[bp] = epochs;
         self.visited = 0;
@@ -6911,12 +6948,25 @@ impl Sent {
 
     #[inline]
     fn const_words_mut(&mut self, bp: usize, param: u32) -> &mut ConstWords {
-        let list = &mut self.const_params[bp];
-        if let Some(pos) = list.iter().position(|(p, _)| *p == param) {
-            return &mut list[pos].1;
+        let slot = &mut self.slots[bp][param as usize];
+        let blocks = &mut self.const_params[bp];
+        let mut index = usize::from(slot.block);
+        // A different signature can put constants in different slots. Reuse
+        // the previous mapping if it still belongs to this parameter.
+        if blocks.get(index).is_none_or(|(owner, _)| *owner != param) {
+            // At most 63 other parameters have claimed a block.
+            index = self.used_blocks[bp].trailing_ones() as usize;
+            if index == blocks.len() {
+                // Usually one or two stages supply constants.
+                blocks.reserve_exact(1);
+                blocks.push((param, ConstWords::default()));
+            } else {
+                blocks[index].0 = param;
+            }
+            slot.block = index as u8;
         }
-        list.push((param, ConstWords::default()));
-        &mut list.last_mut().unwrap().1
+        self.used_blocks[bp] |= 1u64 << index;
+        &mut blocks[index].1
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -6952,62 +7002,72 @@ impl Sent {
         }
     }
 
+    /// Remember the constants and return the smallest range the host needs.
+    #[inline]
+    fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> Option<std::ops::Range<usize>> {
+        if param >= 64 {
+            return Some(0..values.len());
+        }
+        let bp = usize::from(compute);
+        let bit = 1u64 << param;
+        let slot = &mut self.slots[bp][param as usize];
+        let known = self.valid[bp] & bit != 0 && slot.kind == Some(Arg::Constants);
+        self.valid[bp] |= bit;
+        slot.kind = Some(Arg::Constants);
+        let block = self.const_words_mut(bp, param);
+        if known {
+            let prev = block.words();
+            if prev.len() == values.len() {
+                let mut lo = 0;
+                let mut end = values.len();
+                // User data is padded to groups of four words. Skip matching
+                // groups before narrowing the exact interval to send.
+                while end - lo >= 4 && prev[lo..lo + 4] == values[lo..lo + 4] {
+                    lo += 4;
+                }
+                while lo < end && prev[lo] == values[lo] {
+                    lo += 1;
+                }
+                if lo == end {
+                    return None;
+                }
+                while end - lo > 4 && prev[end - 4..end] == values[end - 4..end] {
+                    end -= 4;
+                }
+                while end > lo + 1 && prev[end - 1] == values[end - 1] {
+                    end -= 1;
+                }
+                block.words_mut()[lo..end].copy_from_slice(&values[lo..end]);
+                return Some(lo..end);
+            }
+        }
+        block.set_words(values);
+        Some(0..values.len())
+    }
+
     /// Sets the constants `values`, the whole of root parameter `param`,
     /// unless the list has them there.
     ///
     /// # Safety
-    /// An open list with the root signature of `param` set; `values` covers
+    /// An open list with the root signature of `param` set. `values` covers
     /// the parameter.
     #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let bp = usize::from(compute);
-        if param < 64 {
-            let bit = 1u64 << param;
-            let was_const = self.valid[bp] & bit != 0 && self.slots[bp][param as usize].kind == Some(Arg::Constants);
-            if was_const {
-                let cw = self.const_words_mut(bp, param);
-                let prev = cw.words();
-                if prev.len() == values.len() {
-                    let mut lo = 0usize;
-                    while lo < values.len() && prev[lo] == values[lo] {
-                        lo += 1;
-                    }
-                    if lo == values.len() {
-                        add(N::RootConstantsSame, 1);
-                        return;
-                    }
-                    let mut hi = values.len() - 1;
-                    while hi > lo && prev[hi] == values[hi] {
-                        hi -= 1;
-                    }
-                    let span = (hi - lo + 1) as u32;
-                    cw.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
-                    add(N::RootConstants, 1);
-                    let l = &list.list;
-                    // SAFETY: the caller's; `lo..=hi` lies within `values`.
-                    unsafe {
-                        if compute {
-                            l.SetComputeRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                        } else {
-                            l.SetGraphicsRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                        }
-                    }
-                    return;
-                }
-            }
-            self.valid[bp] |= bit;
-            self.slots[bp][param as usize].kind = Some(Arg::Constants);
-            self.const_words_mut(bp, param).set_words(values);
-        }
+        let Some(span) = self.update_constants(compute, param, values) else {
+            add(N::RootConstantsSame, 1);
+            return;
+        };
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let offset = span.start as u32;
+        let words = &values[span];
+        let (l, count) = (&list.list, words.len() as u32);
+        // SAFETY: the caller's. The span lies within the supplied parameter.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count, words.as_ptr().cast(), offset);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count, words.as_ptr().cast(), offset);
             }
         }
     }
@@ -7238,6 +7298,9 @@ impl State {
             cbv_gpu_cache,
             const_raw_srv,
             table_const_raw_srv,
+            card_cbv_key,
+            card_cbv_gpu_cache,
+            card_const_raw_srv,
             host_views,
             srv_cache_key,
             srv_gpu_cache,
@@ -7262,9 +7325,7 @@ impl State {
             indirect_args_pin,
             indirect_count_pin,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(dynamic);
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -7358,6 +7419,9 @@ impl State {
         cbv_gpu_cache.clear();
         const_raw_srv.clear();
         table_const_raw_srv.clear();
+        *card_cbv_key = (0, 0, 0, 0, 0, 0);
+        card_cbv_gpu_cache.clear();
+        card_const_raw_srv.clear();
         host_views.clear();
         *srv_cache_key = (0, 0, 0, 0);
         srv_gpu_cache.clear();
@@ -7514,6 +7578,9 @@ impl State {
             cbv_gpu_cache: _,
             const_raw_srv: _,
             table_const_raw_srv: _,
+            card_cbv_key: _,
+            card_cbv_gpu_cache: _,
+            card_const_raw_srv: _,
             host_views: _,
             srv_cache_key: _,
             srv_gpu_cache: _,
@@ -9758,10 +9825,9 @@ impl State {
             address,
             |a| Ok(self.memo.find_ref(a, 1, Asker::RootSrv)?.cloned()),
             |view| {
-                let index = host.dynamic(1)?;
+                let index = take_single_slot(&mut self.singles, &mut self.bundle_slots, &mut self.dynamic, heap_key, host)?;
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((heap_key, index, 1));
                 if let Some((a, s)) = view {
                     let offset = s.offset(a);
                     // Raw views start on 16 bytes: from the 16 bytes
@@ -11571,9 +11637,29 @@ impl State {
         if scope_changed || epoch_changed {
             self.const_raw_srv.clear();
             self.table_const_raw_srv.clear();
+            self.card_cbv_key = (0, 0, 0, 0, 0, 0);
+            self.card_cbv_gpu_cache.clear();
+            self.card_const_raw_srv.clear();
         }
         self.cbv_cache_key = key;
         self.cbv_epoch = indirect_epoch;
+    }
+
+    #[inline]
+    fn prepare_card_cbv_cache(
+        &mut self,
+        refresh: (u64, u64),
+        indirect_epoch: u64,
+        gpu_write_epoch: u64,
+        seq: u64,
+        objects_emptied: u64,
+    ) {
+        let key = (refresh.0, refresh.1, indirect_epoch, gpu_write_epoch, seq, objects_emptied);
+        if self.card_cbv_key != key {
+            self.card_cbv_key = key;
+            self.card_cbv_gpu_cache.clear();
+            self.card_const_raw_srv.clear();
+        }
     }
 
     fn invalidate_bundle_views(&mut self) {
@@ -11839,14 +11925,14 @@ impl State {
         offset: u64,
         len: u64,
         in_bundle: bool,
-    ) -> Option<(u32, bool)> {
+    ) -> Option<(u32, bool, bool)> {
         if self.flags.host_view_cache {
             let found = self.raw_view(SrvSite::Constants, heap_key, host, buffer, direct_lease, offset, len, in_bundle)?;
             #[cfg(feature = "diagnostics")]
             if matches!(found, RawSlot::Found(_)) {
                 TABLE_CONST_RAW_HITS.fetch_add(1, Ordering::Relaxed);
             }
-            return Some((found.slot(), found.taken_now()));
+            return Some((found.slot(), found.taken_now(), found.shown().is_some()));
         }
         let key = (heap_key, buffer.as_raw() as usize, offset, len, in_bundle);
         let mut refused = false;
@@ -11863,7 +11949,7 @@ impl State {
         if refused {
             self.forget_table_raw(key);
         }
-        found
+        found.map(|(slot, made)| (slot, made, !refused))
     }
 
     /// The slot `table_const_raw_srv` just kept for `key` does not show
@@ -12100,6 +12186,14 @@ impl State {
             PromotedNull::Missed.mark(steady_out);
             return Ok(crate::shadow::zeros().unwrap_or(0));
         }
+        self.prepare_card_cbv_cache(
+            list.refresh_key(),
+            list.indirect_epoch(),
+            list.gpu_write_epoch(),
+            crate::descriptor::stage::buffer_seq(),
+            self.seen.objects_emptied,
+        );
+        let cached_card_gpu = self.card_cbv_gpu_cache.get(&range).copied();
         let (source, shadow) = self.constant_source(list, address, len)?;
         if let Some(shadow) = shadow {
             let gpu = shadow.gpu(address);
@@ -12119,7 +12213,14 @@ impl State {
                 }
             }
             *steady_out = false;
-            return list.card_constants(shadow, address, u64::from(size)).ok_or(UploadUnavailable);
+            if let Some(gpu) = cached_card_gpu {
+                return Ok(gpu);
+            }
+            let gpu = list.card_constants(shadow, address, u64::from(size)).ok_or(UploadUnavailable)?;
+            if gpu != 0 {
+                self.card_cbv_gpu_cache.insert(range, gpu);
+            }
+            return Ok(gpu);
         }
         if crate::regions::touches_owned(address as usize, size as usize) {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
@@ -12896,9 +12997,25 @@ impl State {
                 *steady_out = false;
                 // Check ownership even on a CPU cache hit. A card snapshot
                 // can change without a refresh epoch bump (defer_refresh).
+                self.prepare_card_cbv_cache(
+                    list.refresh_key(),
+                    list.indirect_epoch(),
+                    list.gpu_write_epoch(),
+                    stage::buffer_seq(),
+                    self.seen.objects_emptied,
+                );
+                let card_key = (heap_key, address, size, in_bundle);
+                let cached_card_slot = self.card_const_raw_srv.get(&card_key).copied();
                 if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size)).ok()? {
+                    if let Some(slot) = cached_card_slot {
+                        inc_promoted_table_srv(9);
+                        return Some((slot, 0));
+                    }
                     let (buf, off) = list.card_constants_at(shadow, address, u64::from(size))?;
-                    let (slot, made) = self.table_raw_at(heap_key, host, &buf, None, off, u64::from(size), in_bundle)?;
+                    let (slot, made, shown) = self.table_raw_at(heap_key, host, &buf, None, off, u64::from(size), in_bundle)?;
+                    if shown {
+                        self.card_const_raw_srv.insert(card_key, slot);
+                    }
                     inc_promoted_table_srv(if made { 3 } else { 9 });
                     return Some((slot, 0));
                 }
@@ -14690,7 +14807,7 @@ impl State {
                 }
                 Ok(Some(Constants::At(buffer, offset, lease))) => {
                     let len = u64::from(size).next_multiple_of(256);
-                    let (index, made) = self.table_raw_at(heap_key, host, &buffer, lease.as_ref(), offset, len, false)?;
+                    let (index, made, _) = self.table_raw_at(heap_key, host, &buffer, lease.as_ref(), offset, len, false)?;
                     count(constant_kind);
                     if made {
                         count(constant_made_kind);
@@ -14944,7 +15061,7 @@ impl State {
                 }
                 Ok(Some(Constants::At(buffer, offset, lease))) => {
                     let len = u64::from(size).next_multiple_of(256);
-                    let (index, made) = self.table_raw_at(heap_key, host, &buffer, lease.as_ref(), offset, len, false)?;
+                    let (index, made, _) = self.table_raw_at(heap_key, host, &buffer, lease.as_ref(), offset, len, false)?;
                     count(constant_kind);
                     if made {
                         count(constant_made_kind);
@@ -15195,13 +15312,15 @@ impl State {
         // (What these slots' views held goes with `held` below.)
         self.host_views.retain(|key, index| keep(key.heap(), *index));
         self.const_raw_srv.retain(|&(heap, ..), index| keep(heap, *index));
+        self.card_const_raw_srv.retain(|&(heap, ..), index| keep(heap, *index));
         self.table_srv_slot_cache.retain(|&(heap, ..), binding| keep(heap, binding.slot));
         self.last_list_view = (0, 0, 0);
         self.singles = singles;
         self.bundle_slots = bundle_slots;
         self.held.truncate(held);
-        for (heap, first, n) in self.dynamic.drain(dynamic..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+        if dynamic < self.dynamic.len() {
+            let taken = self.dynamic.split_off(dynamic);
+            crate::descriptor::release_dynamic_batch(&taken);
         }
     }
 
@@ -15209,18 +15328,7 @@ impl State {
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-        if let Some(index) = self.singles.take(heap_key) {
-            return Some(index);
-        }
-        if let Some(index) = self.bundle_slots.run(heap_key, 1) {
-            return Some(index);
-        }
-        let (first, n) = host.dynamic_batch(1, SINGLES_AT_ONCE)?;
-        self.dynamic.push((heap_key, first, n));
-        #[cfg(feature = "diagnostics")]
-        crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
-        self.singles = SingleSlots { heap: heap_key, remaining: first + 1..first + n };
-        Some(first)
+        take_single_slot(&mut self.singles, &mut self.bundle_slots, &mut self.dynamic, heap_key, host)
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -22703,6 +22811,133 @@ mod promoted_stage_cache_tests {
     }
 
     #[test]
+    fn sent_allocates_words_only_for_constant_parameters() {
+        assert!(size_of::<SentSlot>() <= 16);
+        let mut sent = Sent::default();
+        for param in 0..16 {
+            assert!(sent.update(false, param, Arg::Srv, u64::from(param)));
+        }
+        assert!(sent.const_params.iter().all(|pool| pool.capacity() == 0));
+
+        let a = [7; 32];
+        let b = [8; 33];
+        assert_eq!(sent.update_constants(false, 13, &a), Some(0..32));
+        assert_eq!(sent.update_constants(false, 2, &b), Some(0..33));
+        assert_eq!(sent.update_constants(true, 13, &b), Some(0..33));
+        assert_eq!(sent.const_params[0][0].1.overflow.capacity(), 0);
+        let spill = sent.const_params[0][1].1.overflow.as_ptr();
+        for _ in 0..4 {
+            assert!(sent.update(false, 13, Arg::Table, 1));
+            assert_eq!(sent.update_constants(false, 13, &a), Some(0..32));
+            sent.forget(false, 2);
+            assert_eq!(sent.update_constants(false, 2, &b), Some(0..33));
+            assert_eq!(sent.update_constants(false, 13, &a), None);
+            sent.begin(false, (1, 0, 0, 0));
+            assert_eq!(sent.update_constants(false, 13, &a), Some(0..32));
+            assert_eq!(sent.update_constants(false, 2, &b), Some(0..33));
+            assert_eq!(sent.update_constants(true, 13, &b), None);
+        }
+        assert_eq!(sent.const_params[0].len(), 2);
+        assert_eq!(sent.const_params[1].len(), 1);
+        assert_eq!(sent.const_params[0][1].1.overflow.as_ptr(), spill);
+    }
+
+    #[test]
+    fn sent_reuses_blocks_when_constants_move_between_signatures() {
+        let mut sent = Sent::default();
+        assert_eq!(sent.update_constants(true, 0, &[5]), Some(0..1));
+        for param in 1..64 {
+            sent.begin(false, (1, 0, 0, 0));
+            let (first, second) = if param % 2 == 0 { (param, 0) } else { (0, param) };
+            for (slot, word) in [(first, 7), (second, 8)] {
+                assert_eq!(sent.update_constants(false, slot, &[word]), Some(0..1));
+            }
+            sent.forget(false, first);
+            assert_eq!(sent.update_constants(false, first, &[9]), Some(0..1));
+            assert_eq!(sent.update_constants(false, second, &[8]), None);
+            assert_eq!(sent.update_constants(true, 0, &[5]), None);
+            assert_eq!(sent.const_params[0].len(), 2);
+        }
+    }
+
+    #[test]
+    fn sent_reassigns_only_unused_blocks_and_keeps_one_owner() {
+        let mut sent = Sent::default();
+        for (epoch, params) in [[6, 7, 8], [8, 9, 6], [7, 6, 9], [9, 8, 6]].into_iter().enumerate() {
+            sent.begin(true, (epoch as u64, 0, 0, 0));
+            for param in params {
+                assert_eq!(sent.update_constants(true, param, &[param, epoch as u32]), Some(0..2));
+            }
+            assert_eq!(sent.const_params[1].len(), 3);
+            for param in params {
+                assert_eq!(sent.update_constants(true, param, &[param, epoch as u32]), None);
+                let mut matches = sent.const_params[1].iter().filter(|(owner, _)| *owner == param);
+                assert_eq!(matches.next().unwrap().1.words(), &[param, epoch as u32]);
+                assert!(matches.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn sent_updates_only_the_changed_constant_span() {
+        let mut sent = Sent::default();
+        for len in [1, 32, 33, 64, 4] {
+            let mut words = vec![0; len];
+            assert_eq!(sent.update_constants(true, 3, &words), Some(0..len));
+            assert_eq!(sent.update_constants(true, 3, &words), None);
+            words[len - 1] = 1;
+            assert_eq!(sent.update_constants(true, 3, &words), Some(len - 1..len));
+            if len >= 4 {
+                words[1] = 2;
+                words[len - 2] = 3;
+                assert_eq!(sent.update_constants(true, 3, &words), Some(1..len - 1));
+            }
+            assert_eq!(sent.update_constants(true, 3, &words), None);
+        }
+        assert_eq!(sent.update_constants(true, 3, &[]), Some(0..0));
+        assert_eq!(sent.update_constants(true, 3, &[]), None);
+        assert_eq!(sent.const_params[1].len(), 1);
+    }
+
+    #[test]
+    fn sent_trims_changed_spans_at_every_word_boundary() {
+        let mut sent = Sent::default();
+        for len in [4, 7, 8, 12, 32, 33, 64] {
+            let mut words = vec![0; len];
+            assert_eq!(sent.update_constants(false, 1, &words), Some(0..len));
+            for lo in 0..len {
+                for hi in lo..len {
+                    words[lo] += 1;
+                    words[hi] += 1;
+                    assert_eq!(sent.update_constants(false, 1, &words), Some(lo..hi + 1));
+                    assert_eq!(sent.update_constants(false, 1, &words), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sent_constant_pool_handles_all_slots_and_list_changes() {
+        let mut sent = Sent::default();
+        sent.begin(true, (1, 0, 0, 0));
+        for i in (0..64).rev() {
+            assert_eq!(sent.update_constants(true, i, &[i]), Some(0..1));
+        }
+        for i in 0..64 {
+            assert_eq!(sent.update_constants(true, i, &[i]), None);
+        }
+        assert_eq!(sent.const_params[1].len(), 64);
+        for _ in 0..2 {
+            assert_eq!(sent.update_constants(true, 64, &[1]), Some(0..1));
+        }
+        sent.sync_epochs(true, (2, 0, 0, 0), 0, 0);
+        assert_eq!(sent.used_blocks[1], 0);
+        assert_eq!(sent.update_constants(true, 63, &[63]), Some(0..1));
+        assert_eq!(sent.used_blocks[1], 1);
+        assert_eq!(sent.const_params[1].len(), 64);
+    }
+
+    #[test]
     fn sent_soa_valid_bitmask_forget_and_const_words_inline_and_overflow() {
         let mut sent = Sent::default();
         sent.begin(false, (1, 0, 0, 0));
@@ -22725,5 +22960,50 @@ mod promoted_stage_cache_tests {
         sent.begin(false, (2, 0, 0, 0));
         assert_eq!(sent.valid[0], 0);
         assert_eq!(sent.slot_kind(false, 5), None);
+    }
+
+    #[test]
+    fn card_cbv_caches_reuse_within_epoch_and_invalidate_on_any_epoch_field() {
+        let mut state = State::default();
+        state.prepare_card_cbv_cache((10, 1), 3, 5, 7, 2);
+        state.card_cbv_gpu_cache.insert((0x4000, 256), 0xDEAD_0000);
+        state.card_const_raw_srv.insert((9, 0x4000, 256, false), 42);
+
+        state.prepare_card_cbv_cache((10, 1), 3, 5, 7, 2);
+        assert_eq!(state.card_cbv_gpu_cache.get(&(0x4000, 256)), Some(&0xDEAD_0000));
+        assert_eq!(state.card_const_raw_srv.get(&(9, 0x4000, 256, false)), Some(&42));
+
+        for next in [
+            ((11, 1), 3, 5, 7, 2),
+            ((10, 2), 3, 5, 7, 2),
+            ((10, 1), 4, 5, 7, 2),
+            ((10, 1), 3, 6, 7, 2),
+            ((10, 1), 3, 5, 8, 2),
+            ((10, 1), 3, 5, 7, 3),
+        ] {
+            state.prepare_card_cbv_cache((10, 1), 3, 5, 7, 2);
+            state.card_cbv_gpu_cache.insert((0x4000, 256), 0xDEAD_0000);
+            state.card_const_raw_srv.insert((9, 0x4000, 256, false), 42);
+            state.prepare_card_cbv_cache(next.0, next.1, next.2, next.3, next.4);
+            assert!(state.card_cbv_gpu_cache.is_empty());
+            assert!(state.card_const_raw_srv.is_empty());
+        }
+
+        // tables_done and clear must both clear the card CBV caches and reset the key.
+        state.prepare_card_cbv_cache((10, 1), 3, 5, 7, 2);
+        state.card_cbv_gpu_cache.insert((0x4000, 256), 0xDEAD_0000);
+        state.card_const_raw_srv.insert((9, 0x4000, 256, false), 42);
+        state.tables_done();
+        assert_eq!(state.card_cbv_key, (0, 0, 0, 0, 0, 0));
+        assert!(state.card_cbv_gpu_cache.is_empty());
+        assert!(state.card_const_raw_srv.is_empty());
+
+        state.prepare_card_cbv_cache((10, 1), 3, 5, 7, 2);
+        state.card_cbv_gpu_cache.insert((0x4000, 256), 0xDEAD_0000);
+        state.card_const_raw_srv.insert((9, 0x4000, 256, false), 42);
+        state.clear();
+        assert_eq!(state.card_cbv_key, (0, 0, 0, 0, 0, 0));
+        assert!(state.card_cbv_gpu_cache.is_empty());
+        assert!(state.card_const_raw_srv.is_empty());
     }
 }
