@@ -13226,6 +13226,65 @@ fn coalesce_sends() -> bool {
     })
 }
 
+
+/// `LARP_OBJ_EARLY=1`: collect the submission's open-use buffer objects and
+/// start their uploads before the early upload phase, so they overlap heap
+/// drains and texture preparation rather than only the texture send.
+fn obj_early_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_OBJ_EARLY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+fn collect_object_jobs(runs: &[&HostList]) -> (u64, Vec<std::sync::Arc<crate::bufobj::Object>>) {
+    thread_local! {
+        static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
+            std::cell::RefCell::new(FastSet::default());
+    }
+    let mut obj_used: u64 = 0;
+    let mut object_jobs: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
+    SENT_OBJECTS.with(|cell| {
+        let mut sent_objects = cell.borrow_mut();
+        sent_objects.reuse();
+        for l in runs.iter() {
+            // Diagnostics: the list's uses of textures against the title's
+            // barriers, in the order of submission.
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::submitted(l);
+            let used = l.take_open_uses();
+            obj_used += used.len() as u64;
+            for object in used.iter().filter(|o| o.in_class()) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
+                    continue;
+                }
+                object_jobs.push(object.clone());
+            }
+            #[cfg(feature = "diagnostics")]
+            if !used.is_empty() {
+                crate::bufobj::submitting(used);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            l.recycle_open_uses(used);
+        }
+    });
+    (obj_used, object_jobs)
+}
+
+fn spawn_object_jobs(jobs: Vec<std::sync::Arc<crate::bufobj::Object>>) -> Option<crate::shadow::WidePending> {
+    (!jobs.is_empty()).then(|| {
+        crate::shadow::wide_for_each_async(jobs, |object| {
+            crate::bufobj::lock_event(&object);
+            let closed = crate::shadow::object_written(&object);
+            if matches!(closed, crate::bufobj::Closed::Sent) {
+                crate::bufobj::sent_at_submission(object.len as u64);
+            }
+        })
+    })
+}
+
 /// Runtime only. Keep conservative ordering until hardware validation.
 fn async_texture_uploads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -17444,6 +17503,9 @@ impl Host {
         let shadow_prof = crate::prefprof::T::new(crate::prefprof::PRE_SHADOW);
         crate::shadow::preparing(this_submission);
         drop(shadow_prof);
+        let object_early = obj_early_enabled();
+        let (mut obj_used, object_jobs) = if object_early { collect_object_jobs(runs) } else { (0, Vec::new()) };
+        let mut object_pending = spawn_object_jobs(object_jobs);
         let started = std::time::Instant::now();
         drop(pre_prof);
         let sub_prof = crate::prefprof::T::new(crate::prefprof::SUB_TOTAL);
@@ -17758,49 +17820,13 @@ impl Host {
         let pool_prof = crate::prefprof::T::new(crate::prefprof::TEX_POOLHEAP);
         crate::poolheap::send(self);
         drop(pool_prof);
-        // Buffer objects (`crate::bufobj`): collect the open-use objects of
-        // this submission now and start their uploads on the kept workers, so
-        // that copy runs while the texture sends below are prepared; the join
-        // sits after the texture send and before the copy list records them.
-        thread_local! {
-            static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
-                std::cell::RefCell::new(FastSet::default());
+        // Buffer objects (`crate::bufobj`): unless started early, collect
+        // the open-use objects now and upload them while textures prepare.
+        if !object_early {
+            let (used, jobs) = collect_object_jobs(runs);
+            obj_used = used;
+            object_pending = spawn_object_jobs(jobs);
         }
-        let mut obj_used: u64 = 0;
-        let mut object_jobs: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
-        SENT_OBJECTS.with(|cell| {
-            let mut sent_objects = cell.borrow_mut();
-            sent_objects.reuse();
-            for l in runs.iter() {
-                // Diagnostics: the list's uses of textures against the title's
-                // barriers, in the order of submission.
-                #[cfg(feature = "diagnostics")]
-                crate::barriers::submitted(l);
-                let used = l.take_open_uses();
-                obj_used += used.len() as u64;
-                for object in used.iter().filter(|o| o.in_class()) {
-                    if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
-                        continue;
-                    }
-                    object_jobs.push(object.clone());
-                }
-                #[cfg(feature = "diagnostics")]
-                if !used.is_empty() {
-                    crate::bufobj::submitting(used);
-                }
-                #[cfg(not(feature = "diagnostics"))]
-                l.recycle_open_uses(used);
-            }
-        });
-        let object_pending = (!object_jobs.is_empty()).then(|| {
-            crate::shadow::wide_for_each_async(object_jobs, |object| {
-                crate::bufobj::lock_event(&object);
-                let closed = crate::shadow::object_written(&object);
-                if matches!(closed, crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
-            })
-        });
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         let remake_seq = self.texture_send(this_submission, prelude_sends.as_mut());
         let obj_prof = crate::prefprof::T::new(crate::prefprof::TEX_OBJECTS);
