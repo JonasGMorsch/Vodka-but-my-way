@@ -2832,7 +2832,7 @@ fn snapshot_table_slot(
             persistent: false,
             persistent_idx: 0,
             table_addr,
-            version: transient_fill_gen,
+            version: if st.fill_gen != 0 { st.fill_gen } else { transient_fill_gen },
         }),
         Described::Persistent(i) => Some(PromotedTableSnapshot {
             slot,
@@ -2856,6 +2856,36 @@ fn snapshot_promoted_slots(
         tables[i] = snapshot_table_slot(roots, table_slots, slot, transient_fill_gen)?;
     }
     Some((tables, slots.len() as u8))
+}
+
+/// Returns true when every promoted descriptor read performed by `stage` from a
+/// transient table slot with a known `transient_count` lies strictly inside
+/// `[0, transient_count)`. Reads past the fill (`entry >= count`) can be
+/// overwritten by an adjacent non-overlapping transient fill and must not rely
+/// on per-slot byte-range invalidation.
+fn transient_reads_in_bounds(
+    stage: &crate::pipeline::host::Stage,
+    table_slots: &[SlotTable],
+) -> bool {
+    let check = |slot: u8, entry: u32| -> bool {
+        let Some(st) = table_slots.get(usize::from(slot)) else {
+            return true;
+        };
+        if !matches!(st.described, Described::Transient(_)) {
+            return true;
+        }
+        match st.transient_count {
+            Some(count) => entry < u32::from(count),
+            None => true,
+        }
+    };
+    stage.promoted_cbvs.iter().all(|&(slot, entry, _)| check(slot, entry))
+        && stage.promoted_srvs.iter().all(|&(_, slot, entry, _, _)| check(slot, entry))
+        && stage.promoted_table_srvs.iter().all(|&(_, slot, entry, _, _)| check(slot, entry))
+        && stage
+            .promoted_bundle
+            .as_ref()
+            .is_none_or(|b| b.entries.iter().all(|&(_, _, slot, entry, _)| check(slot, entry)))
 }
 
 /// Whether the promoted arguments of a stage that reads tables at `slots`
@@ -4104,6 +4134,10 @@ struct SlotTable {
     table: u64,
     described: Described,
     used: bool,
+    /// Monotonic fill version assigned on each transient fill affecting this slot's byte range.
+    fill_gen: u64,
+    /// Slot count of the transient table (`Some(0)` = known empty, `None` = unknown).
+    transient_count: Option<u16>,
     built: Box<Built>,
 }
 
@@ -4119,6 +4153,8 @@ impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
+        self.fill_gen = 0;
+        self.transient_count = None;
         // A gap or a slot already emptied by tables_done has no Built
         // storage to reset. Its binding above must still be forgotten.
         self.reuse();
@@ -7922,65 +7958,109 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
-        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+        let (layout, count) = match crate::tablefill::noted_with_count(handle) {
+            Some((l, c)) => (Some(l), Some(c)),
+            None => (None, None),
+        };
+        self.set_table_noted_count(compute, slot, handle, layout, count);
     }
 
     /// [`Self::set_table`] with the fill noted taken already
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
+    #[cfg(test)]
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
+        self.set_table_noted_count(compute, slot, handle, noted, None);
+    }
+
+    /// [`Self::set_table_noted`] with the transient layout's optional slot count
+    /// (`Some(0)` = known empty 0-slot fill, `None` = unknown count).
+    /// Bumps only this slot's `fill_gen` and any other bound transient slot whose byte
+    /// range overlaps `[handle, handle + count * 32)` (or all transient slots when either
+    /// size is unknown), preserving cached `PromotedStageEntry` hits on unrelated slots
+    /// and unified-table carry candidates when non-overlapping.
+    pub(crate) fn set_table_noted_count(
+        &mut self,
+        compute: bool,
+        slot: u32,
+        handle: u64,
+        noted: Option<u64>,
+        count: Option<u16>,
+    ) {
+        let set_idx = usize::from(compute);
         let s = slot as usize;
-        if self.flags.unified && let Some(layout) = noted {
-            // A refill through another root (even the other bind point)
-            // can replace just part of a standing table. Keep its carry
-            // candidate, but require a new striped snapshot on next use.
-            let mut end = None;
-            for (bp, slots) in self.table_slots.iter_mut().enumerate() {
-                for (index, old) in slots.iter_mut().enumerate() {
-                    if (bp, index) == (usize::from(compute), s)
-                        || !matches!(old.described, Described::Transient(_))
-                        // Both transient counts are u16. Reject distant tables
-                        // from the inline fields before following the Built box.
-                        || old.table.abs_diff(handle) >= u64::from(u16::MAX) * 32
-                        || end.is_some_and(|end| old.table >= end)
-                        || !old.built.made
-                        || handle >= old.table.saturating_add(u64::from(old.built.count) * 32)
-                    {
+        if self.table_slots[set_idx].len() <= s {
+            self.table_slots[set_idx].resize_with(s + 1, SlotTable::default);
+        }
+        if let Some(layout) = noted {
+            let unified = self.flags.unified;
+            let cache = &mut self.promoted_stage_cache;
+            cache.transient_fill_gen = cache.transient_fill_gen.wrapping_add(1);
+            let wrapped = cache.transient_fill_gen == 0;
+            if wrapped {
+                cache.bump_generation();
+                cache.transient_fill_gen = 1;
+            }
+            let next_gen = cache.transient_fill_gen;
+            let mut lazy_end: Option<u64> = count.map(|n| handle.saturating_add(u64::from(n) * 32));
+            for (ci, group) in self.table_slots.iter_mut().enumerate() {
+                for (si, other) in group.iter_mut().enumerate() {
+                    if ci == set_idx && si == s {
                         continue;
                     }
-                    let end = *end.get_or_insert_with(|| crate::tablefill::transient_slots(layout)
-                        .map_or(u64::MAX, |n| handle.saturating_add(u64::from(n) * 32)));
-                    if old.table < end {
-                        old.built.prior = true;
-                        old.built.made = false;
+                    if !matches!(other.described, Described::Transient(_)) {
+                        continue;
+                    }
+                    if wrapped {
+                        // `bump_generation` already invalidated pre-wrap cache entries;
+                        // re-seat non-overlapping slots at `next_gen` so they keep per-slot caching.
+                        other.fill_gen = next_gen;
+                    }
+                    let overlaps_cache = match (count, other.transient_count) {
+                        (Some(0), _) | (_, Some(0)) => false,
+                        (Some(n), Some(m)) => {
+                            let fill_end = handle.saturating_add(u64::from(n) * 32);
+                            let other_end = other.table.saturating_add(u64::from(m) * 32);
+                            handle < other_end && other.table < fill_end
+                        }
+                        _ => true,
+                    };
+                    if overlaps_cache {
+                        other.fill_gen = next_gen;
+                    }
+                    if unified
+                        && other.built.made
+                        && count != Some(0)
+                        && other.table.abs_diff(handle) < u64::from(u16::MAX) * 32
+                        && handle < other.table.saturating_add(u64::from(other.built.count) * 32)
+                    {
+                        let end = *lazy_end.get_or_insert_with(|| {
+                            crate::tablefill::transient_slots(layout)
+                                .map_or(u64::MAX, |n| handle.saturating_add(u64::from(n) * 32))
+                        });
+                        if other.table < end {
+                            other.built.prior = true;
+                            other.built.made = false;
+                        }
                     }
                 }
             }
-        }
-        let slots = &mut self.table_slots[usize::from(compute)];
-        if slots.len() <= s {
-            slots.resize_with(s + 1, SlotTable::default);
-        }
-        let at = &mut slots[s];
-        at.used = true;
-        if let Some(layout) = noted {
+            let at = &mut self.table_slots[set_idx][s];
+            at.used = true;
             // Preserve an existing standing/prior transient list across
             // redundant set_table calls without an intervening draw or after
             // an intervening persistent/unfilled bind at the same root slot.
             at.built.prior |= at.built.made;
-            // A ring refill can overwrite a table still bound through any
-            // other slot, including the other graphics/compute root set.
-            // StagedMemo is keyed by record and carried words within its
-            // scope, so its answers are independent of the ring address.
-            let cache = &mut self.promoted_stage_cache;
-            cache.transient_fill_gen = cache.transient_fill_gen.wrapping_add(1);
-            if cache.transient_fill_gen == 0 {
-                cache.bump_generation();
+            (at.table, at.described, at.built.made, at.fill_gen, at.transient_count) =
+                (handle, Described::Transient(layout), false, next_gen, count);
+        } else {
+            let at = &mut self.table_slots[set_idx][s];
+            at.used = true;
+            if at.table != handle || at.described == Described::None {
+                at.built.prior |= at.built.made;
+                (at.table, at.described, at.built.made, at.fill_gen, at.transient_count) =
+                    (handle, crate::tablefill::unfilled(handle), false, 0, None);
             }
-            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
-        } else if at.table != handle || at.described == Described::None {
-            at.built.prior |= at.built.made;
-            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
     }
@@ -8534,11 +8614,52 @@ impl State {
 
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
+        self.heap_index(handle).map(|(heap, _)| heap)
+    }
+
+    /// Keep the index that established which bound heap owns the handle.
+    fn heap_index(&self, handle: u64) -> Option<(&'static crate::descriptor::Heap, u32)> {
         self.heaps
             .iter()
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| h.index(handle).is_some())
+            .find_map(|h| h.index(handle).map(|index| (h, index)))
+    }
+
+    /// The cache lives for one table walk under unchanged heap bindings.
+    /// List entries fall back by handle. Without lists, the table base
+    /// must select a sampler heap on a miss. Cache the heap alone so every
+    /// entry still checks the live descriptor and the host slot limit.
+    #[cfg(any(test, not(feature = "diagnostics")))]
+    #[inline]
+    fn sampler_slot<'a, H>(
+        &'a self,
+        cached: &mut Option<(&'a crate::descriptor::Heap, &'a H)>,
+        handle: u64,
+        base: Option<u64>,
+        host: impl FnOnce(&'a crate::descriptor::Heap) -> Option<&'a H>,
+    ) -> Option<(&'a H, u32)> {
+        if let Some((heap, host)) = *cached
+            && let Some(index) = heap.index(handle)
+        {
+            return Some((host, index));
+        }
+        if let Some(table) = base {
+            let heap = self.heap_of(table)?;
+            if !heap.samplers() {
+                return None;
+            }
+            let host = host(heap)?;
+            // set_heaps puts the only bound sampler heap in slot 1.
+            *cached = Some((heap, host));
+            return Some((host, heap.index(handle)?));
+        }
+        let (heap, index) = self.heap_index(handle)?;
+        let host = host(heap)?;
+        if std::ptr::from_ref(heap) as usize == self.heaps[1] {
+            *cached = Some((heap, host));
+        }
+        Some((host, index))
     }
 
     /// Requests the bound pipeline once, before deciding which inputs a
@@ -9132,6 +9253,7 @@ impl State {
                 cached_promoted_slot = self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots)
                     .map(PromotedHit::Address);
                 if cached_promoted_slot.is_none()
+                    && transient_reads_in_bounds(stage, table_slots)
                     && let Some(slots) = stage.promoted_slots()
                     && let Some((tables, table_count)) = snapshot_promoted_slots(
                         slots, roots, table_slots, self.promoted_stage_cache.transient_fill_gen,
@@ -11492,40 +11614,32 @@ impl State {
         index >= host.count()
     }
 
-    /// For a stage that reads no table through lists: the host slots of
-    /// the entries `used` names in sampler tables, made from the title's
-    /// records. (The translator reads every view descriptor of a table
-    /// through the stage's lists; such a stage reads samplers alone through
-    /// its tables.)
-    fn mirror_sampler_used(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+    /// The plan groups entries by root slot. The caller already looked up
+    /// the table these entries share. An offset can reach another heap,
+    /// so fall back to looking up the individual handle on a cache miss.
+    fn mirror_sampler_used(
+        &self,
+        list: &HostList,
+        used: &[UsedResource],
+        compute: bool,
+        table: u64,
+    ) {
         #[cfg(not(feature = "diagnostics"))]
         {
-            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
-            let roots = self.roots_ref(compute);
+            let _ = (list, compute);
+            let mut cached = None;
             for u in used {
-                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                    continue;
-                };
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
-                let (heap, host) = match cached {
-                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                    _ => {
-                        let Some(h) = self.heap_of(handle) else { continue };
-                        let Some(hh) = h.host() else { continue };
-                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                            cached = Some((self.heaps[1], h, hh));
-                        }
-                        (h, hh)
-                    }
-                };
-                let Some(index) = heap.index(handle) else { continue };
-                if index < host.count() {
+                if let Some((host, index)) =
+                    self.sampler_slot(&mut cached, handle, None, crate::descriptor::Heap::host)
+                    && index < host.count()
+                {
                     host.mirror_sampler_fast(index, handle);
                 }
             }
-            let _ = list;
-            return;
         }
+        #[cfg(feature = "diagnostics")]
+        let _ = table;
         #[cfg(feature = "diagnostics")]
         for u in used {
             if !self.past_host(u, compute) {
@@ -11542,31 +11656,24 @@ impl State {
         };
         #[cfg(not(feature = "diagnostics"))]
         {
-            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+            if used.is_empty() || self.heaps[1] == 0 {
+                return;
+            }
+            let mut cached = None;
             let roots = self.roots_ref(compute);
             for u in used {
                 let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                     continue;
                 };
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
-                let (heap, host) = match cached {
-                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                    _ => {
-                        let Some(h) = self.heap_of(table) else { continue };
-                        if !h.samplers() {
-                            continue;
-                        }
-                        let Some(hh) = h.host() else { continue };
-                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                            cached = Some((self.heaps[1], h, hh));
-                        }
-                        (h, hh)
-                    }
-                };
-                if !heap.samplers() {
+                let Some((host, index)) = self.sampler_slot(
+                    &mut cached,
+                    handle,
+                    Some(table),
+                    crate::descriptor::Heap::host,
+                ) else {
                     continue;
-                }
-                let Some(index) = heap.index(handle) else { continue };
+                };
                 if index < host.count() {
                     host.mirror_sampler_fast(index, handle);
                 }
@@ -12857,9 +12964,8 @@ impl State {
             _ => None,
         };
         let of_table = table.and_then(|table| {
-            let heap = self.heap_of(table)?;
-            let host = heap.host()?;
-            Some((host, heap.index(table)?))
+            let (heap, index) = self.heap_index(table)?;
+            Some((heap.host()?, index))
         });
         let (host, index) = match of_table {
             Some((host, index)) if host.is_sampler() => (host, index.saturating_add(first)),
@@ -13613,7 +13719,7 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
-                self.mirror_sampler_used(list, &table_plan.used, compute);
+                self.mirror_sampler_used(list, &table_plan.used, compute, table);
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -18733,6 +18839,76 @@ mod tests {
         state.made_view(raw, 9);
         state.clear();
         assert!(state.host_views.is_empty());
+    }
+
+    #[test]
+    fn sampler_lookup_rechecks_handles_and_preserves_the_cached_heap_on_a_miss() {
+        let views = crate::descriptor::test_view_heap();
+        let samplers = crate::descriptor::test_sampler_heap(2048);
+        let mut state = Box::<State>::default();
+        state.set_heaps(&[
+            std::ptr::from_ref(samplers.as_ref()).cast(),
+            std::ptr::from_ref(views.as_ref()).cast(),
+        ]);
+        let mut cached = None;
+        // A failed host lookup must be retried.
+        assert_eq!(state.sampler_slot(&mut cached, 2048, None, |_| None), None);
+        assert!(cached.is_none());
+        assert_eq!(
+            state.sampler_slot(&mut cached, 2064, None, |_| Some(&1)),
+            Some((&1, 1))
+        );
+        assert_eq!(
+            state.sampler_slot(&mut cached, 2096, None, |_| panic!()),
+            Some((&1, 3))
+        );
+        // An offset into another heap uses that heap for this entry alone.
+        assert_eq!(
+            state.sampler_slot(&mut cached, 64, None, |_| Some(&2)),
+            Some((&2, 2))
+        );
+        assert_eq!(
+            state.sampler_slot(&mut cached, 2560, None, |_| panic!()),
+            None
+        );
+        assert_eq!(
+            state.sampler_slot(&mut cached, 2559, None, |_| panic!()),
+            Some((&1, 31))
+        );
+    }
+
+    #[test]
+    fn sampler_lookup_distinguishes_the_table_base_from_the_entry() {
+        let views = crate::descriptor::test_view_heap();
+        let samplers = crate::descriptor::test_sampler_heap(512);
+        let mut state = Box::<State>::default();
+        state.set_heaps(&[
+            std::ptr::from_ref(views.as_ref()).cast(),
+            std::ptr::from_ref(samplers.as_ref()).cast(),
+        ]);
+        let mut cached = None;
+        // The first bound heap wins an overlap. Direct tables reject a view base.
+        assert_eq!(
+            state.sampler_slot(&mut cached, 544, Some(512), |_| panic!()),
+            None
+        );
+        assert_eq!(
+            state.sampler_slot(&mut cached, 544, None, |_| Some(&2)),
+            Some((&2, 17))
+        );
+        assert!(cached.is_none());
+        // Rebind just the sampler heap. Even an out-of-range first offset
+        // caches the heap found by the table base, as in the uncached walk.
+        state.set_heaps(&[std::ptr::from_ref(samplers.as_ref()).cast()]);
+        let mut cached = None;
+        assert_eq!(
+            state.sampler_slot(&mut cached, 1024, Some(512), |_| Some(&1)),
+            None
+        );
+        assert_eq!(
+            state.sampler_slot(&mut cached, 544, Some(512), |_| panic!()),
+            Some((&1, 2))
+        );
     }
 
     #[test]

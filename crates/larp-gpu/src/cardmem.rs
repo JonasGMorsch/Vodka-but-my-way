@@ -204,11 +204,61 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     frame: 0, at: None, figures: None, heaps: 0, slabs: 0, placed: 0, over_since: None, margin_since: None,
 });
 
+static LOOK_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct LookRefreshGuard;
+impl Drop for LookRefreshGuard {
+    fn drop(&mut self) {
+        LOOK_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them, plus copies admitted since. Ask the system on the
 /// first call of a frame and after [`HELD`] where none begins.
+/// Runs `QueryVideoMemoryInfo` and `texheap::bytes` outside `LOOK.lock()` so
+/// concurrent recording, streaming, and detile threads never pile up behind
+/// kernel WDDM queries at frame boundaries.
 fn look() -> Look {
-    *locked_look()
+    let frame = crate::frame::current();
+    let cur = *LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cur.at.is_some_and(|at| cur.frame == frame && at.elapsed() < HELD) {
+        return cur;
+    }
+    if LOOK_REFRESHING
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, Relaxed)
+        .is_err()
+    {
+        if cur.at.is_some() {
+            return cur;
+        }
+        // Only before the very first sample completes, fall back to waiting.
+        return *locked_look();
+    }
+    let _guard = LookRefreshGuard;
+    // Perform kernel WDDM and D3D12MA queries strictly outside `LOOK.lock()`.
+    let slabs = crate::ownedslab::stats().1;
+    let figures = fresh_figures();
+    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let now = Instant::now();
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Another thread (e.g. `locked_look` / `may_place`) may have refreshed
+    // this frame or advanced to a newer frame while we queried off-lock.
+    // Preserve its `placed` accounting, streak state, and sample counters.
+    if l.frame > frame || l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+        return *l;
+    }
+    l.slabs = slabs;
+    l.record(frame, figures);
+    l.heaps = heaps;
+    l.placed = 0;
+    l.at = Some(now);
+    SAMPLE.fetch_add(1, Relaxed);
+    add(LOOKS, 1);
+    if pressure_figures(l.figures).is_some_and(|f| f.used > f.target()) {
+        add(LOOKS_OVER, 1);
+    }
+    *l
 }
 
 fn locked_look() -> std::sync::MutexGuard<'static, Look> {
@@ -578,7 +628,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let sample = look();
+    let sample = *locked_look();
     let card = sample.figures;
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.

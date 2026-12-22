@@ -10293,7 +10293,7 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
+fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
 
@@ -11134,15 +11134,32 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
+const WHY_CARD_RESULTS: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
-const WHY_MOST: usize = 8;
+const WHY_LIST_LIMIT: usize = 8;
+const WHY_PRESENT_LIMIT: usize = 9;
 const WHY_FENCE: usize = 10;
 
+pub(crate) fn relay_reason(why: usize) -> &'static str {
+    match why {
+        WHY_SYNC => "sync",
+        WHY_CARD_RESULTS => "card_results",
+        WHY_VALUE => "memory_value",
+        WHY_STALE => "stale",
+        WHY_READ => "read",
+        WHY_RUN => "step",
+        WHY_LIST_LIMIT => "list_limit",
+        WHY_PRESENT_LIMIT => "present_limit",
+        WHY_FENCE => "fence",
+        _ => "other",
+    }
+}
+
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason (from [`WHY_SYNC`] through [`WHY_FENCE`], 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -12790,7 +12807,7 @@ fn late_line(frames: f64) {
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}; \
+         a blocking fence wait {:.1}, card comparison results {:.1}, present limit {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
         s[1],
@@ -12803,8 +12820,10 @@ fn late_line(frames: f64) {
         s[16],
         s[17],
         s[WHY_RUN],
-        s[WHY_MOST],
+        s[WHY_LIST_LIMIT],
         s[WHY_FENCE],
+        s[WHY_CARD_RESULTS],
+        s[WHY_PRESENT_LIMIT],
         s[13],
         s[14],
     );
@@ -12828,14 +12847,17 @@ fn late_line(frames: f64) {
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}, \
+             card comparison results {:.1}, present limit {:.1}",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
             w[WHY_READ],
             w[WHY_RUN],
-            w[WHY_MOST],
+            w[WHY_LIST_LIMIT],
             w[WHY_FENCE],
+            w[WHY_CARD_RESULTS],
+            w[WHY_PRESENT_LIMIT],
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -15450,11 +15472,15 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: smallvec::SmallVec<[Declared; 4]> =
             back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        if declared.is_empty() && copies.is_empty() && !crate::shadow::card_sweep_pending() {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
-        let air = self.flights(crate::queues::COMPUTE, 0, card_flights).flatten();
+        // Only inspect compute flights newer than the value graphics already waited on.
+        let air = self.flights_after_waited(crate::queues::COMPUTE, card_flights).flatten();
         // Reserve under the submission lock. Standalone sends publish
         // under this guard, deferred sends under the guard in send_groups.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -16024,7 +16050,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -16243,7 +16269,7 @@ impl Host {
                     return false;
                 }
                 // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+                let mut tickets: FastMap<(usize, u32), u32> = FastMap::default();
                 let mut flags: Vec<(usize, u32, bool)> = Vec::new();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
@@ -16266,7 +16292,7 @@ impl Host {
                     }
                 }
                 let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = FastSet::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -16742,11 +16768,27 @@ impl Host {
     /// with the value of `of`'s fence the other queue was told to wait for
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+        self.flights_inner(of, floor, false, f)
+    }
+
+    /// Like [`Self::flights`], skipping flights the other queue has already waited
+    /// on before acquiring `LINE` or materializing lazy `FlightTouch::Pending`.
+    fn flights_after_waited<R>(&self, of: usize, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+        self.flights_inner(of, 0, true, f)
+    }
+
+    fn flights_inner<R>(
+        &self,
+        of: usize,
+        floor: u64,
+        after_waited: bool,
+        f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R,
+    ) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
-        let floor = floor.max(done);
+        let floor = if after_waited { floor.max(done).max(waited) } else { floor.max(done) };
         if latest <= floor {
             return None;
         }
@@ -17105,7 +17147,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_LIST_LIMIT, |line| line.lists < LATE_MOST);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -17699,7 +17741,7 @@ impl Host {
             }
             sendprep::blocked();
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(&mut submitted, WHY_CARD_RESULTS);
             settled += settling.elapsed();
         }
         let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
@@ -21724,6 +21766,22 @@ pub(crate) fn on_wine() -> bool {
     })
 }
 
+/// Fast path for [`write_mapped`] when the caller has already opened the range's
+/// write guards (`crate::watch::our_write`): uses VEH-guarded in-place
+/// `safecopy::copy_known` for committed title heaps (still triggering OS
+/// `MEM_WRITE_WATCH` dirty tracking with zero kernel syscall), falling back to
+/// [`write_mapped`] on any fault or outside committed heaps.
+pub(crate) fn write_mapped_open(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    debug_assert!(crate::watch::in_our_write());
+    if len == 0 {
+        return true;
+    }
+    if crate::regions::in_committed_heap(dst as usize, len) && crate::safecopy::copy_known(src, dst, len) {
+        return true;
+    }
+    write_mapped(dst, src, len)
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone. Whether every byte was
 /// written: if not, a 4 KiB piece or more was not (others may have been).
@@ -23071,7 +23129,7 @@ impl Host {
                 while let Some(oldest) = oldest_excess_flight(&p.ahead, finished, limit) {
                     // The relay publishes FINISHED before waking us. relay_wait
                     // accounts the GPU wait without draining unrelated flights.
-                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    relay_wait(WHY_PRESENT_LIMIT, |_| FINISHED.load(Ordering::Acquire) >= oldest);
                     finished = FINISHED.load(Ordering::Acquire);
                 }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;

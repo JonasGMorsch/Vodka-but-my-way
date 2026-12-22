@@ -1286,9 +1286,23 @@ impl State {
     /// The first page of a block of 2^`order` with `needed` pages committed,
     /// and the committed pages it keeps after those.
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<(u32, u32), TakeError> {
-        // A matching block can be reused immediately even on a cap step-down.
-        self.settle_for_take();
-        let hit = if keep_commit() { self.warm.pop_fitting(order, needed) } else { self.warm.pop_for(order) };
+        // Fast path: under healthy headroom with no inherited pages, check the
+        // warm pool before walking DirectStorage in-flight queues
+        // (`settle_for_take`), avoiding scheduler lock contention on warm hits.
+        // Under critical headroom (`warm_cap == 0`) or with inherited pages,
+        // always settle first so resting blocks are reclaimed promptly.
+        let pop_warm = |w: &mut WarmPool| {
+            if keep_commit() { w.pop_fitting(order, needed) } else { w.pop_for(order) }
+        };
+        let hit = if self.warm_cap == 0 || !self.inherited.is_empty() {
+            self.settle_for_take();
+            pop_warm(&mut self.warm)
+        } else {
+            pop_warm(&mut self.warm).or_else(|| {
+                self.settle_for_take();
+                pop_warm(&mut self.warm)
+            })
+        };
         self.enforce_cap(self.warm_cap);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -1938,7 +1952,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 st.warm.evict_over(0, &mut st.pending_decommits);
             }
         }
-        let pending = st.take_pending();
+        // Bound synchronous VirtualFree(MEM_DECOMMIT) bursts on normal calls so
+        // warm-cap step-downs do not stall title streaming threads for 50-200 ms;
+        // critical headroom (`cap == 0`) and `ReclaimAndRetry` drain everything.
+        let pending = if cap == 0 || matches!(result, Handed::ReclaimAndRetry(_)) {
+            st.take_pending()
+        } else {
+            st.take_pending_up_to(16)
+        };
         drop(g);
         drop(t);
         finish_decommits(pending);
@@ -2137,7 +2158,9 @@ pub unsafe fn free_map(map: *mut u8) {
     placed.take_batch(&ranges);
     let freed_budget = t.used() < used_before;
     st.enforce_cap(cap);
-    let pending = st.take_pending();
+    // Bound synchronous decommits on title-thread frees while headroom is
+    // healthy; drain everything immediately under critical headroom (`cap == 0`).
+    let pending = if cap == 0 { st.take_pending() } else { st.take_pending_up_to(16) };
     drop(g);
     drop(t);
     drop(placed);

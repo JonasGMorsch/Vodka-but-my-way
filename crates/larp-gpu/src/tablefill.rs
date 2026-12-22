@@ -60,9 +60,9 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 pub(crate) const INDEX: u32 = 0xFFFF;
 
 thread_local! {
-    /// The thread's last fill no bind has taken: the table's address and
-    /// its layout (0: none).
-    static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// The thread's last fill no bind has taken: the table's address,
+    /// its layout (0: none), and its slot count (0 if unknown).
+    static NOTE: Cell<(u64, u64, u16)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -79,7 +79,7 @@ thread_local! {
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
-    if layout != 0 {
+    let count = if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
         if a | b != 0 {
@@ -93,18 +93,23 @@ pub fn filled(table: u64, layout: u64) {
                 )
             });
         }
-    }
-    NOTE.set((table, layout));
+        // SAFETY: as above, its slot count.
+        unsafe { ((layout + 8) as *const u16).read_unaligned() }
+    } else {
+        0
+    };
+    NOTE.set((table, layout, count));
 }
 
 /// The layout of the calling thread's last fill, if it filled the table at
-/// `table`, which the thread binds now: the note is taken. A table with a
-/// note is a table just filled, whatever was bound at its address before.
-pub(crate) fn noted(table: u64) -> Option<u64> {
-    let (at, layout) = NOTE.get();
+/// `table`, which the thread binds now, along with the layout's slot count
+/// (`0` if empty). A table with a note is a table just filled, whatever was
+/// bound at its address before.
+pub(crate) fn noted_with_count(table: u64) -> Option<(u64, u16)> {
+    let (at, layout, count) = NOTE.get();
     (at == table && layout != 0).then(|| {
-        NOTE.set((0, 0));
-        layout
+        NOTE.set((0, 0, 0));
+        (layout, count)
     })
 }
 
