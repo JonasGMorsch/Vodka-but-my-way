@@ -17715,6 +17715,10 @@ impl Host {
         let obj_prof = crate::prefprof::T::new(crate::prefprof::TEX_OBJECTS);
         let mut obj_used: u64 = 0;
         let mut obj_search = std::time::Duration::ZERO;
+        // Collect the submission's open-use objects first: each object's
+        // upload copy is independent, so large batches spread over the kept
+        // threads (sized from the host's logical CPUs).
+        let mut object_jobs: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
         SENT_OBJECTS.with(|cell| {
             let mut sent_objects = cell.borrow_mut();
             sent_objects.reuse();
@@ -17729,15 +17733,7 @@ impl Host {
                     if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                         continue;
                     }
-                    crate::bufobj::lock_event(object);
-                    let search_at = crate::prefprof::on().then(std::time::Instant::now);
-                    let closed = crate::shadow::object_written(object);
-                    if let Some(at) = search_at {
-                        obj_search += at.elapsed();
-                    }
-                    if matches!(closed, crate::bufobj::Closed::Sent) {
-                        crate::bufobj::sent_at_submission(object.len as u64);
-                    }
+                    object_jobs.push(object.clone());
                 }
                 #[cfg(feature = "diagnostics")]
                 if !used.is_empty() {
@@ -17747,6 +17743,32 @@ impl Host {
                 l.recycle_open_uses(used);
             }
         });
+        let object_bytes: usize = object_jobs.iter().map(|o| o.len as usize).sum();
+        if object_jobs.len() >= 2 && object_bytes >= (256 << 10) {
+            let started = crate::prefprof::on().then(std::time::Instant::now);
+            crate::shadow::wide_for_each(object_jobs, |object| {
+                crate::bufobj::lock_event(&object);
+                let closed = crate::shadow::object_written(&object);
+                if matches!(closed, crate::bufobj::Closed::Sent) {
+                    crate::bufobj::sent_at_submission(object.len as u64);
+                }
+            });
+            if let Some(at) = started {
+                obj_search += at.elapsed();
+            }
+        } else {
+            for object in object_jobs {
+                crate::bufobj::lock_event(&object);
+                let search_at = crate::prefprof::on().then(std::time::Instant::now);
+                let closed = crate::shadow::object_written(&object);
+                if let Some(at) = search_at {
+                    obj_search += at.elapsed();
+                }
+                if matches!(closed, crate::bufobj::Closed::Sent) {
+                    crate::bufobj::sent_at_submission(object.len as u64);
+                }
+            }
+        }
         if crate::prefprof::on() {
             crate::prefprof::add(crate::prefprof::OBJ_USED, obj_used);
             crate::prefprof::add(crate::prefprof::TEX_OBJ_SEARCH, obj_search.as_micros() as u64);

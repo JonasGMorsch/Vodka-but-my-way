@@ -1826,9 +1826,57 @@ fn stage_disjoint(
     seq
 }
 
-/// Coalesces one conflict-free epoch. Stream disjoint writes left to right
-/// into write-combined staging. Only overlapping writes need ordered replay
-/// in ordinary memory. GPU copies exclude alignment padding.
+/// One disjoint coalesced block's copy into its staging cut, for the kept
+/// wide pool. Destination ranges of all jobs are disjoint; `writes` groups
+/// and `scratches` are read only while the batch runs; `seq_out` points to
+/// this block's unique result slot.
+#[derive(Clone, Copy)]
+struct BlockCopyJob {
+    dst: usize,
+    len: usize,
+    start: u64,
+    group: usize,
+    count: usize,
+    scratches: usize,
+    scratch_count: usize,
+    heap_start: usize,
+    seq_out: usize,
+}
+
+// SAFETY: `wide_for_each` runs one job per call and returns only after
+// every job has finished. The pointers refer to disjoint writable staging
+// ranges, read-only write groups and scratch buffers, and a unique output
+// slot, all alive for the whole call.
+unsafe impl Send for BlockCopyJob {}
+
+fn run_block_copy(job: BlockCopyJob) {
+    // SAFETY: see `BlockCopyJob`; the slices are valid and unaliased for the
+    // duration of the batch.
+    let group = unsafe { std::slice::from_raw_parts(job.group as *const ShardedSmallWrite, job.count) };
+    let scratches = unsafe { std::slice::from_raw_parts(job.scratches as *const Vec<u8>, job.scratch_count) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(job.dst as *mut std::mem::MaybeUninit<u8>, job.len) };
+    let seq = stage_disjoint(job.start, group, scratches, job.heap_start, dst);
+    // SAFETY: `seq_out` is this block's slot in the caller's `seqs` vector,
+    // written once by this job and read after the batch has joined.
+    unsafe { *(job.seq_out as *mut u64) = seq };
+}
+
+/// One staging cut reserved before its blocks are written (possibly in
+/// parallel across the kept wide-pool threads).
+struct StagingCut {
+    index: usize,
+    offset: u64,
+    arena: Option<usize>,
+    dst: usize,
+    first_block: usize,
+    block_count: usize,
+    bytes: usize,
+}
+
+/// Coalesces one conflict-free epoch. Disjoint blocks are staged in parallel
+/// on the kept wide pool (the staging cuts write disjoint ranges of mapped
+/// upload memory); only overlapping writes need ordered replay in ordinary
+/// memory. GPU copies exclude alignment padding.
 /// Returns the ranges `(at, len)` of the writes that had no upload memory,
 /// without the gaps between them: they do not go up.
 #[allow(clippy::too_many_arguments)]
@@ -1855,12 +1903,16 @@ fn flush_sharded_batch(
         crate::prefprof::add(crate::prefprof::HEAP_SMALL_WRITES, writes.len() as u64);
         crate::prefprof::add(crate::prefprof::HEAP_BLOCKS, blocks.len() as u64);
     }
-    let mut sequence = GroupSequence::default();
-    let mut remaining = blocks.as_slice();
-    while !remaining.is_empty() {
-        let mut bytes = 0;
-        let mut count = 0;
-        for block in remaining {
+    // Reserve this flush's staging cuts first, then fill them: disjoint
+    // blocks can be copied on several threads while overlapping blocks keep
+    // their chronological replay on this thread.
+    let mut cuts: Vec<StagingCut> = Vec::new();
+    let mut lost: Vec<(u64, u64)> = Vec::new();
+    let mut next_block = 0usize;
+    while next_block < blocks.len() {
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        for block in &blocks[next_block..] {
             let padded = ((block.end - block.start) as usize).next_multiple_of(16);
             if bytes + padded > CHUNK_BUDGET {
                 break;
@@ -1870,11 +1922,15 @@ fn flush_sharded_batch(
         }
         // Coalescing splits even long overlap chains at MAX_SPAN_BYTES.
         debug_assert!(count > 0);
-        let (chunk, rest) = remaining.split_at(count);
-        let Some(ChunkCut { index, offset, arena, data }) = staging.cut(bytes) else {
+        let Some(cut) = staging.cut(bytes) else {
+            // Return the cuts reserved before this one: no copy will read
+            // them (each is taken by this submission so its arena can
+            // rewind once the submission finishes).
+            for held in &cuts {
+                staging.taken(held.arena, number);
+            }
             no_upload_memory();
-            let mut lost: Vec<(u64, u64)> = Vec::new();
-            for block in remaining {
+            for block in &blocks[next_block..] {
                 for w in &writes[block.first..block.first + block.count] {
                     // The blocks of a long overlap chain share their writes.
                     let (from, to) = (w.at.max(block.start), (w.at + u64::from(w.len)).min(block.end));
@@ -1885,17 +1941,65 @@ fn flush_sharded_batch(
                     }
                 }
             }
+            blocks.clear();
             return lost;
         };
-        remaining = rest;
-        let mut rel = 0;
-        for block in chunk {
+        let index = cut.index;
+        let offset = cut.offset;
+        let arena = cut.arena;
+        let dst = cut.data.as_mut_ptr() as usize;
+        drop(cut);
+        cuts.push(StagingCut { index, offset, arena, dst, first_block: next_block, block_count: count, bytes });
+        next_block += count;
+    }
+    let mut seqs = vec![0u64; blocks.len()];
+    let mut jobs: Vec<BlockCopyJob> = Vec::new();
+    let mut job_bytes = 0usize;
+    for cut in &cuts {
+        let mut rel = 0usize;
+        for k in 0..cut.block_count {
+            let bi = cut.first_block + k;
+            let block = blocks[bi];
             let len = (block.end - block.start) as usize;
-            let dst = &mut data[rel..rel + len];
-            let group = &mut writes[block.first..block.first + block.count];
+            if !block.has_overlap {
+                // SAFETY: `writes` is not mutated until the batch has joined,
+                // and `seqs` lives across the call without reallocating.
+                jobs.push(BlockCopyJob {
+                    dst: cut.dst + rel,
+                    len,
+                    start: block.start,
+                    group: unsafe { writes.as_ptr().add(block.first) } as usize,
+                    count: block.count,
+                    scratches: scratches.as_ptr() as usize,
+                    scratch_count: scratches.len(),
+                    heap_start,
+                    seq_out: unsafe { seqs.as_mut_ptr().add(bi) } as usize,
+                });
+                job_bytes += len;
+            }
+            rel += len.next_multiple_of(16);
+        }
+    }
+    // Small flushes stay inline; large ones spread their copies over the kept
+    // threads (which scale with the host's logical CPUs).
+    if jobs.len() >= 2 && job_bytes >= (128 << 10) {
+        crate::shadow::wide_for_each(jobs, run_block_copy);
+    } else {
+        for job in jobs {
+            run_block_copy(job);
+        }
+    }
+    let mut sequence = GroupSequence::default();
+    for cut in &cuts {
+        let mut rel = 0usize;
+        for k in 0..cut.block_count {
+            let bi = cut.first_block + k;
+            let block = blocks[bi];
+            let len = (block.end - block.start) as usize;
             let seq = if !block.has_overlap {
-                stage_disjoint(block.start, group, scratches, heap_start, dst)
+                seqs[bi]
             } else {
+                let group = &mut writes[block.first..block.first + block.count];
                 if block_buf.len() < len {
                     // Keep the high-water length across epochs without
                     // growing geometrically past the retention cap.
@@ -1903,18 +2007,23 @@ fn flush_sharded_batch(
                     block_buf.resize(len, 0);
                 }
                 let scratch = &mut block_buf[..len];
-                let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, scratch, |at, gap| {
+                let (seq, snapshot) = sequence.overlap_bytes(&block, group, scratches, scratch, |at, gap| {
                     take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
                 });
+                // SAFETY: `dst + rel` is this block's unique range in the
+                // staging cut reserved above.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((cut.dst + rel) as *mut std::mem::MaybeUninit<u8>, len)
+                };
                 dst.write_copy_of_slice(snapshot.unwrap_or(scratch));
                 seq
             };
             let room = len.next_multiple_of(16);
             queued.push(Queued {
                 seq,
-                source: Upload::Chunk(index),
-                offset: offset + rel as u64,
-                arena,
+                source: Upload::Chunk(cut.index),
+                offset: cut.offset + rel as u64,
+                arena: cut.arena,
                 at: block.start,
                 len: len as u64,
                 pieces: u32::from(rel == 0),
@@ -1922,8 +2031,8 @@ fn flush_sharded_batch(
             });
             rel += room;
         }
-        debug_assert_eq!(rel, bytes);
-        staging.taken(arena, number);
+        debug_assert_eq!(rel, cut.bytes);
+        staging.taken(cut.arena, number);
     }
     blocks.clear();
     Vec::new()
@@ -4316,6 +4425,11 @@ mod coalesce_tests {
             if self.most == Some(self.cuts.len()) {
                 return None;
             }
+            // Keep earlier cuts' pointers stable while a flush reserves
+            // several cuts before writing them.
+            if self.bytes.capacity() - self.bytes.len() < bytes + (4 << 20) {
+                self.bytes.reserve(bytes + (4 << 20));
+            }
             let offset = self.bytes.len();
             let index = self.cuts.len();
             self.cuts.push(bytes);
@@ -4326,7 +4440,7 @@ mod coalesce_tests {
 
         fn taken(&mut self, arena: Option<usize>, number: u64) {
             assert_eq!(arena, Some(3));
-            assert_eq!(self.waiting, 1);
+            assert!(self.waiting > 0);
             self.waiting -= 1;
             self.sent_in = self.sent_in.max(number);
         }

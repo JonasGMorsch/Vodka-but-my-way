@@ -1723,13 +1723,15 @@ struct WorkQueue<T> {
 struct QueueState<T> {
     jobs: VecDeque<(T, crate::list::DetileQueued)>,
     closed: bool,
+    /// Workers parked in `ready.wait`; a push wakes one only for them.
+    sleepers: usize,
 }
 
 impl<T> WorkQueue<T> {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false }),
+            state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false, sleepers: 0 }),
             ready: Condvar::new(),
         }
     }
@@ -1745,15 +1747,24 @@ impl<T> WorkQueue<T> {
             return Err((Given::Full, job));
         }
         state.jobs.push_back((job, crate::list::DetileQueued::new()));
+        let wake = state.sleepers > 0;
         drop(state);
-        self.ready.notify_one();
+        if wake {
+            self.ready.notify_one();
+        }
         Ok(())
     }
 
     fn pop(&self) -> Option<T> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.ready.wait_while(state, |s| s.jobs.is_empty() && !s.closed)
-            .unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = loop {
+            if !state.jobs.is_empty() || state.closed {
+                break state;
+            }
+            state.sleepers += 1;
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            state.sleepers -= 1;
+        };
         state.jobs.pop_front().map(|(job, _)| job)
     }
 
