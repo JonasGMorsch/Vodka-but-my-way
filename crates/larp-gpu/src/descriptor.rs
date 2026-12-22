@@ -753,7 +753,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -808,6 +808,293 @@ const LIVE_PAGE: usize = 4096;
 type LivePages = [std::sync::OnceLock<Box<[AtomicU32]>>; 1024];
 static LIVE_VIEWS: LivePages = [const { std::sync::OnceLock::new() }; 1024];
 
+/// Lock-free paged seqlock mirror of `Views::list` so parallel recording threads
+/// resolve resource-backed `view_at(i, generation)` without locking global `VIEWS`.
+/// Only `VIEWS` mutates slots while holding `VIEWS.lock()`.
+const VIEW_MIRROR_WORDS: usize = 16;
+
+struct ViewMirrorSlot {
+    /// `0`: uninitialized, odd: write in progress, even non-zero: stable publication.
+    seq: std::sync::atomic::AtomicU64,
+    /// Published generation (`0` when revoked).
+    generation: AtomicU32,
+    /// Packed `View` words (`encode_view` / `decode_view`), zero padding/UB.
+    words: [std::sync::atomic::AtomicU64; VIEW_MIRROR_WORDS],
+}
+
+impl ViewMirrorSlot {
+    const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            generation: AtomicU32::new(0),
+            words: [const { std::sync::atomic::AtomicU64::new(0) }; VIEW_MIRROR_WORDS],
+        }
+    }
+
+    fn write(&self, view: &View, generation: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let (buf, len) = encode_view(view);
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1) | 1, Relaxed);
+        std::sync::atomic::fence(Release);
+        self.generation.store(generation, Relaxed);
+        for k in 0..len {
+            self.words[k].store(buf[k], Relaxed);
+        }
+        let next = (s.wrapping_add(1) | 1).wrapping_add(1);
+        self.seq.store(if next == 0 { 2 } else { next }, Release);
+    }
+
+    fn revoke(&self) {
+        use std::sync::atomic::Ordering::{Relaxed, Release, SeqCst};
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1) | 1, Relaxed);
+        std::sync::atomic::fence(Release);
+        self.generation.store(0, Relaxed);
+        let next = (s.wrapping_add(1) | 1).wrapping_add(1);
+        self.seq.store(if next == 0 { 2 } else { next }, Release);
+        // Pairs with the `SeqCst` fence in `view_slot_alive` to close the
+        // Dekker Store-Load race between `free_ownerless`/`forget` -> `stage::forgot`
+        // and `stage::take_kept` -> `view_slot_alive`.
+        std::sync::atomic::fence(SeqCst);
+    }
+
+    fn read(&self, expected_gen: u32) -> Option<Option<View>> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if expected_gen == 0 {
+            return Some(None);
+        }
+        loop {
+            let s1 = self.seq.load(Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let g = self.generation.load(Relaxed);
+            if g != expected_gen {
+                std::sync::atomic::fence(Acquire);
+                if self.seq.load(Relaxed) == s1 {
+                    return Some(None);
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+            let w0 = self.words[0].load(Relaxed);
+            let need = encoded_view_len(w0);
+            let mut buf = [0u64; VIEW_MIRROR_WORDS];
+            buf[0] = w0;
+            for k in 1..need {
+                buf[k] = self.words[k].load(Relaxed);
+            }
+            std::sync::atomic::fence(Acquire);
+            if self.seq.load(Relaxed) == s1 {
+                return Some(decode_view(&buf));
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn is_live(&self, expected_gen: u32) -> Option<bool> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if expected_gen == 0 {
+            return Some(false);
+        }
+        loop {
+            let s1 = self.seq.load(Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let alive = self.generation.load(Relaxed) == expected_gen;
+            std::sync::atomic::fence(Acquire);
+            if self.seq.load(Relaxed) == s1 {
+                return Some(alive);
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[inline]
+fn pack_u32_pair(a: u32, b: u32) -> u64 {
+    u64::from(a) | (u64::from(b) << 32)
+}
+
+#[inline]
+fn unpack_u32_pair(w: u64) -> (u32, u32) {
+    (w as u32, (w >> 32) as u32)
+}
+
+const TAG_CONSTANT: u64 = 1;
+const TAG_SHADER: u64 = 2;
+const TAG_UNORDERED: u64 = 3;
+const TAG_SAMPLER: u64 = 4;
+const TAG_CONSOLE_SAMPLER: u64 = 5;
+const TAG_PLACED: u64 = 6;
+
+#[inline]
+fn encoded_view_len(w0: u64) -> usize {
+    match w0 & 0xF {
+        TAG_CONSTANT => 2,
+        TAG_SHADER => if (w0 >> 4) & 1 != 0 { 7 } else { 2 },
+        TAG_UNORDERED => if (w0 >> 4) & 1 != 0 { 8 } else { 3 },
+        TAG_SAMPLER => 7,
+        TAG_CONSOLE_SAMPLER => 14,
+        TAG_PLACED => 16,
+        _ => VIEW_MIRROR_WORDS,
+    }
+}
+
+fn encode_view(view: &View) -> ([u64; VIEW_MIRROR_WORDS], usize) {
+    let mut out = [0u64; VIEW_MIRROR_WORDS];
+    match view {
+        &View::Constant(addr, size) => {
+            out[0] = TAG_CONSTANT | (u64::from(size) << 32);
+            out[1] = addr;
+            (out, 2)
+        }
+        View::Shader(r, desc) => {
+            let has = u64::from(desc.is_some());
+            out[0] = TAG_SHADER | (has << 4);
+            out[1] = *r as u64;
+            if let Some(d) = desc {
+                for k in 0..5 {
+                    out[2 + k] = pack_u32_pair(d[2 * k], d[2 * k + 1]);
+                }
+                (out, 7)
+            } else {
+                (out, 2)
+            }
+        }
+        View::Unordered(r, c, desc) => {
+            let has = u64::from(desc.is_some());
+            out[0] = TAG_UNORDERED | (has << 4);
+            out[1] = *r as u64;
+            out[2] = *c as u64;
+            if let Some(d) = desc {
+                for k in 0..5 {
+                    out[3 + k] = pack_u32_pair(d[2 * k], d[2 * k + 1]);
+                }
+                (out, 8)
+            } else {
+                (out, 3)
+            }
+        }
+        View::Sampler(d) => {
+            out[0] = TAG_SAMPLER | (u64::from(d[12]) << 32);
+            for k in 0..6 {
+                out[1 + k] = pack_u32_pair(d[2 * k], d[2 * k + 1]);
+            }
+            (out, 7)
+        }
+        View::ConsoleSampler(d) => {
+            out[0] = TAG_CONSOLE_SAMPLER | (u64::from(d[26]) << 32);
+            for k in 0..13 {
+                out[1 + k] = pack_u32_pair(d[2 * k], d[2 * k + 1]);
+            }
+            (out, 14)
+        }
+        View::Placed(uav, res, desc) => {
+            out[0] = TAG_PLACED | (u64::from(*uav) << 4);
+            for k in 0..7 {
+                out[1 + k] = pack_u32_pair(res[2 * k], res[2 * k + 1]);
+            }
+            for k in 0..8 {
+                out[8 + k] = pack_u32_pair(desc[2 * k], desc[2 * k + 1]);
+            }
+            (out, 16)
+        }
+    }
+}
+
+fn decode_view(buf: &[u64; VIEW_MIRROR_WORDS]) -> Option<View> {
+    let w0 = buf[0];
+    match w0 & 0xF {
+        TAG_CONSTANT => Some(View::Constant(buf[1], (w0 >> 32) as u32)),
+        TAG_SHADER => {
+            let desc = if (w0 >> 4) & 1 != 0 {
+                let mut d = [0u32; 10];
+                for k in 0..5 {
+                    (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(buf[2 + k]);
+                }
+                Some(d)
+            } else {
+                None
+            };
+            Some(View::Shader(buf[1] as usize, desc))
+        }
+        TAG_UNORDERED => {
+            let desc = if (w0 >> 4) & 1 != 0 {
+                let mut d = [0u32; 10];
+                for k in 0..5 {
+                    (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(buf[3 + k]);
+                }
+                Some(d)
+            } else {
+                None
+            };
+            Some(View::Unordered(buf[1] as usize, buf[2] as usize, desc))
+        }
+        TAG_SAMPLER => {
+            let mut d = [0u32; 13];
+            for k in 0..6 {
+                (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(buf[1 + k]);
+            }
+            d[12] = (w0 >> 32) as u32;
+            Some(View::Sampler(d))
+        }
+        TAG_CONSOLE_SAMPLER => {
+            let mut d = [0u32; 27];
+            for k in 0..13 {
+                (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(buf[1 + k]);
+            }
+            d[26] = (w0 >> 32) as u32;
+            Some(View::ConsoleSampler(d))
+        }
+        TAG_PLACED => {
+            let mut res = [0u32; 14];
+            for k in 0..7 {
+                (res[2 * k], res[2 * k + 1]) = unpack_u32_pair(buf[1 + k]);
+            }
+            let mut desc = [0u32; 16];
+            for k in 0..8 {
+                (desc[2 * k], desc[2 * k + 1]) = unpack_u32_pair(buf[8 + k]);
+            }
+            Some(View::Placed((w0 >> 4) & 1 != 0, res, desc))
+        }
+        _ => None,
+    }
+}
+
+type ViewMirrorPages = [std::sync::OnceLock<Box<[ViewMirrorSlot]>>; 1024];
+static VIEW_MIRROR: ViewMirrorPages = [const { std::sync::OnceLock::new() }; 1024];
+
+/// Lock-free liveness check for table entry `(i, generation)` used by `stage::take_kept`.
+pub(super) fn view_slot_alive(i: u32, generation: u32) -> bool {
+    if generation == 0 || (generation >> KIND_SHIFT) != 0 {
+        return false;
+    }
+    // Pairs with `ViewMirrorSlot::revoke`'s `SeqCst` fence so a prior `e.key`
+    // store in `stage::put_kept` is globally ordered against a concurrent revoke.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if let Some(slot) = VIEW_MIRROR
+        .get(i as usize / LIVE_PAGE)
+        .and_then(|page| page.get())
+        .map(|page| &page[i as usize % LIVE_PAGE])
+        && let Some(alive) = slot.is_live(generation)
+    {
+        return alive;
+    }
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+}
+
 #[inline]
 fn view_alive(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
@@ -848,11 +1135,12 @@ fn view_alive(i: u32, generation: u32) -> bool {
 /// sizes of buffers, however often it moves them).
 struct Views {
     live: Option<&'static LivePages>,
+    mirror: Option<&'static ViewMirrorPages>,
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: crate::host::FastMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: crate::host::FastMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
@@ -868,9 +1156,10 @@ const fn ownerless_cap() -> usize {
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     live: Some(&LIVE_VIEWS),
+    mirror: Some(&VIEW_MIRROR),
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: crate::host::FastMap::with_hasher(crate::host::FastHash::new()),
+    by_resource: crate::host::FastMap::with_hasher(crate::host::FastHash::new()),
     free: Vec::new(),
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
@@ -1247,7 +1536,21 @@ impl Views {
         }
     }
 
+    fn publish_mirror(&self, i: u32, view: &View, generation: u32) {
+        let Some(page) = self.mirror.and_then(|pages| pages.get(i as usize / LIVE_PAGE)) else { return };
+        let page = page.get_or_init(|| (0..LIVE_PAGE).map(|_| ViewMirrorSlot::new()).collect());
+        page[i as usize % LIVE_PAGE].write(view, generation);
+    }
+
+    fn revoke_mirror(&self, i: u32) {
+        let Some(page) = self.mirror.and_then(|pages| pages.get(i as usize / LIVE_PAGE)).and_then(|p| p.get()) else {
+            return;
+        };
+        page[i as usize % LIVE_PAGE].revoke();
+    }
+
     fn revoke(&self, i: u32, generation: u32) {
+        self.revoke_mirror(i);
         self.mark_live(i, if generation == GENERATIONS { u32::MAX } else { 0 });
     }
 
@@ -1275,10 +1578,12 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
+                let generation = self.list[i as usize].1;
+                self.publish_mirror(i, &view, generation);
                 self.index.insert(view, i);
-                self.mark_live(i, self.list[i as usize].1);
+                self.mark_live(i, generation);
                 if ownerless {
-                    self.ownerless.push_back((i, self.list[i as usize].1));
+                    self.ownerless.push_back((i, generation));
                     if self.ownerless.len() > cap
                         && let Some((old, generation)) = self.ownerless.pop_front()
                     {
@@ -2028,6 +2333,17 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
+            if generation == 0 {
+                return None;
+            }
+            if let Some(slot) = VIEW_MIRROR
+                .get(i as usize / LIVE_PAGE)
+                .and_then(|page| page.get())
+                .map(|page| &page[i as usize % LIVE_PAGE])
+                && let Some(ans) = slot.read(generation)
+            {
+                return ans;
+            }
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
@@ -3603,6 +3919,7 @@ mod placed_view_tests {
     fn empty_views() -> Views {
         Views {
             live: None,
+            mirror: None,
             list: Default::default(),
             index: Default::default(),
             by_resource: Default::default(),
@@ -3759,5 +4076,42 @@ mod placed_view_tests {
         assert_eq!(uninit_out[0], [0; 4]);
         assert_eq!(*uninit_out.last().unwrap(), [0; 4]);
         assert_eq!(uninit_out[1..41], raw[..]);
+    }
+
+    #[test]
+    fn view_mirror_round_trips_all_variants_and_rejects_stale_or_revoked() {
+        let samples = [
+            View::Constant(0x1234_5678_9ABC, 512),
+            View::Shader(0x1000, None),
+            View::Shader(0x2000, Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])),
+            View::Unordered(0x3000, 0x4000, None),
+            View::Unordered(0x3000, 0x4000, Some([11, 12, 13, 14, 15, 16, 17, 18, 19, 20])),
+            View::Sampler([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+            View::ConsoleSampler([
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+            ]),
+            View::Placed(
+                true,
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+                [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160],
+            ),
+            View::Placed(false, [0; 14], [u32::MAX; 16]),
+        ];
+        let slot = ViewMirrorSlot::new();
+        assert_eq!(slot.read(1), None);
+        assert_eq!(slot.is_live(1), None);
+        for (idx, view) in samples.iter().enumerate() {
+            let g = (idx as u32) + 1;
+            slot.write(view, g);
+            assert_eq!(slot.is_live(g), Some(true));
+            assert_eq!(slot.is_live(g + 1), Some(false));
+            assert_eq!(slot.read(g), Some(Some(view.clone())));
+            assert_eq!(slot.read(g + 1), Some(None));
+        }
+        slot.revoke();
+        assert_eq!(slot.is_live(samples.len() as u32), Some(false));
+        assert_eq!(slot.read(samples.len() as u32), Some(None));
+        assert_eq!(slot.is_live(0), Some(false));
+        assert_eq!(slot.read(0), Some(None));
     }
 }

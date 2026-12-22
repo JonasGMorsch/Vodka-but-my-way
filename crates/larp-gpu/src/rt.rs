@@ -2131,6 +2131,7 @@ impl Recordings {
         {
             let mut guard = map();
             let Some(m) = guard.as_mut() else { return };
+            let mut any_changed = false;
             for (dest, g) in &self.writes {
                 let Some(s) = m.get_mut(dest) else { continue };
                 // Submission changes the default for foreign lists and may also
@@ -2143,12 +2144,13 @@ impl Recordings {
                     unshow(*dest, &mut shown);
                 }
                 old.extend(previous);
-                if changed {
-                    BOTTOMS.fetch_add(1, Ordering::Release);
-                }
+                any_changed |= changed;
                 if g.top {
                     remakes.push(Remake { dest: *dest, generation: g.clone(), submission });
                 }
+            }
+            if any_changed {
+                BOTTOMS.fetch_add(1, Ordering::Release);
             }
         }
         // STARTED includes this submission. Retiring here covers readers
@@ -2229,7 +2231,18 @@ struct LiveSlabCursor {
     used: u64,
 }
 
-static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+/// Max full slabs kept for reuse once all `Live` snapshots and GPU lists drop them.
+const LIVE_SLAB_POOL_MAX: usize = 4;
+
+struct LiveSlabPool {
+    current: Option<LiveSlabCursor>,
+    retired: std::collections::VecDeque<Arc<LiveSlab>>,
+}
+
+static LIVE_SLAB: Mutex<LiveSlabPool> = Mutex::new(LiveSlabPool {
+    current: None,
+    retired: std::collections::VecDeque::new(),
+});
 
 /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
 struct LiveGpu {
@@ -2241,17 +2254,30 @@ struct LiveGpu {
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
     let existing = {
-        let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-        cur.as_mut().and_then(|c| {
-            let end = c.used.checked_add(total)?;
-            if end <= c.slab.cap {
-                let at = c.used;
-                c.used = end;
-                Some((c.slab.clone(), at))
-            } else {
-                None
+        let mut pool = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = pool.current.as_mut()
+            && let Some(end) = c.used.checked_add(total)
+            && end <= c.slab.cap
+        {
+            let at = c.used;
+            c.used = end;
+            Some((c.slab.clone(), at))
+        } else if let Some(pos) = pool
+            .retired
+            .iter()
+            .position(|s| s.cap >= total && Arc::strong_count(s) == 1)
+        {
+            // No `Live`, cache entry, or in-flight `HostList` holds this slab.
+            let reused = pool.retired.remove(pos).unwrap();
+            if let Some(old) = pool.current.replace(LiveSlabCursor { slab: reused.clone(), used: total }) {
+                if pool.retired.len() < LIVE_SLAB_POOL_MAX {
+                    pool.retired.push_back(old.slab);
+                }
             }
-        })
+            Some((reused, 0))
+        } else {
+            None
+        }
     };
     let (slab, slice_at) = match existing {
         Some(pair) => pair,
@@ -2266,11 +2292,27 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             let gpu = unsafe { resource.GetGPUVirtualAddress() };
             let bytes = Some(CountedBytes::new(&LIVE_TABLES, cap));
             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap, bytes });
-            let old = {
-                let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
+            let dropped = {
+                let mut pool = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+                let mut dropped = None;
+                let new_rem = slab.cap.saturating_sub(total);
+                let keep_existing = pool
+                    .current
+                    .as_ref()
+                    .is_some_and(|cur| cur.slab.cap.saturating_sub(cur.used) >= new_rem);
+                if keep_existing {
+                    if pool.retired.len() < LIVE_SLAB_POOL_MAX {
+                        pool.retired.push_back(slab.clone());
+                    }
+                } else if let Some(old) = pool.current.replace(LiveSlabCursor { slab: slab.clone(), used: total }) {
+                    if pool.retired.len() >= LIVE_SLAB_POOL_MAX {
+                        dropped = pool.retired.pop_front();
+                    }
+                    pool.retired.push_back(old.slab);
+                }
+                dropped
             };
-            drop(old);
+            drop(dropped);
             (slab, 0)
         }
     };
@@ -2457,8 +2499,31 @@ pub(crate) fn trim_live_tables() {
         trim_transients();
     }
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    static PENDING_SLAB_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
         crate::host::retire(old);
+        PENDING_SLAB_TRIM.store(true, Ordering::Release);
+    }
+    if PENDING_SLAB_TRIM.load(Ordering::Acquire) {
+        // Drain retired LiveSlabs once `old` and in-flight GPU lists drop
+        // them (`strong_count == 1`), releasing memory strictly outside `LIVE_SLAB`.
+        let mut evicted = Vec::new();
+        if let Ok(mut pool) = LIVE_SLAB.try_lock() {
+            let mut i = 0;
+            while i < pool.retired.len() {
+                if Arc::strong_count(&pool.retired[i]) == 1 {
+                    if let Some(slab) = pool.retired.remove(i) {
+                        evicted.push(slab);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if pool.retired.is_empty() {
+                PENDING_SLAB_TRIM.store(false, Ordering::Release);
+            }
+        }
+        drop(evicted);
     }
 }
 
@@ -2477,11 +2542,12 @@ fn live_with(
     if let Some(live) = cache.read().unwrap_or_else(|e| e.into_inner()).get(current, list) {
         return live;
     }
-    let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
+    // Snapshot MAP without holding `LIVE.write()` so concurrent TLAS readers
+    // and off-lock `upload_live_tables` allocations never stall each other.
     let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
-        if let Some(live) = kept.get(at, list) {
+        if let Some(live) = cache.read().unwrap_or_else(|e| e.into_inner()).get(at, list) {
             return live;
         }
         let mut scoped = false;
@@ -2551,9 +2617,14 @@ fn live_with(
         awaited,
         settled: std::sync::Once::new(),
     });
-    TABLES.fetch_add(1, Ordering::Relaxed);
-    let old = kept.put(at, live.list, live.clone());
-    drop(kept);
+    let old = {
+        let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = kept.get(at, list) {
+            return existing;
+        }
+        TABLES.fetch_add(1, Ordering::Relaxed);
+        kept.put(at, live.list, live.clone())
+    };
     drop(old);
     live
 }
@@ -2581,6 +2652,11 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
         && let Some(res) = &gpu.slab.resource
     {
         list.keep(res);
+        // Hold the `Arc<LiveSlab>` for the list's GPU lifetime so `LiveSlabPool`
+        // only rewinds slabs once `Arc::strong_count == 1`.
+        if list.first(Arc::as_ptr(&gpu.slab) as usize) {
+            list.hold(Box::new(gpu.slab.clone()));
+        }
         return Some([gpu.table_gpu, gpu.offsets_gpu]);
     }
     // Fallback when LiveSlab allocation failed: pack into per-list upload scratch.
