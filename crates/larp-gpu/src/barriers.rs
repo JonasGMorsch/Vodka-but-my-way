@@ -736,6 +736,9 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
+/// The number of distinct copies to scan before indexing a wide title call.
+const TEXTURE_COPY_LINEAR_LIMIT: usize = 64;
+
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
@@ -757,6 +760,9 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// Only populated for a wide call. The keys are identities of Arcs in
+    /// copies, which owns them and determines their first-occurrence order.
+    copy_indices: crate::host::FastMap<usize, usize>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
@@ -793,7 +799,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.textures.clear();
-    read.copies.clear();
+    read.clear_copies();
     read.says.clear();
     read.twins.clear();
     read.twin_waits.clear();
@@ -1146,6 +1152,45 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    #[inline]
+    fn copy_index(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> usize {
+        let next = self.copies.len();
+        if next >= TEXTURE_COPY_LINEAR_LIMIT {
+            return self.indexed_copy(copy, next);
+        }
+        if let Some(at) = self.copies.iter().position(|held| std::sync::Arc::ptr_eq(held, copy)) {
+            return at;
+        }
+        self.copies.push(copy.clone());
+        next
+    }
+
+    #[inline(never)]
+    fn indexed_copy(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>, next: usize) -> usize {
+        use std::{collections::hash_map::Entry, sync::Arc};
+        if self.copy_indices.is_empty() {
+            self.copy_indices.extend(
+                self.copies.iter().enumerate().map(|(at, held)| (Arc::as_ptr(held) as usize, at)),
+            );
+        }
+        match self.copy_indices.entry(Arc::as_ptr(copy) as usize) {
+            Entry::Occupied(at) => *at.get(),
+            Entry::Vacant(at) => {
+                at.insert(next);
+                self.copies.push(copy.clone());
+                next
+            }
+        }
+    }
+
+    fn clear_copies(&mut self) {
+        use crate::host::Reuse;
+        if !self.copy_indices.is_empty() {
+            self.copy_indices.reuse();
+        }
+        self.copies.clear();
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1164,14 +1209,9 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let resource = copy.texture.as_raw();
-        // Indices are only handles into this call's keep-alive list. Reuse
-        // the last one for mip runs. Searching all prior textures makes a
-        // group of distinct resources quadratic, and host_side already gave
-        // us an owned reference for every entry.
-        if !self.copies.last().is_some_and(|last| std::sync::Arc::ptr_eq(last, &copy)) {
-            self.copies.push(copy);
-        }
-        let at = self.copies.len() - 1;
+        // Indices are handles into this call's keep-alive list. Reuse a
+        // prior entry for mip runs and wide calls with repeated textures.
+        let at = self.copy_index(&copy);
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
@@ -2344,7 +2384,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
-        read.copies.clear();
+        read.clear_copies();
         read.twins.clear();
         read.twin_waits.clear();
         read.orders_indirect
