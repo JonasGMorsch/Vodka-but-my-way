@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 const SHARDS: usize = 16;
 const _: () = assert!(SHARDS == u16::BITS as usize);
 const MIB: usize = 1 << 20;
-const MAX_ENTRIES: usize = 4096;
+/// Entries a shard may hold: 16 KiB each on average fill a 4 GiB budget, 64 KiB
+/// ones a 16 GiB budget. With 4096 the entries ran out before a larger budget.
+const MAX_ENTRIES: usize = 16384;
 const MAX_RECORD_BYTES: usize = 4 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,7 +116,7 @@ struct RecentMisses {
 
 impl RecentMisses {
     fn admits(&mut self, key: &Key) -> bool {
-        const BITS: u32 = 13;
+        const BITS: u32 = 15;
         if self.tags.is_empty() {
             self.tags.resize(1 << BITS, 0);
         }
@@ -393,7 +395,7 @@ fn budget() -> usize {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
-            .min(8192);
+            .min(16384);
         tracing::info!(mb, "dstorage: decoded zlib working set");
         mb * MIB / SHARDS
     })
@@ -1448,7 +1450,7 @@ pub(super) mod tests {
         let mut bytes = Vec::with_capacity(budget);
         bytes.push(7);
         let decoded = Arc::new(bytes);
-        insert_and_collect(&bucket, key(9000), &decoded, budget, &mut retired);
+        insert_and_collect(&bucket, key(MAX_ENTRIES as u64), &decoded, budget, &mut retired);
         assert_eq!(retired.len(), MAX_ENTRIES);
         assert_eq!(Arc::strong_count(&retired[0]), 1);
         assert!(weak.iter().all(|w| w.upgrade().is_some()));
@@ -1463,9 +1465,9 @@ pub(super) mod tests {
         drop(active);
         assert!(weak.iter().all(|w| w.upgrade().is_none()));
         // A duplicate cannot evict the winner, even with a full budget.
-        insert_and_collect(&bucket, key(9000), &Arc::new(vec![9; 8]), budget, &mut retired);
+        insert_and_collect(&bucket, key(MAX_ENTRIES as u64), &Arc::new(vec![9; 8]), budget, &mut retired);
         assert!(retired.is_empty());
-        assert!(Arc::ptr_eq(&bucket.lock().unwrap().get(&key(9000)).unwrap(), &decoded));
+        assert!(Arc::ptr_eq(&bucket.lock().unwrap().get(&key(MAX_ENTRIES as u64)).unwrap(), &decoded));
     }
 
     #[test]
