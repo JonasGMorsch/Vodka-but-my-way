@@ -32,6 +32,8 @@ mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
 mod hooks;
+#[cfg(windows)]
+mod large_code;
 pub mod prepare;
 mod after;
 mod relocate;
@@ -54,6 +56,8 @@ pub use parachute_guard::enable_parachute_guard;
 pub use script_guard::{enable_script_guard, script_guard_notice};
 pub use script_report::report_script_faults;
 pub use after::call_after;
+#[cfg(windows)]
+pub use large_code::large_memory;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};

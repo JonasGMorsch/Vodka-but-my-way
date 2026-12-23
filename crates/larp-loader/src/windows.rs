@@ -79,6 +79,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         path,
         info: prepared.info.clone(),
     };
+    if !loaded.info.is_dll() && crate::large_code::wanted() {
+        // SAFETY: just mapped: no title code has run, and nothing else knows
+        // the image yet.
+        unsafe { crate::large_code::move_image(loaded.base(), &loaded.info) }?;
+    }
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.

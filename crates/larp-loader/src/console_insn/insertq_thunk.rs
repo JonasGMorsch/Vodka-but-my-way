@@ -702,7 +702,7 @@ mod host {
             )
         };
         got != 0
-            && info.Type == MEM_IMAGE
+            && (info.Type == MEM_IMAGE || crate::large_code::moved(at as usize))
             && matches!(
                 info.Protect & 0xFF,
                 PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
