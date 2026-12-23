@@ -2070,6 +2070,7 @@ fn read_back(
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         crate::barriers::wait_for_copy_dest(list, crate::barriers::Wait::CopyBefore, &buffer);
+        list.bump_indirect_epoch();
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -3588,8 +3589,8 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 pub use thin::{
-    background_phase_requested, enable_background_phase, enter_recording_task, set_stream_topology,
-    update_dstorage_pressure,
+    background_phase_requested, enable_background_phase, enter_recording_task, refresh_dstorage_pressure,
+    set_stream_topology, update_dstorage_pressure,
 };
 pub use thin::dstorage_backlog;
 pub(crate) use thin::{Called, DetileQueued, WorkerSlot, defer_rr_evaluate, inline_compile, is_front, pack_owner, rr_early, translating, unpack_owner};

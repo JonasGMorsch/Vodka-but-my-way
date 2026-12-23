@@ -608,6 +608,14 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     true
 }
 
+/// Lock-free check whether [`card_dirty`] may have dirty ranges or active
+/// sent entries to prune. Used by `Host::card_before` to avoid locking `LINE`
+/// and `QUEUE_ORDER` on submissions with no card work.
+#[inline]
+pub(crate) fn card_sweep_pending() -> bool {
+    CARD_ANY_DIRTY.load(Ordering::Acquire) || CARD_ACTIVE_SENT.load(Ordering::Acquire) != 0
+}
+
 pub(crate) fn card_dirty(sent_as: u64, skipped: &mut Vec<Arc<Shadow>>) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return Vec::new();
@@ -821,6 +829,42 @@ impl Flights {
     }
 }
 
+/// Subtracts `covered` intervals from `span`, returning the remaining
+/// half-open sub-spans on the stack for the common case (<= 4 pieces).
+fn uncovered_parts(
+    span: (usize, usize),
+    covered: impl IntoIterator<Item = (usize, usize)>,
+) -> smallvec::SmallVec<[(usize, usize); 4]> {
+    let mut parts = smallvec::SmallVec::new();
+    if span.0 >= span.1 {
+        return parts;
+    }
+    parts.push(span);
+    for (a, e) in covered {
+        if a >= e {
+            continue;
+        }
+        let mut rest = smallvec::SmallVec::with_capacity(parts.len() + 1);
+        for (from, to) in parts {
+            if e <= from || a >= to {
+                rest.push((from, to));
+                continue;
+            }
+            if from < a {
+                rest.push((from, a));
+            }
+            if e < to {
+                rest.push((e, to));
+            }
+        }
+        parts = rest;
+        if parts.is_empty() {
+            break;
+        }
+    }
+    parts
+}
+
 /// The merge of what the card wrote in a stretch of a copy. `now` is what
 /// the card's memory holds there, read once; `was` is the copy's reference
 /// for the stretch (its snapshot, or the CPU's side of a copy in the card's
@@ -877,7 +921,7 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)], failed: &mut 
     let mut stored = 0;
     crate::watch::our_write(start + first, last + n - first, || {
         for &(a, n) in runs {
-            if crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n) {
+            if crate::host::write_mapped_open((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n) {
                 stored += n;
             } else {
                 failed.push((a, n));
@@ -1610,6 +1654,45 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     if let Some(panic) = batch.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// A queued [`wide_for_each_async`] batch whose caller still has work to do
+/// before it needs the batch's results.
+pub(crate) trait WideJoin: Send + Sync {
+    fn join(&self);
+}
+
+impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideJoin for WideBatch<T, F> {
+    fn join(&self) {
+        self.wait_done();
+        if let Some(panic) = self.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+pub(crate) struct WidePending(std::sync::Arc<dyn WideJoin>);
+
+impl WidePending {
+    pub(crate) fn join(self) {
+        self.0.join();
+    }
+}
+
+/// Queues `work` over `items` on the kept wide workers ahead of queued
+/// background batches and returns at once. The caller prepares other work and
+/// calls [`WidePending::join`] before it needs the results.
+pub(crate) fn wide_for_each_async<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
+    items: Vec<T>,
+    work: F,
+) -> WidePending {
+    let workers = workers();
+    let batch = std::sync::Arc::new(WideBatch::new(items, work));
+    let task: std::sync::Arc<dyn WideTask> = batch.clone();
+    let join: std::sync::Arc<dyn WideJoin> = batch;
+    workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_front(task);
+    workers.more.notify_all();
+    WidePending(join)
 }
 
 /// Runs `jobs` through the same chunked pool as typed batches.
@@ -3255,35 +3338,22 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
+        let parts = uncovered_parts(
+            self.inside(address, len),
+            pending.iter().filter_map(|&(a, e)| {
+                if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
+                    None
+                } else {
+                    Some(self.inside(a, e - a))
                 }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-            if parts.is_empty() {
-                break;
-            }
-        }
+            }),
+        );
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+        if taken == 0 {
+            return;
+        }
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         if self.mapped {
             mapped_read(0, taken);
@@ -3299,9 +3369,6 @@ impl Shadow {
         });
         #[cfg(feature = "diagnostics")]
         SNAP_STATS[7].fetch_add(made.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if taken == 0 {
-            return;
-        }
         let at = snapshot.as_mut_ptr() as usize;
         // Noted, and taken with the submission's other snapshots when its
         // refreshes are done (`take_snapshots`): the range is declared from
@@ -5825,7 +5892,9 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
         return;
     }
     if matches!(why, Upload::Written) && shadow.object_direct.is_none() && shadow.readback.is_none() && copy_off_lock() {
-        return close_off_lock(&shadow, why);
+        close_off_lock(&shadow, why);
+        maybe_early_owned();
+        return;
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
@@ -5835,6 +5904,7 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
+                maybe_early_owned();
                 return;
             }
             Err(want) => {
@@ -6032,6 +6102,7 @@ fn queue(sends: &mut Sends, piece: crate::staging::Piece, shadow: Arc<Shadow>) -
     let cut = shadow.sent.cut();
     objdirect::queued(&shadow);
     sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, len, arena });
+    OWNED_EARLY_BYTES.fetch_add(len, Ordering::Relaxed);
     OWNED_WAITING.store(true, Ordering::Release);
     (data, cut)
 }
@@ -6060,6 +6131,131 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
+/// Pending owned upload bytes since the last take (normal or early), for the
+/// `LARP_OWNED_EARLY` batch threshold.
+static OWNED_EARLY_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Pending bytes at the last early attempt; new bytes trigger another.
+static OWNED_EARLY_TRIED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_OWNED_EARLY=1`: send owned uploads ahead of the next submission when
+/// no live flight names their destination copy; `LARP_OWNED_EARLY_KB` sets the
+/// pending-byte batch threshold.
+fn owned_early_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_OWNED_EARLY").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+fn owned_early_threshold() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_OWNED_EARLY_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|kb| kb.saturating_mul(1024))
+            .filter(|&b| b != 0)
+            .unwrap_or(4 << 20)
+    })
+}
+
+fn maybe_early_owned() {
+    if !owned_early_enabled() {
+        return;
+    }
+    let bytes = OWNED_EARLY_BYTES.load(Ordering::Relaxed);
+    if bytes < owned_early_threshold() {
+        return;
+    }
+    let mut tried = OWNED_EARLY_TRIED.load(Ordering::Relaxed);
+    loop {
+        if bytes < tried.saturating_add(1 << 20) {
+            return;
+        }
+        match OWNED_EARLY_TRIED.compare_exchange_weak(tried, bytes, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => tried = now,
+        }
+    }
+    crate::host::try_early_owned_sends();
+}
+
+/// The pending owned uploads whose destination copy is not named by a live
+/// host flight, taken for `number` when `shadow_free` allows them. Sends to a
+/// shadow that is blocked (readback, alias pool, in-place, or named by a live
+/// flight) stay queued in their original order; other shadows' conflict-free
+/// uploads go ahead. The caller sends the taken uploads in their original
+/// order ahead of the next submission.
+pub(crate) fn take_early_owned(number: u64, shadow_free: impl Fn(usize) -> bool) -> Vec<OwnedSend> {
+    let snapshot: Vec<(usize, Arc<Shadow>)> = {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        sends
+            .sends
+            .iter()
+            .map(|send| (Arc::as_ptr(&send.copy) as usize, send.copy.clone()))
+            .collect()
+    };
+    let mut blocked: crate::host::FastSet<usize> = crate::host::FastSet::default();
+    let mut take_indices: Vec<usize> = Vec::new();
+    for (i, (ptr, shadow)) in snapshot.iter().enumerate() {
+        if blocked.contains(ptr) {
+            continue;
+        }
+        let eligible = shadow.readback.is_none()
+            && shadow.object_direct.is_none()
+            && crate::poolheap::buffer_where(
+                shadow.start as usize,
+                shadow.len.next_multiple_of(1 << 16),
+            )
+            .is_none();
+        if !eligible || !shadow_free(*ptr) {
+            blocked.insert(*ptr);
+            continue;
+        }
+        take_indices.push(i);
+    }
+    if take_indices.is_empty() {
+        return Vec::new();
+    }
+    let (taken, generation) = {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if sends.sends.len() < snapshot.len() {
+            return Vec::new();
+        }
+        for (i, (ptr, _)) in snapshot.iter().enumerate() {
+            if Arc::as_ptr(&sends.sends[i].copy) as usize != *ptr {
+                return Vec::new();
+            }
+        }
+        let old = std::mem::take(&mut sends.sends);
+        let mut taken = Vec::with_capacity(take_indices.len());
+        let mut next = take_indices.iter().peekable();
+        for (i, send) in old.into_iter().enumerate() {
+            if next.peek() == Some(&&i) {
+                taken.push(send);
+                next.next();
+            } else {
+                sends.sends.push(send);
+            }
+        }
+        for send in &taken {
+            sends.staging.taken(send.arena, number);
+            objdirect::taken(&send.copy, number);
+        }
+        let left: u64 = sends.sends.iter().map(|send| send.len).sum();
+        OWNED_EARLY_BYTES.store(left, Ordering::Relaxed);
+        OWNED_EARLY_TRIED.store(left, Ordering::Relaxed);
+        OWNED_WAITING.store(!sends.sends.is_empty(), Ordering::Release);
+        let generation = sends.generation;
+        sends.generation = generation.wrapping_add(1);
+        (taken, generation)
+    };
+    OWNED_WRITERS.wait(generation);
+    taken
+}
+
 /// The uploads waiting, in the order they were made, taken by submission
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
@@ -6075,6 +6271,8 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         OWNED_WAITING.store(false, Ordering::Release);
         let sends = std::mem::take(&mut s.sends);
+        OWNED_EARLY_BYTES.store(0, Ordering::Relaxed);
+        OWNED_EARLY_TRIED.store(0, Ordering::Relaxed);
         for send in &sends {
             s.staging.taken(send.arena, number);
             objdirect::taken(&send.copy, number);
@@ -6894,6 +7092,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                 (_, Some((sends, piece))) => owned_upload_held(sends, piece, copy.clone(), Upload::First),
                 _ => {}
             }
+            maybe_early_owned();
             if let Some(old) = old {
                 crate::host::retire(old);
             }
@@ -7408,6 +7607,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
         return Some((buffer, data, None));
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency_priority::set_heap(&host.device, &heap, crate::residency_priority::Priority::Low);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -9717,6 +9917,23 @@ mod range_bookkeeping_tests {
         });
         assert!(unwound.is_err());
         assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn uncovered_parts_matches_exact_interval_subtraction() {
+        assert!(uncovered_parts((10, 10), [(0, 20)]).is_empty());
+        assert!(uncovered_parts((20, 10), []).is_empty());
+        assert_eq!(uncovered_parts((10, 50), []).as_slice(), &[(10, 50)]);
+        assert_eq!(uncovered_parts((10, 50), [(0, 10), (50, 80)]).as_slice(), &[(10, 50)]);
+        assert!(uncovered_parts((10, 50), [(0, 30), (30, 60)]).is_empty());
+        assert_eq!(
+            uncovered_parts((10, 50), [(20, 30), (35, 45)]).as_slice(),
+            &[(10, 20), (30, 35), (45, 50)]
+        );
+        assert_eq!(
+            uncovered_parts((10, 50), [(5, 20), (40, 60), (25, 25)]).as_slice(),
+            &[(20, 40)]
+        );
     }
 
     #[test]

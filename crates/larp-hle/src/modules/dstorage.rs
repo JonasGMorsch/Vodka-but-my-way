@@ -299,7 +299,6 @@ thread_local! {
 }
 
 struct File {
-    generation: u64,
     file: std::fs::File,
     // FILE_SHARE_READ excludes writers for this open. Keep the length off
     // the workers' hot path along with the store's file identity.
@@ -314,13 +313,14 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    // Drop the handles before reclaiming decoded blocks for this open.
+    generation: inflate_cache::Generation,
 }
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
-        static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
-            generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
+            generation: inflate_cache::Generation::new(),
             length: file.metadata().ok().map(|m| m.len()),
             file,
             slots: OnceLock::new(),
@@ -646,6 +646,9 @@ fn scheduling() -> &'static Scheduling {
 struct Lanes {
     /// Set and consumed under the same lock as the worker sleep predicate.
     reclaim_zlib: bool,
+    /// One closed generation and the shards still to scan. Entries stay
+    /// charged to the cache and evictable until a worker gets to them.
+    closed_file: Option<(u64, u16)>,
     barrier_prio: bool,
     barrier_overrides: u8,
     lanes: HashMap<u64, Lane>,
@@ -670,6 +673,8 @@ struct Lanes {
     burst_threshold: Option<usize>,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
     finished_waiters: usize,
+    #[cfg(test)]
+    pressure_scans: std::cell::Cell<usize>,
 }
 
 /// A queue's requests in the scheduler.
@@ -842,6 +847,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
             lanes: Mutex::new(Lanes {
                 reclaim_zlib: false,
+                closed_file: None,
                 barrier_prio: policy.barrier_prio,
                 barrier_overrides: 0,
                 lanes: HashMap::new(),
@@ -857,6 +863,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                 busy_primaries: 0,
                 burst_threshold: None,
                 finished_waiters: 0,
+                #[cfg(test)]
+                pressure_scans: Default::default(),
             }),
             work: Condvar::new(),
             finished: Condvar::new(),
@@ -909,6 +917,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
+        larp_gpu::pager::install_reclaim_probe(|at, len| {
+            SCHEDULER.get().is_none_or(|s| s.may_write(at, len))
+        });
         if let Some(report) = policy.ram_pressure_handler() {
             larp_gpu::on_ram_pressure(report);
         }
@@ -919,6 +930,34 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Release can run on the title thread. Never wait for the scheduler
+    // or build up a queue of scans. On refusal the caller cleans up inline.
+    fn defer_file(&self, id: u64, mask: u16) -> bool {
+        let Ok(mut lanes) = self.lanes.try_lock() else {
+            return false;
+        };
+        if lanes.primary_workers == 0 || lanes.closed_file.is_some() {
+            return false;
+        }
+        lanes.closed_file = Some((id, mask));
+        self.work.notify_one();
+        true
+    }
+
+    // Both paths to sleep have checked pressure and runnable reads under
+    // this lock. Check them again between shards, even after a failed demotion.
+    fn wait_or_retire<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        let Some((id, mask)) = lanes.closed_file else {
+            return self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        };
+        let bit = 1 << mask.trailing_zeros();
+        let rest = mask ^ bit;
+        lanes.closed_file = (rest != 0).then_some((id, rest));
+        drop(lanes);
+        inflate_cache::retire_file(id, bit);
+        self.lock()
     }
 
     // Never wait on the present thread. A busy scheduler gets another
@@ -1129,18 +1168,22 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                     if let Some(next) = lanes.start_for(burst, guard, &scheduler.work) {
                         next
                     } else {
-                        lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                        lanes = scheduler.wait_or_retire(lanes);
                         continue;
                     }
                 } else {
-                    lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                    lanes = scheduler.wait_or_retire(lanes);
                     continue;
                 }
             }
         };
+        let more = lanes.reads_waiting();
         drop(lanes);
         let shielded = shield && shield::eligible(burst, reader, &job);
         let adaptive = adaptive_priority(auto, burst, shielded, reader);
+        if more {
+            scheduler.work.notify_one();
+        }
         let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal, reader);
         if !shielded && priority != current && set_worker_priority(priority, burst) {
             current = priority;
@@ -1317,7 +1360,8 @@ impl Lanes {
                     stats::capped_probe();
                 }
                 self.starved = true;
-                self.publish_pressure();
+                // No read was admitted. The published lane fronts still match.
+                larp_gpu::list::refresh_dstorage_pressure();
                 stats::refused();
                 return None;
             };
@@ -1498,6 +1542,8 @@ impl Lanes {
     // retain the original timestamp, while a running read, a status or
     // an unsubmitted batch must never inflate the waiting count.
     fn queued_pressure(&self) -> (usize, Option<Instant>, bool) {
+        #[cfg(test)]
+        self.pressure_scans.set(self.pressure_scans.get() + 1);
         let mut waiting = 0;
         let mut oldest = None;
         let mut urgent = false;
@@ -1748,12 +1794,30 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     in_flight(&scheduler.lock(), at, len)
 }
 
+impl Scheduler {
+    /// The low-RAM sweep runs on the frame thread. Leave a destination
+    /// alone until we can check every queue without waiting.
+    fn may_write(&self, at: usize, len: usize) -> bool {
+        let Ok(lanes) = self.lanes.try_lock() else { return true };
+        scan_destinations(&lanes, at, len, |batch| batch.try_lock().ok())
+    }
+}
+
 fn in_flight(lanes: &Lanes, at: usize, len: usize) -> bool {
+    scan_destinations(lanes, at, len, |batch| Some(batch.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+fn scan_destinations(
+    lanes: &Lanes,
+    at: usize,
+    len: usize,
+    lock: impl Fn(&Mutex<Batch>) -> Option<MutexGuard<'_, Batch>>,
+) -> bool {
     let end = at.saturating_add(len.max(1));
     let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
     lanes.lanes.values().any(|l| {
         let pending = {
-            let batch = l.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(batch) = lock(&l.unsubmitted) else { return true };
             batch.destinations.any(batch.commands.len(), at, end, |range| {
                 batch.commands[range]
                     .iter()
@@ -1960,13 +2024,28 @@ impl Scheduler {
     /// [`Lane::flush`] here or by the finish of an earlier read, which has
     /// its own wakes. A backlog keeps the broadcast.
     fn submit_explicit(&self, id: u64) -> bool {
-        let mut lanes = self.lock();
-        let wake = lanes.submit(id);
+        let mut lanes = {
+            let _wait = larp_tracy::zone!("dstorage: submit lock wait");
+            self.lock()
+        };
+        let (wake, helpers) = {
+            let _body = larp_tracy::zone!("dstorage: submit body");
+            (lanes.submit(id), lanes.burst_threshold.is_some())
+        };
         // Workers recheck the lane predicate under this lock. Release it first
         // so a woken worker can start a read without contending with Submit.
         drop(lanes);
         if wake {
-            self.work.notify_all();
+            let _notify = larp_tracy::zone!("dstorage: submit notify");
+            if helpers {
+                self.work.notify_all();
+            } else {
+                // Every wake the title's thread makes can cost it its core on
+                // a busy CPU (Submit stalled for up to hundreds of ms in
+                // wakes). Wake one worker: each worker that starts a read
+                // wakes the next while reads still wait (see `work`).
+                self.work.notify_one();
+            }
         }
         wake
     }
@@ -2772,6 +2851,7 @@ mod queue_tests {
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             reclaim_zlib: false,
+            closed_file: None,
             barrier_prio: false,
             barrier_overrides: 0,
             lanes: HashMap::new(),
@@ -2787,6 +2867,7 @@ mod queue_tests {
             busy_primaries: 0,
             burst_threshold: burst_threshold(2, 2, 12, false),
             finished_waiters: 0,
+            pressure_scans: Default::default(),
         }
     }
 
@@ -3411,6 +3492,33 @@ mod queue_tests {
     }
 
     #[test]
+    fn pressure_keeps_the_last_waiting_read_across_refusal_and_completion() {
+        let mut lanes = test_lanes(4096);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        push_read(&mut lanes, 1, 4096);
+        let first = lanes.start().unwrap();
+        // New work arrived after the running job last published pressure.
+        push_read(&mut lanes, 2, 4096);
+        lanes.lanes.get_mut(&2).unwrap().reads.front_mut().unwrap().2.at -= Duration::from_millis(40);
+        let (waiting, legacy) = lanes.publish_pressure();
+        assert_eq!(waiting, 1);
+        let scans = lanes.pressure_scans.get();
+        assert!(lanes.start().is_none());
+        assert_eq!(lanes.pressure_scans.get(), scans);
+        lanes.finish(&first, Ok(()));
+        assert_eq!(lanes.pressure_scans.get(), scans);
+        let last = lanes.start().unwrap();
+        // A successful start must still publish the changed queue.
+        assert_eq!(lanes.pressure_scans.get(), scans + 1);
+        assert_eq!(last.lane, 2);
+        // start() does not set the independent starvation guard.
+        assert_eq!(last.boost, if legacy { ReadBoost::Urgent } else { ReadBoost::Normal });
+        assert_eq!(lanes.publish_pressure(), (0, legacy));
+        lanes.finish(&last, Ok(()));
+    }
+
+    #[test]
     fn staging_floor_respects_ram_and_bounds_uncharged_plain_buffers() {
         assert_eq!(staging_floor(None), STAGING);
         assert_eq!(staging_floor(Some(13)), STAGING);
@@ -3635,6 +3743,32 @@ mod queue_tests {
         scheduler.enqueue(1, &pending, read(0x5000));
         assert!(pending.lock().unwrap().commands.is_empty());
         assert!(!in_flight(&scheduler.lock(), 0x2000, 0x4000));
+    }
+
+    #[test]
+    fn reclaim_probe_keeps_busy_and_pending_destinations() {
+        let mut lanes = test_lanes(STAGING);
+        let lane = Lane::new(0, 4);
+        let pending = lane.unsubmitted.clone();
+        lanes.lanes.insert(1, lane);
+        let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
+        let lanes = scheduler.lock();
+        assert!(scheduler.may_write(0x1000, 64));
+        drop(lanes);
+        let batch = pending.lock().unwrap();
+        assert!(scheduler.may_write(0x1000, 64));
+        drop(batch);
+        assert!(!scheduler.may_write(0x1000, 64));
+        let request = Request { destination: 0x1000 as *mut c_void, ..test_req(64, 0) };
+        scheduler.enqueue(1, &pending, Command::Read(QueuedRequest::new(request), None));
+        assert!(scheduler.may_write(0x103f, 1));
+        assert!(!scheduler.may_write(0x1040, 1));
+        scheduler.lock().submit(1);
+        assert!(scheduler.may_write(0x1000, 64));
+        let job = scheduler.lock().start().unwrap();
+        assert!(scheduler.may_write(0x1000, 64));
+        scheduler.lock().finish(&job, Ok(()));
+        assert!(!scheduler.may_write(0x1000, 64));
     }
 
     fn compare_destination_scans(lanes: &Lanes) {
@@ -4634,6 +4768,10 @@ mod queue_tests {
         let state = StatusArray::new(1, false);
         assert!(state.begin(0).is_some());
         Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast()
+    }
+
+    pub(super) fn idle_scheduler() -> Scheduler {
+        test_scheduler(test_lanes(STAGING))
     }
 
     fn test_scheduler(lanes: Lanes) -> Scheduler {

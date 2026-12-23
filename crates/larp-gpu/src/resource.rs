@@ -500,7 +500,12 @@ impl Twin {
             }
             let texture = texture?;
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::residency::committed_target(&host.device, &texture);
+            crate::residency_priority::set_resource(
+                &host.device,
+                &texture,
+                crate::residency_priority::Priority::Critical,
+            );
+
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -633,7 +638,8 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-    crate::residency::committed_target(&host.device, &texture);
+    crate::residency_priority::set_resource(&host.device, &texture, crate::residency_priority::Priority::Critical);
+
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -1499,6 +1505,38 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// frame, of which a frame's lists name some hundreds, on a card
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
+/// Immutable descriptor key for [`Hosted::alias_plan`] / `alias_plan_extra`,
+/// preventing pointer-ABA bugs and unbounded staging-buffer growth when pooled
+/// target resources are destroyed and recreated at recycled addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AliasSourceKey {
+    format: u32,
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    sample_count: u32,
+    sample_quality: u32,
+}
+
+impl AliasSourceKey {
+    #[inline]
+    fn from_desc(desc: &ResourceDesc) -> Self {
+        let hd = host_desc(desc);
+        Self {
+            format: hd.format,
+            dimension: hd.dimension,
+            width: hd.width,
+            height: hd.height,
+            depth_or_array_size: hd.depth_or_array_size,
+            mip_levels: hd.mip_levels,
+            sample_count: hd.sample_count,
+            sample_quality: hd.sample_quality,
+        }
+    }
+}
+
 struct Hosted {
     /// The host copy (and twin) once made (write-once; lock-free reads).
     /// Taken out again only when the title releases the resource.
@@ -1518,6 +1556,12 @@ struct Hosted {
     /// view owns any synthetic targets it aliases until its own release.
     /// A target cannot itself be such a view (fills), so there is no cycle.
     placed_aliases: OnceLock<Mutex<Vec<Arc<Placed>>>>,
+    /// Copy plan cached for [`crate::texture::alias`] paired with the source
+    /// texture's immutable host descriptor key (write-once fast path; lock-free
+    /// reads, GPU staging buffers retired on drop).
+    alias_plan: OnceLock<(AliasSourceKey, Arc<crate::texture::AliasPlan>)>,
+    /// Bounded fallback if the same placed view aliases multiple distinct source formats.
+    alias_plan_extra: OnceLock<Mutex<Vec<(AliasSourceKey, Arc<crate::texture::AliasPlan>)>>>,
     /// Its contents come from the title's events (`crate::texevents`). Its
     /// host copy is filled whole from title memory when it is made (the
     /// last event left the memory as it is) and again at each event (an
@@ -2546,6 +2590,52 @@ pub(crate) fn note_host_written(this: This) -> bool {
     !this.is_null() && !resource(this).host.host_written.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Returns the cached alias copy plan for `(placed, source)`, keyed by
+/// `source`'s immutable host descriptor (`AliasSourceKey`) rather than raw
+/// pointer address so recreated pooled targets hit the lock-free `OnceLock`
+/// fast path without pointer-ABA or unbounded VRAM growth.
+pub(crate) fn get_or_init_alias_plan(
+    placed: This,
+    source: This,
+    build: impl FnOnce() -> Option<crate::texture::AliasPlan>,
+) -> Option<Arc<crate::texture::AliasPlan>> {
+    if placed.is_null() || source.is_null() {
+        return None;
+    }
+    let src_key = AliasSourceKey::from_desc(&resource(source).desc);
+    let host = &resource(placed).host;
+    if let Some((cached_src, plan)) = host.alias_plan.get() {
+        if *cached_src == src_key {
+            return Some(Arc::clone(plan));
+        }
+        let extra = host.alias_plan_extra.get_or_init(|| Mutex::new(Vec::new()));
+        let mut list = extra.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, plan)) = list.iter().find(|(k, _)| *k == src_key) {
+            return Some(Arc::clone(plan));
+        }
+        let plan = Arc::new(build()?);
+        list.push((src_key, Arc::clone(&plan)));
+        return Some(plan);
+    }
+    let _guard = host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_src, plan)) = host.alias_plan.get() {
+        if *cached_src == src_key {
+            return Some(Arc::clone(plan));
+        }
+        let extra = host.alias_plan_extra.get_or_init(|| Mutex::new(Vec::new()));
+        let mut list = extra.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, plan)) = list.iter().find(|(k, _)| *k == src_key) {
+            return Some(Arc::clone(plan));
+        }
+        let plan = Arc::new(build()?);
+        list.push((src_key, Arc::clone(&plan)));
+        return Some(plan);
+    }
+    let plan = Arc::new(build()?);
+    let _ = host.alias_plan.set((src_key, Arc::clone(&plan)));
+    Some(plan)
+}
+
 /// Diagnostics: whether a title texture's host copy is fed by the title's
 /// events (`None`: no host copy), asked without counting as a use.
 #[cfg(feature = "diagnostics")]
@@ -2842,8 +2932,9 @@ fn host_texture(
             let committed = !pooled.get();
             if committed {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
-                if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
-                    crate::residency::committed_target(&host.device, &t);
+                if let Some(priority) = crate::residency_priority::for_texture_flags(d.flags) {
+                    crate::residency_priority::set_resource(&host.device, &t, priority);
+
                 }
             }
             name(&t, !casts.is_empty());
@@ -2975,6 +3066,8 @@ fn new_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             placed_aliases: OnceLock::new(),
+            alias_plan: OnceLock::new(),
+            alias_plan_extra: OnceLock::new(),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
@@ -3067,7 +3160,25 @@ impl Drop for Resource {
             _ => None,
         };
         crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, address, target);
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // Retire only GPU-backed alias staging buffers (`Through`) until in-flight lists finish.
+        if let Some((_, plan)) = self.host.alias_plan.take()
+            && plan.has_gpu_resource()
+        {
+            crate::host::retire(plan);
+        }
+        if let Some(extra) = self.host.alias_plan_extra.take() {
+            let list = extra.into_inner().unwrap_or_else(|e| e.into_inner());
+            for (_, plan) in list {
+                if plan.has_gpu_resource() {
+                    crate::host::retire(plan);
+                }
+            }
+        }
+        crate::texture::forget(
+            std::ptr::from_ref::<Resource>(self) as usize,
+            self.host.host_written.load(std::sync::atomic::Ordering::Relaxed),
+        );
+
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);

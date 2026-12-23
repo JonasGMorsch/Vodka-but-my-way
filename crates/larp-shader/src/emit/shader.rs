@@ -1041,6 +1041,9 @@ impl Shader {
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
+        // The per-lane descriptor indices of the decal and RDNA 2 lighting programs
+        // (`nonuniform`) keep their marks, including after divergent joins.
+        self.m.set_keep_non_uniform(nonuniform::protect_marks());
         self.m.set_allow_fmad_contract(fast_fp);
         if self.root_uavs.len() + self.table_uavs.len() > 8 {
             self.flags |= flags::UAVS_64;
@@ -1542,6 +1545,13 @@ impl Shader {
         // the module as the lowering made it, once every loop has one latch.
         if super::translator_facts().join_edges {
             self.m.skip_empty_edges();
+        }
+        // Loop tails (Aintor, vodka-rdna #196): a join reached from several places inside a
+        // loop is copied into each of them (growth capped at +25 %, all or nothing), so the
+        // driver's structurizer keeps nested control flow instead of a per-lane path-id state
+        // machine with extra loop-carried registers. Moves no instruction across a lane boundary.
+        if super::translator_facts().loop_tails {
+            self.m.duplicate_loop_tails();
         }
         self.m.single_latches();
         self.m.shape_loops();

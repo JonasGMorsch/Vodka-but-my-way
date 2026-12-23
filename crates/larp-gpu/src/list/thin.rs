@@ -1395,6 +1395,14 @@ pub(crate) fn storage_waiting() -> Option<(u64, u64)> {
     })
 }
 
+/// Re-evaluate the age of the last published reads and current detile
+/// backlog when no waiting read changed under the DirectStorage lock.
+pub fn refresh_dstorage_pressure() {
+    if stream_enabled() {
+        stream().pressure();
+    }
+}
+
 /// A zero-sized queue entry marker. Dequeue and queue destruction both
 /// release the count. Failed or inline submissions never acquire it.
 pub(crate) struct DetileQueued {
@@ -2402,6 +2410,20 @@ fn wake_on(work: &Condvar, wake_count: usize) {
     } else if wake_count == 1 {
         work.notify_one();
     }
+}
+
+// Immediate submissions time the batch from close. Submit-ahead starts
+// timing on the finishing thread, after the title thread closed the lists.
+fn submission_trace_us(
+    includes_close: bool,
+    total: u64,
+    closed: u64,
+    inline: u64,
+    sleep: u64,
+) -> (u64, Option<u64>, u64) {
+    let (in_window, earlier) = if includes_close { (closed, None) } else { (0, Some(closed)) };
+    let other = total.saturating_sub(in_window).saturating_sub(inline).saturating_sub(sleep);
+    (in_window, earlier, other)
 }
 
 /// Optional per-submission wall times. Worker activity can overlap every
@@ -4377,10 +4399,11 @@ impl Batch {
         let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
         crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
         if threshold != 0 && total_us >= threshold {
+            let (closed_us, earlier_close_us, other_us) =
+                submission_trace_us(steal, total_us, closed_us, inline_us, sleep_us);
             tracing::info!(
                 total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
-                lists,
-                other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
+                lists, other_us, earlier_close_us,
                 tail_boosts = (tail_boosts != 0).then_some(tail_boosts),
                 "deferred lists: submission time on the calling thread"
             );
@@ -4931,12 +4954,13 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 /// A table bound: with the layout of the fill this thread made just before
 /// (`crate::tablefill::noted`, taken now: it is this thread's).
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
-    let noted = crate::tablefill::noted(handle);
+    let noted = crate::tablefill::noted_with_count(handle);
+    let (layout, count) = noted.unwrap_or((0, 0));
     front(this).put([
         TABLE,
-        u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32,
+        u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(count) << 16 | u64::from(slot) << 32,
         handle,
-        noted.unwrap_or(0),
+        layout,
     ]);
 }
 extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
@@ -5234,9 +5258,16 @@ fn translate_run<'a>(
             }
             TABLE => {
                 let _zone = larp_tracy::zone_fine!("list: table");
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                let (compute, noted, count, slot) = (
+                    w[0] & 1 != 0,
+                    w[0] & 2 != 0,
+                    ((w[0] >> 16) & 0xFFFF) as u16,
+                    (w[0] >> 32) as u32,
+                );
                 let (handle, layout) = (w[1], noted.then_some(w[2]));
-                super::with_back_state(back, |_, s| s.set_table_noted(compute, slot, handle, layout));
+                super::with_back_state(back, |_, s| {
+                    s.set_table_noted_count(compute, slot, handle, layout, noted.then_some(count))
+                });
             }
             ROOT_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
@@ -5751,6 +5782,14 @@ mod scheduler_tests {
         list
     }
 
+    #[test]
+    fn submission_trace_only_subtracts_close_inside_the_timed_interval() {
+        assert_eq!(submission_trace_us(true, 9_000, 2_000, 1_000, 4_000), (2_000, None, 2_000));
+        assert_eq!(submission_trace_us(false, 9_000, 2_000, 0, 4_000), (0, Some(2_000), 5_000));
+        assert_eq!(submission_trace_us(false, 9_000, 12_000, 0, 4_000), (0, Some(12_000), 5_000));
+        assert_eq!(submission_trace_us(true, 9_000, 2_000, 3_000, 4_000), (2_000, None, 0));
+    }
+
     /// The contract `Ahead` rests on: the title's call is over and its lists
     /// are recorded again, and what was submitted is still translated, whole
     /// and in order, on another thread.
@@ -6184,11 +6223,20 @@ mod scheduler_tests {
         let enabled = opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref());
         assert_eq!(update_dstorage_pressure(16, Some(std::time::Instant::now()), true), enabled);
         let bus = stream();
-        assert_eq!(bus.reads.load(Acquire) != 0, stream_enabled());
+        let reads = bus.reads.load(Acquire);
+        assert_eq!(reads != 0, stream_enabled());
+        // A full queue must restore the same pressure even without a new
+        // publication. The level also depends on topology and opt-ins.
+        let level = bus.state.swap(0, AcqRel);
+        refresh_dstorage_pressure();
+        assert_eq!(bus.state.load(Acquire), level);
+        assert_eq!(bus.reads.load(Acquire), reads);
         if !stream_enabled() {
             assert_eq!(stream_pressure(), Pressure::Calm);
         }
         update_dstorage_pressure(0, None, false);
+        refresh_dstorage_pressure();
+        assert_eq!(bus.reads.load(Acquire), 0);
     }
 
     #[test]

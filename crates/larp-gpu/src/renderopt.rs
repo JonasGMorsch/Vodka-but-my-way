@@ -296,6 +296,24 @@ fn reaper() {
     }
 }
 
+/// `LARP_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps, gpu)` cache
+/// check in `draw::State::heap_buffers` and `view_shifts` (default: on, as in
+/// larp-more-better v0.8.1).
+pub(crate) fn fast_heap_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FAST_HEAP_TABLES").ok().is_none_or(|v| {
+            let v = v.trim();
+            !(v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no"))
+        });
+        tracing::info!(on, "perf: fast heap table cache (LARP_FAST_HEAP_TABLES, default on)");
+        on
+    })
+}
+
 /// Drop fence-complete resources on the worker whenever its backlog has
 /// room. A full backlog or unavailable worker falls back to dropping here.
 pub(crate) fn reap(items: Vec<Reaped>) {

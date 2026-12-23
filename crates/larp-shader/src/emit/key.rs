@@ -59,6 +59,9 @@ pub struct TranslatorFacts {
     pub rdna3: bool,
     pub join_edges: bool,
     pub loop_exit: bool,
+    pub loop_tails: bool,
+    /// RDNA 2 defaults: the `PROFILES_RDNA2` table and fast float math.
+    pub rdna2_tuning: bool,
     pub uniform_first_lane: bool,
     pub kill_exclusions: &'static [u64],
     pub promoted_cbv_shift: bool,
@@ -68,6 +71,8 @@ static FACTS: RwLock<TranslatorFacts> = RwLock::new(TranslatorFacts {
     rdna3: false,
     join_edges: false,
     loop_exit: false,
+    loop_tails: false,
+    rdna2_tuning: false,
     uniform_first_lane: false,
     kill_exclusions: &[],
     promoted_cbv_shift: false,
@@ -206,6 +211,8 @@ impl EffectiveSettings {
             rdna3,
             join_edges,
             loop_exit,
+            loop_tails,
+            rdna2_tuning,
             uniform_first_lane,
             kill_exclusions,
             promoted_cbv_shift,
@@ -218,6 +225,7 @@ impl EffectiveSettings {
             out.extend(n.to_le_bytes())
         }
         out.extend([wine, join_edges, loop_exit, uniform_first_lane].map(|v| u8::from(*v)));
+        out.extend([loop_tails, rdna2_tuning].map(|v| u8::from(*v)));
         let mut exclusions = kill_exclusions.to_vec();
         exclusions.sort_unstable();
         exclusions.dedup();

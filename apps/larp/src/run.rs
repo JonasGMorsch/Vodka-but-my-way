@@ -412,6 +412,10 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Direct guest engine CPU optimizations ported from larp-more-better v0.8.1:
+    // content-keyed L1 PSO cache + teardown hook, 44-site byte-verified CAS->lock add/xadd,
+    // 0x4d9f200 div4->shr2, fast tanf, 0x4da9ec0 AVX2 scan; each independently toggleable.
+    crate::title_opt::install(&hash, image.base(), image.info());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

@@ -288,7 +288,7 @@ pub(super) fn unpacked(request: &Request, n: usize) {
     if let Some(source) = request.file_source() {
         // SAFETY: the worker still holds the queued file reference.
         let file: &Instance<File> = unsafe { &*source };
-        let key = (file.state.generation, request.offset, request.source_size, request.destination_size, request.options);
+        let key = (file.state.generation.id(), request.offset, request.source_size, request.destination_size, request.options);
         if !s.seen.insert(key) { s.interval.repeated += 1; }
         // Bound memory even during extended driving sessions.
         if s.seen.len() >= 262_144 { s.seen.clear(); }

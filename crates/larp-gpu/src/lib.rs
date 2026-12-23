@@ -18,6 +18,7 @@
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
+mod prefprof;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -65,6 +66,7 @@ pub mod ffx;
 pub mod fsr;
 pub mod xess;
 pub mod xefg;
+mod xefg_lists;
 mod fsrfg;
 mod cache_gc;
 pub mod capture;
@@ -115,6 +117,7 @@ pub mod reflex;
 pub mod streamline;
 pub mod regions;
 mod residency;
+mod residency_priority;
 pub mod resource;
 pub mod root;
 pub mod rootsize;

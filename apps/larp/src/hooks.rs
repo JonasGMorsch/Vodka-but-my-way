@@ -1470,12 +1470,14 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 #[repr(align(64))]
-struct BlockGate(std::sync::RwLock<()>);
+struct BlockGate(std::sync::atomic::AtomicU64);
 
 pub(crate) struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
     writer: std::sync::Mutex<()>,
+    // Per block: even while no rewrite of it is under way, odd from before a
+    // rewrite's original bind until its table and byte are published.
     blocks: [BlockGate; 64],
 }
 
@@ -1491,8 +1493,21 @@ impl GlobalTableGate {
     pub(crate) const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
-            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+            blocks: [const { BlockGate(std::sync::atomic::AtomicU64::new(0)) }; 64],
         }
+    }
+
+    /// The one outer rewrite's lock, spinning briefly for a short rewrite
+    /// before parking on the mutex.
+    fn lock_writer(&self) -> std::sync::MutexGuard<'_, ()> {
+        for _ in 0..2048 {
+            match self.writer.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+            }
+        }
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[inline]
@@ -1503,34 +1518,52 @@ impl GlobalTableGate {
         drain: impl FnOnce() -> D,
         bind: impl FnOnce() -> R,
     ) -> R {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let stripe = index % self.blocks.len();
-        let gate = &self.blocks[stripe].0;
+        let epoch = &self.blocks[stripe].0;
         let bit = 1u64 << stripe;
         let inside = GLOBAL_TABLE_INSIDE.get();
         if inside & bit != 0 {
             return bind();
         }
-        // A setter can set the byte before returning. Its write unlock
-        // publishes the table to this read lock. Never cache a
-        // positive result across calls: the same byte is reused every frame.
-        // Once set it stays set until the title drains recording, so the
-        // address-only bind itself needs neither lock.
-        let probe = gate.read().unwrap_or_else(|e| e.into_inner());
-        let ready = written();
-        drop(probe);
-        if ready {
+        // Wait-free check: no rewrite of this block is under way (the epoch is
+        // even), the title's byte says its table is complete, and the epoch
+        // did not change while the byte was read. The setter's odd->even
+        // release publishes the table to this acquire. Never cache a positive
+        // result across calls: the same byte is reused every frame.
+        let before = epoch.load(Acquire);
+        if before & 1 == 0 && written() && epoch.load(Acquire) == before {
             return bind();
         }
-
+        // A rewrite of this block is under way: wait for it to publish its
+        // even epoch instead of queueing on the outer writer's lock.
+        if before & 1 != 0 {
+            let mut spins = 0u32;
+            while epoch.load(Acquire) & 1 != 0 {
+                if spins < 4096 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            if written() {
+                return bind();
+            }
+        }
         // Never wait for the writer while holding a stripe: the current
         // setter may need that stripe recursively. Recheck under the writer
         // before draining, and release it before a losing caller binds.
-        let writer = (inside == 0).then(|| self.writer.lock().unwrap_or_else(|e| e.into_inner()));
+        let writer = (inside == 0).then(|| self.lock_writer());
         if written() {
             drop(writer);
             return bind();
         }
-        let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
+        // Only this thread rewrites blocks while `writer` is held (nested
+        // setters run on the same thread, already inside the outer writer), so
+        // the even->odd increment excludes the wait-free readers above until
+        // the rewrite publishes its even epoch.
+        epoch.fetch_add(1, AcqRel);
         let drained = writer.as_ref().map(|_| drain());
         let (watched, sets) = GLOBAL_TABLE_SETS.get();
         if watched == index {
@@ -1540,7 +1573,7 @@ impl GlobalTableGate {
         let result = bind();
         GLOBAL_TABLE_INSIDE.set(inside);
         drop(drained);
-        drop(exclusive);
+        epoch.fetch_add(1, Release);
         drop(writer);
         result
     }
@@ -1633,13 +1666,16 @@ mod global_table_tests {
         let never_drain = || panic!("unexpected second drain");
         gate.bind(1, || false, || (), || {
             gate.bind(2, || false, never_drain, || {
-                assert!(gate.blocks[1].0.try_read().is_err());
-                assert!(gate.blocks[2].0.try_read().is_err());
+                // Both outer rewrites hold their stripe's odd epoch.
+                assert_eq!(gate.blocks[1].0.load(Ordering::Acquire) & 1, 1);
+                assert_eq!(gate.blocks[2].0.load(Ordering::Acquire) & 1, 1);
                 gate.bind(1, || panic!("already held"), never_drain, || ());
                 std::thread::scope(|scope| {
                     scope.spawn(|| gate.bind(3, || true, never_drain, || {
+                        // Another block binds without the writer; only the
+                        // outer rewrite holds it.
                         assert!(gate.writer.try_lock().is_err());
-                        assert!(gate.blocks[3].0.try_write().is_ok());
+                        assert_eq!(gate.blocks[3].0.load(Ordering::Acquire) & 1, 0);
                     }));
                 });
             });

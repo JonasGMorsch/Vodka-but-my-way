@@ -1113,8 +1113,11 @@ struct State {
     resting_small: Vec<u32>,
     /// Blocks given back while a storage read still wrote them (first
     /// page, order and committed pages): free again once it does not
-    /// ([`State::settle_for_take`]).
+    /// ([`State::settle_for_take`] or [`State::reclaim_resting`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Where the next low-RAM sweep resumes. A long read must not hide
+    /// completed blocks behind it.
+    resting_cursor: usize,
     /// Pages inherited from earlier reservations. Drain through decommit
     /// before reuse, since a fresh reservation can have the same address.
     inherited: Vec<u32>,
@@ -1202,6 +1205,14 @@ pub(crate) fn kept_bytes() -> Option<u64> {
     Some(guard.as_ref().map_or(0, State::kept))
 }
 
+static RECLAIM_PROBE: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+
+/// Storage's nonblocking version of the pager's in-flight check. Report
+/// true for a possible writer, including when a queue cannot be inspected.
+pub fn install_reclaim_probe(may_write: fn(usize, usize) -> bool) {
+    let _ = RECLAIM_PROBE.set(may_write);
+}
+
 /// Gives back what is kept for reuse while the PC is short of memory, on a
 /// thread of its own: the title may be in a menu and stream nothing, and the
 /// decommits, which take milliseconds, would hold up the present thread.
@@ -1246,8 +1257,12 @@ fn sweep_to(cap: impl FnOnce(&mut State) -> u64) -> Option<u64> {
         let Some(st) = guard.as_mut() else { return Some(0) };
         let cap = cap(st);
         st.settle_inherited(16);
+        if let Some(&may_write) = RECLAIM_PROBE.get() {
+            st.reclaim_resting(16, may_write);
+        }
         st.enforce_cap_within(cap, 16);
         st.take_pending_up_to(16)
+
     };
     finish_decommits(pending);
     held_for_cap()
@@ -1306,6 +1321,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting_small: Vec::new(),
             resting: Vec::new(),
+            resting_cursor: 0,
             inherited,
             counted: 0,
             arena_gen: ARENA_GEN.fetch_add(1, Ordering::AcqRel),
@@ -1390,7 +1406,10 @@ impl State {
     }
 
     fn written_range(at: usize, len: usize) -> bool {
-        let Some(f) = IN_FLIGHT.get() else { return false };
+        IN_FLIGHT.get().is_some_and(|&f| Self::probe(f, at, len))
+    }
+
+    fn probe(f: fn(usize, usize) -> bool, at: usize, len: usize) -> bool {
         let started = std::time::Instant::now();
         let written = f(at, len);
         add(IN_FLIGHT_ASKS, 1);
@@ -1521,6 +1540,25 @@ impl State {
         });
     }
 
+    /// The last read can finish without a subsequent allocation. Bound
+    /// both probes and decommits on the frame thread. Shared pages with
+    /// live slots never enter this list.
+    fn reclaim_resting(&mut self, limit: usize, may_write: fn(usize, usize) -> bool) {
+        let probes = limit.saturating_sub(self.pending_decommits.len());
+        if self.resting.len() <= probes || self.resting_cursor >= self.resting.len() {
+            self.resting_cursor = 0;
+        }
+        for _ in 0..probes {
+            let Some(&(page, order, committed)) = self.resting.get(self.resting_cursor) else { break };
+            if Self::probe(may_write, self.address(page), PAGE << order) {
+                self.resting_cursor += 1;
+            } else {
+                self.resting.swap_remove(self.resting_cursor);
+                self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
+            }
+        }
+    }
+
     fn settle_for_take(&mut self) {
         self.settle_inherited(usize::MAX);
         let (base, admission) = (self.base, self.admission());
@@ -1542,9 +1580,23 @@ impl State {
     /// The first page of a block of 2^`order` with `needed` pages committed,
     /// and the committed pages it keeps after those.
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<(u32, u32), TakeError> {
-        // A matching block can be reused immediately even on a cap step-down.
-        self.settle_for_take();
-        let hit = if keep_commit() { self.warm.pop_fitting(order, needed) } else { self.warm.pop_for(order) };
+        // Fast path: under healthy headroom with no inherited pages, check the
+        // warm pool before walking DirectStorage in-flight queues
+        // (`settle_for_take`), avoiding scheduler lock contention on warm hits.
+        // Under critical headroom (`warm_cap == 0`) or with inherited pages,
+        // always settle first so resting blocks are reclaimed promptly.
+        let pop_warm = |w: &mut WarmPool| {
+            if keep_commit() { w.pop_fitting(order, needed) } else { w.pop_for(order) }
+        };
+        let hit = if self.warm_cap == 0 || !self.inherited.is_empty() {
+            self.settle_for_take();
+            pop_warm(&mut self.warm)
+        } else {
+            pop_warm(&mut self.warm).or_else(|| {
+                self.settle_for_take();
+                pop_warm(&mut self.warm)
+            })
+        };
         self.enforce_cap(self.warm_cap);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -2195,7 +2247,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 st.warm.evict_over(0, &mut st.pending_decommits);
             }
         }
-        let pending = st.take_pending();
+        // Bound synchronous VirtualFree(MEM_DECOMMIT) bursts on normal calls so
+        // warm-cap step-downs do not stall title streaming threads for 50-200 ms;
+        // critical headroom (`cap == 0`) and `ReclaimAndRetry` drain everything.
+        let pending = if cap == 0 || matches!(result, Handed::ReclaimAndRetry(_)) {
+            st.take_pending()
+        } else {
+            st.take_pending_up_to(16)
+        };
         drop(g);
         drop(t);
         finish_decommits(pending);
@@ -2394,7 +2453,8 @@ pub unsafe fn free_map(map: *mut u8) {
     placed.take_batch(&ranges);
     let freed_budget = t.used() < used_before;
     st.enforce_cap(caps.keep);
-    let pending = st.take_pending();
+    let pending = if caps.keep == 0 { st.take_pending() } else { st.take_pending_up_to(16) };
+
     drop(g);
     drop(t);
     drop(placed);
@@ -3209,6 +3269,7 @@ mod tests {
                 },
                 None,
             );
+            install_reclaim_probe(*IN_FLIGHT.get().unwrap());
             let len = pages * PAGE;
             let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
             assert!(!ptr.is_null(), "VirtualAlloc reserve failed");
@@ -4556,6 +4617,73 @@ mod tests {
             free_map(req.as_mut_ptr().cast());
             free_map(p1.as_mut_ptr().cast());
         }
+    }
+
+    #[test]
+    fn pressure_reclaims_a_returned_block_after_its_last_read_without_another_take() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(4, 4 * PAGE as u64);
+        TEST_HEADROOM.store(0, Relaxed);
+        let mut map = single_virtual_map(3 * PAGE as u64);
+        // SAFETY: a single live map in the test arena.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let at = map_dest(&map);
+        let first = (at, PAGE);
+        let last = (at + 3 * PAGE - 1, 1);
+        test_reads().extend([first, last]);
+        // SAFETY: release the map once, with both destinations still in flight.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        end_read(first);
+        reclaim_kept();
+        assert_eq!(query_page_state(at), MEM_COMMIT);
+        assert_eq!(query_page_state(last.0), MEM_COMMIT);
+
+        end_read(last);
+        reclaim_kept();
+        for page in 0..3 {
+            assert_eq!(query_page_state(at + page * PAGE), MEM_RESERVE);
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        let mut full = single_virtual_map(4 * PAGE as u64);
+        // SAFETY: a fresh map using the whole buddy, including its uncommitted tail.
+        assert!(unsafe { alloc_map(full.as_mut_ptr()) });
+        assert_eq!(map_dest(&full), at);
+        unsafe { free_map(full.as_mut_ptr()) };
+    }
+
+    #[test]
+    fn pressure_revisits_completed_blocks_behind_active_reads_and_retries_a_failed_trim() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(17, 17 * PAGE as u64);
+        let mut map = resource_map(17, &[PAGE as u64; 17]);
+        // SAFETY: seventeen whole pages in the test arena, held under two reads.
+        assert!(unsafe { alloc_map(map.as_mut_ptr().cast()) });
+        let busy = (arena.base, 16 * PAGE);
+        let last = (arena.base + 16 * PAGE, PAGE);
+        test_reads().extend([busy, last]);
+        unsafe { free_map(map.as_mut_ptr().cast()) };
+        end_read(last);
+        let asks = || FRAME[IN_FLIGHT_ASKS].load(Relaxed);
+        let before = asks();
+        reclaim_kept();
+        assert_eq!(asks() - before, 16);
+        assert_eq!(query_page_state(last.0), MEM_COMMIT);
+        FAIL_DECOMMIT.store(true, Relaxed);
+        reclaim_kept();
+        assert!(!FAIL_DECOMMIT.load(Relaxed));
+        assert_eq!(query_page_state(last.0), MEM_COMMIT);
+        reclaim_kept();
+        assert_eq!(query_page_state(last.0), MEM_RESERVE);
+        for i in 0..16 {
+            assert_eq!(query_page_state(arena.base + i * PAGE), MEM_COMMIT);
+        }
+        end_read(busy);
+        reclaim_kept();
+        assert!(state().as_ref().unwrap().resting.is_empty());
+        assert_eq!(query_page_state(arena.base), MEM_RESERVE);
     }
 
     #[test]

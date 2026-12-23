@@ -100,7 +100,9 @@ fn name(m: u8) -> &'static str {
 
 /// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
 /// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
-/// still overlapping GPU work) and 3 on >12T CPUs.
+/// still overlapping GPU work) and 3 on >12T CPUs. Up to 4 requested parts
+/// are accepted so a large call starts its first group after a smaller share
+/// of its preparation when the card is nearly caught up.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
@@ -113,7 +115,7 @@ fn parts() -> usize {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(default)
-            .clamp(2, 3)
+            .clamp(2, 4)
     })
 }
 

@@ -82,6 +82,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UPLOAD_HEAP_RETAIN",
     "LARP_HOST_RAM_FLOOR_MB",
     "LARP_ASYNC_RESIDENT",
+    "LARP_PAGING_SHED",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_RESIDENCY_TUNE",
     "LARP_MIPS_READ_POOL",
     "LARP_TEXEVENTS_DEFER_BLOCKED",
     "LARP_TEXEVENTS_WAIT_LOG",
@@ -303,6 +306,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_XESS_FG",
     // The hosted ultrawide UI plane only changes the title's buffer layout.
     "LARP_UW_MAP",
+    "LARP_XEFG_QUEUE",
+    "LARP_AUTO_ENTER",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_FRAME_PACING",
@@ -399,9 +404,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
-    // SDK discovery paths do not change the title's pipeline descriptions.
+    // SDK discovery paths and the FSR provider pin do not change the
+    // title's pipeline descriptions.
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
+    "LARP_FSR_VERSION",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
     // Exit policy has no effect on pipeline descriptions.
@@ -455,6 +462,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TURN_LIMIT",
     // Recovery from faults in the title's scripts (`larp-loader`).
     "LARP_SCRIPT_GUARD",
+    // Loader: rewrites monitorx/mwaitx in the title's code, not a shader.
+    "LARP_PATCH_WAITS",
+    // Loader: runs insertq natively where it first faults, not a shader.
+    "LARP_PATCH_INSERTQ",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1307,7 +1318,7 @@ mod tests {
         let vars = [
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
-            "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
+            "LARP_ASYNC_RESIDENT", "LARP_PAGING_SHED", "LARP_RESIDENCY_PRIORITY", "LARP_RESIDENCY_TUNE", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
             "LARP_GEOMETRY_CHUNK_MB", "LARP_GEOMETRY_FULLEST_FIRST",
             "LARP_FED_DIRECT", "LARP_RT_TRANSIENT_POOL",
             "LARP_RT_COMPACT_SEGREGATE", "LARP_RT_SCOPED_BARRIERS", "LARP_GUARD_RT_DISPATCH",
@@ -1324,7 +1335,7 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_LOG_HITCH_DETAIL",
-            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_AUTO_ENTER", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -1359,7 +1370,7 @@ mod tests {
         for key in [
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
             "LARP_NO_TEARING", "LARP_NO_LETTERBOX", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_PANEL_KEY", "LARP_COLOR_FILTER", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
-            "LARP_FG_SPIN_US", "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
+            "LARP_FG_SPIN_US", "LARP_XESS_FG", "LARP_XEFG_QUEUE", "LARP_AUTO_ENTER", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_LAND_PROTECT",
@@ -1396,7 +1407,7 @@ mod tests {
             "LARP_SL_PRELOAD", "LARP_SWAPCHAIN_BUFFERS", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_SHARPENING", "LARP_SHARPENER", "LARP_SHARPEN_RCAS_TILE",
-            "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
+            "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_FSR_VERSION", "LARP_XESS_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_CLEAN_EXIT", "LARP_CLEAN_EXIT_TIMEOUT_MS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE", "LARP_VIEW_CACHE_HOST_KEY",

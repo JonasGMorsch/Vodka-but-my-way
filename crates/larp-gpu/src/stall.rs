@@ -62,11 +62,14 @@ pub(crate) enum Doing {
     /// A submission getting its lists translated: waiting for the threads that
     /// do, and doing some itself (argument: how many were not when it came).
     ListsLeft,
+    /// A drain waiting for a texture worker's read of a streamed texture
+    /// (argument: its title address) (`crate::texevents`).
+    TextureRead,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 15] = [
+        const ALL: [Doing; 16] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -82,6 +85,7 @@ impl Doing {
             Doing::PagingWait,
             Doing::DiskRead,
             Doing::ListsLeft,
+            Doing::TextureRead,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -197,6 +201,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::PagingWait => at!("wait: residency on the card"),
         Doing::DiskRead => at!("a file read for a storage request"),
         Doing::ListsLeft => at!("a submission's lists being translated"),
+        Doing::TextureRead => at!("wait: a texture worker's read"),
     })
 }
 
@@ -520,8 +525,13 @@ fn report(why: &str, probing_driver_cache: bool) -> (String, Vec<String>) {
         let thread = s.thread.load(Relaxed);
         let arg = s.arg.load(Relaxed);
         let at = format!("at {arg:#x}");
+        let reason = if what == Doing::LineWait {
+            format!(" ({})", crate::host::relay_reason(arg as usize))
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "thread {thread} \"{}\": {what:?} {at} for {} ms",
+            "thread {thread} \"{}\": {what:?} {at} for {} ms{reason}",
             name_of(thread),
             now.saturating_sub(s.since.load(Relaxed))
         ));

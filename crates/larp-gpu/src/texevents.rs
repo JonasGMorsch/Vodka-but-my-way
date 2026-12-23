@@ -1053,6 +1053,24 @@ fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
     }
 }
 
+#[cfg(test)]
+std::thread_local!(static TEST_VIEW_AGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+#[cfg(test)]
+struct TestViewAgeGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TestViewAgeGuard {
+    fn drop(&mut self) {
+        TEST_VIEW_AGE.set(self.0);
+    }
+}
+
+#[cfg(test)]
+fn test_view_age(held: bool) -> TestViewAgeGuard {
+    TestViewAgeGuard(TEST_VIEW_AGE.replace(Some(held)))
+}
+
 /// A slot is made of a registry texture only with a host view older than
 /// every list on the card: under Wine, or with `LARP_VIEW_AGE=1`
 /// ([`view_age_mode`]).
@@ -1075,11 +1093,19 @@ fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
 /// shows, until every submission started before the view was made has
 /// finished ([`Hosted::views_old`]).
 fn view_age() -> bool {
+    #[cfg(test)]
+    if let Some(held) = TEST_VIEW_AGE.get() {
+        return held;
+    }
     view_age_mode() == ViewAge::Held
 }
 
 /// Whether view ages are noted at all ([`view_age_mode`]).
 pub(crate) fn view_age_watched() -> bool {
+    #[cfg(test)]
+    if let Some(held) = TEST_VIEW_AGE.get() {
+        return held;
+    }
     view_age_mode() != ViewAge::Unwatched
 }
 
@@ -3563,6 +3589,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold 
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    // Before the lock is taken, and until it is let go ([`forget_shown`]),
+    // including the preview lookup when `view_age` is active.
+    let claim = SHOWN.claim(handle);
     // Snapshot only the preview candidate. Release the registry before
     // touching the device, then judge the current entry and words together.
     let watch = view_age();
@@ -3575,8 +3604,6 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold 
             crate::descriptor::host::preview(&hosted, &words);
         }
     }
-    // Before the lock is taken, and until it is let go ([`forget_shown`]).
-    let claim = SHOWN.claim(handle);
     let judged = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -5309,7 +5336,72 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+    let mut uploads = std::mem::take(&mut *lock(&OBJECT_UPLOADS));
+    if object_dedup_enabled() {
+        dedup_object_uploads(&mut uploads);
+    }
+    uploads
+}
+
+/// `LARP_OBJ_DEDUP_UPLOADS=1`: within one drain, drop a full-subresource copy
+/// that a later upload of the same host texture and subresource supersedes.
+fn object_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_OBJ_DEDUP_UPLOADS").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+fn footprint_bytes(footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> u64 {
+    let f = &footprint.Footprint;
+    if f.Height == 0 || f.Width == 0 {
+        return 0;
+    }
+    u64::from(f.RowPitch) * u64::from(f.Height - 1) + u64::from(f.Width)
+}
+
+fn dedup_object_uploads(uploads: &mut Vec<ObjectUpload>) {
+    if uploads.len() < 2 {
+        return;
+    }
+    let mut seen: crate::host::FastSet<(usize, u32)> = crate::host::FastSet::default();
+    let mut removed = 0u64;
+    let mut bytes = 0u64;
+    let before: u64 = uploads.iter().map(|u| u.copies.len() as u64).sum();
+    for u in uploads.iter_mut().rev() {
+        let host = Arc::as_ptr(&u.host) as usize;
+        u.copies.retain(|(sub, footprint)| {
+            if seen.insert((host, *sub)) {
+                true
+            } else {
+                removed += 1;
+                bytes += footprint_bytes(footprint);
+                false
+            }
+        });
+    }
+    let after: u64 = uploads.iter().map(|u| u.copies.len() as u64).sum();
+    debug_assert_eq!(before.saturating_sub(after), removed);
+    if removed != 0 {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static REMOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        REMOVED.fetch_add(removed, Relaxed);
+        BYTES.fetch_add(bytes, Relaxed);
+        let calls = CALLS.fetch_add(1, Relaxed) + 1;
+        if calls % 500 == 0 {
+            let r = REMOVED.swap(0, Relaxed);
+            let b = BYTES.swap(0, Relaxed);
+            tracing::info!(
+                drains = 500,
+                copies = r,
+                mb = b as f64 / (1024.0 * 1024.0),
+                "object uploads: superseded copies dropped (LARP_OBJ_DEDUP_UPLOADS)"
+            );
+        }
+    }
 }
 
 /// An upload a drain records.
@@ -7768,6 +7860,9 @@ mod registry_tests {
         let entry = |first, serial| {
             let shape = Arc::new(make_shape(&key, first, true).unwrap());
             let hosted = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            if let Ok(words) = <[u32; 10]>::try_from(&desc[..10]) {
+                hosted.view_noted(&words, ViewNote::Made(0));
+            }
             hosted.enter();
             Entry {
                 key, first, serial, kind: LEVELS, shape, hosted, hash: None, frame: 0,
@@ -7821,6 +7916,9 @@ mod registry_tests {
         let insert = move |r: &mut Registry| {
             let shape = Arc::new(make_shape(&key, 0, true).unwrap());
             let hosted = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            if let Ok(words) = <[u32; 10]>::try_from(&desc[..10]) {
+                hosted.view_noted(&words, ViewNote::Made(0));
+            }
             hosted.enter();
             hosted.set_sent(1);
             assert!(r.entries.insert(address, Entry {
@@ -7834,60 +7932,63 @@ mod registry_tests {
 
     #[test]
     fn showed_same_with_matching_key_returns_unchanged_without_rotating_or_remaking() {
-        let address = crate::mips::HANDLE | (1 << 24) | 0x4b4;
-        let slots = [0u64; 8];
-        let slot = slots.as_ptr() as u64;
-        let other = slot + 32;
-        let (view, insert) = ready_texture(address);
-        let record = 1 << 32 | 42;
-        let drain = |same_key, force_level_refresh| {
-            hold(slot, record, &view, HoldFor::Drain { same_key, force_level_refresh })
-        };
-        with_registry(|r| {
-            insert(r);
-            let found = find(r, &view);
-            r.show(&SHOWN.claim(slot), &view, &found, None);
-            r.show(&SHOWN.claim(other), &view, &found, None);
-        });
-        let order = || with_registry(|r| collect_slots_showing(&[address], &r.by_address));
-        assert!(matches!(drain(true, false), Hold::Unchanged));
-        assert_eq!(order(), [slot, other]);
-        assert!(matches!(drain(true, true), Hold::Make(..)));
-        assert_eq!(order(), [other, slot]);
-        assert!(matches!(drain(false, false), Hold::Make(..)));
+        for watch in [false, true] {
+            let _mode = test_view_age(watch);
+            let address = crate::mips::HANDLE | (1 << 24) | 0x4b4;
+            let slots = [0u64; 8];
+            let slot = slots.as_ptr() as u64;
+            let other = slot + 32;
+            let (view, insert) = ready_texture(address);
+            let record = 1 << 32 | 42;
+            let drain = |same_key, force_level_refresh| {
+                hold(slot, record, &view, HoldFor::Drain { same_key, force_level_refresh })
+            };
+            with_registry(|r| {
+                insert(r);
+                let found = find(r, &view);
+                r.show(&SHOWN.claim(slot), &view, &found, None);
+                r.show(&SHOWN.claim(other), &view, &found, None);
+            });
+            let order = || with_registry(|r| collect_slots_showing(&[address], &r.by_address));
+            assert!(matches!(drain(true, false), Hold::Unchanged));
+            assert_eq!(order(), [slot, other]);
+            assert!(matches!(drain(true, true), Hold::Make(..)));
+            assert_eq!(order(), [other, slot]);
+            assert!(matches!(drain(false, false), Hold::Make(..)));
 
-        // The same record and resource can resolve to different mip words.
-        with_registry(|r| r.by_handle.get_mut(&slot).unwrap().resolved[4] = 2);
-        assert!(matches!(drain(true, false), Hold::Make(..)));
-        let hosted = with_registry(|r| r.entries[&address].hosted.clone());
-        hosted.ready.store(false, Relaxed);
-        assert!(matches!(drain(true, false), Hold::Make(..)));
-        hosted.set_sent(1);
-        held().insert(slot, Held {
-            key: record, hosted, started: 0, frame: 0, due: false, nothing: false,
-        });
-        HOLDING.fetch_add(1, Relaxed);
-        assert!(matches!(drain(true, false), Hold::Keep));
-        held().get_mut(&slot).unwrap().due = true;
-        assert!(matches!(drain(true, false), Hold::Make(..)));
-        assert!(!held().contains_key(&slot));
+            // The same record and resource can resolve to different mip words.
+            with_registry(|r| r.by_handle.get_mut(&slot).unwrap().resolved[4] = 2);
+            assert!(matches!(drain(true, false), Hold::Make(..)));
+            let hosted = with_registry(|r| r.entries[&address].hosted.clone());
+            hosted.ready.store(false, Relaxed);
+            assert!(matches!(drain(true, false), Hold::Make(..)));
+            hosted.set_sent(1);
+            held().insert(slot, Held {
+                key: record, hosted, started: 0, frame: 0, due: false, nothing: false,
+            });
+            HOLDING.fetch_add(1, Relaxed);
+            assert!(matches!(drain(true, false), Hold::Keep));
+            held().get_mut(&slot).unwrap().due = true;
+            assert!(matches!(drain(true, false), Hold::Make(..)));
+            assert!(!held().contains_key(&slot));
 
-        with_registry(|r| {
-            let shown = r.by_handle.remove(&slot).unwrap();
-            let (_, old) = r.by_address.get_mut(&address).unwrap().pop().unwrap();
-            r.lingering.insert(slot, (shown, old));
-        });
-        assert!(matches!(drain(true, false), Hold::Make(..)));
-        with_registry(|r| {
-            r.remove_entry(address);
-            insert(r);
-        });
-        assert!(matches!(drain(true, false), Hold::Make(..)));
-        with_registry(|r| {
-            r.forget_slot(slot);
-            r.forget_slot(other);
-            r.remove_entry(address);
-        });
+            with_registry(|r| {
+                let shown = r.by_handle.remove(&slot).unwrap();
+                let (_, old) = r.by_address.get_mut(&address).unwrap().pop().unwrap();
+                r.lingering.insert(slot, (shown, old));
+            });
+            assert!(matches!(drain(true, false), Hold::Make(..)));
+            with_registry(|r| {
+                r.remove_entry(address);
+                insert(r);
+            });
+            assert!(matches!(drain(true, false), Hold::Make(..)));
+            with_registry(|r| {
+                r.forget_slot(slot);
+                r.forget_slot(other);
+                r.remove_entry(address);
+            });
+        }
     }
 
     #[test]
@@ -8152,50 +8253,53 @@ mod registry_tests {
     #[test]
     fn a_slot_noted_under_one_heaps_lock_is_not_missed_under_anothers() {
         use std::sync::mpsc::channel;
-        let (slot, hosted) = (0x7FFF_D00D_8040u64, hosted());
-        let address = crate::mips::HANDLE | (1 << 24) | 0x4b5;
-        let (view, insert) = ready_texture(address);
-        with_registry(&insert);
-        let make = || {
-            let made = hold(slot, 1 << 32 | 43, &view, HoldFor::Write);
-            assert!(matches!(made, Hold::Make(..)));
-        };
-        for before in [Before::Nothing, Before::Another, Before::Released] {
-            // (Step 0 is the claim, before the lock is taken.)
-            set_up(slot, 0x7FFE_1000, before, &hosted);
-            let ((), steps) = shown::steps::watch(move |_| assert!(SHOWN.may_have(slot)), make);
-            assert_eq!(steps, if before == Before::Nothing { 3 } else { 4 }, "{before:?}");
-            for step in 1..steps {
+        for watch in [false, true] {
+            let _mode = test_view_age(watch);
+            let (slot, hosted) = (0x7FFF_D00D_8040u64, hosted());
+            let address = crate::mips::HANDLE | (1 << 24) | 0x4b5;
+            let (view, insert) = ready_texture(address);
+            with_registry(&insert);
+            let make = || {
+                let made = hold(slot, 1 << 32 | 43, &view, HoldFor::Write);
+                assert!(matches!(made, Hold::Make(..)));
+            };
+            for before in [Before::Nothing, Before::Another, Before::Released] {
+                // (Step 0 is the claim, before the lock is taken.)
                 set_up(slot, 0x7FFE_1000, before, &hosted);
-                let (one, another) = (&Mutex::new(()), &Mutex::new(()));
-                let (stopped, at_step) = channel();
-                let (asked, answer) = channel();
-                std::thread::scope(|s| {
-                    s.spawn(move || {
-                        let _made = another.lock().unwrap();
-                        at_step.recv().unwrap();
-                        shown::steps::watch(move |_| _ = asked.send(()), || not_shown(slot));
+                let ((), steps) = shown::steps::watch(move |_| assert!(SHOWN.may_have(slot)), make);
+                assert_eq!(steps, if before == Before::Nothing { 3 } else { 4 }, "{before:?}");
+                for step in 1..steps {
+                    set_up(slot, 0x7FFE_1000, before, &hosted);
+                    let (one, another) = (&Mutex::new(()), &Mutex::new(()));
+                    let (stopped, at_step) = channel();
+                    let (asked, answer) = channel();
+                    std::thread::scope(|s| {
+                        s.spawn(move || {
+                            let _made = another.lock().unwrap();
+                            at_step.recv().unwrap();
+                            shown::steps::watch(move |_| _ = asked.send(()), || not_shown(slot));
+                        });
+                        let _made = one.lock().unwrap();
+                        shown::steps::watch(
+                            move |n| {
+                                if n == step {
+                                    stopped.send(()).unwrap();
+                                    answer.recv().unwrap();
+                                }
+                            },
+                            make,
+                        );
                     });
-                    let _made = one.lock().unwrap();
-                    shown::steps::watch(
-                        move |n| {
-                            if n == step {
-                                stopped.send(()).unwrap();
-                                answer.recv().unwrap();
-                            }
-                        },
-                        make,
-                    );
-                });
-                with_registry(|r| {
-                    let known = r.by_handle.contains_key(&slot) || r.lingering.contains_key(&slot);
-                    assert!(!known, "{before:?}, stopped at step {step}: the slot is left in the registry");
-                    assert!(r.by_address.get(&address).is_none_or(|v| v.iter().all(|(h, _)| *h != slot)));
-                    assert!(SHOWN.matches_at(slot, &r.by_handle, &r.lingering));
-                });
+                    with_registry(|r| {
+                        let known = r.by_handle.contains_key(&slot) || r.lingering.contains_key(&slot);
+                        assert!(!known, "{before:?}, stopped at step {step}: the slot is left in the registry");
+                        assert!(r.by_address.get(&address).is_none_or(|v| v.iter().all(|(h, _)| *h != slot)));
+                        assert!(SHOWN.matches_at(slot, &r.by_handle, &r.lingering));
+                    });
+                }
             }
+            with_registry(|r| r.remove_entry(address));
         }
-        with_registry(|r| r.remove_entry(address));
     }
 
     /// A making that waits for the registry's lock is seen already.
@@ -8204,20 +8308,23 @@ mod registry_tests {
         let slot = 0x7FFF_D00D_C040u64;
         let address = crate::mips::HANDLE | (1 << 24) | 0x4b6;
         let (view, _) = ready_texture(address);
-        let (claimed, seen) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            with_registry(|_| {
-                s.spawn(|| {
-                    let at = move |_| _ = claimed.send(());
-                    // No texture there: the claim is all it leaves, and not for long.
-                    shown::steps::watch(at, || hold(slot, 1 << 32 | 44, &view, HoldFor::Write));
+        for watch in [false, true] {
+            let (claimed, seen) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                with_registry(|_| {
+                    s.spawn(|| {
+                        let _mode = test_view_age(watch);
+                        let at = move |_| _ = claimed.send(());
+                        // No texture there: the claim is all it leaves, and not for long.
+                        shown::steps::watch(at, || hold(slot, 1 << 32 | 44, &view, HoldFor::Write));
+                    });
+                    seen.recv_timeout(std::time::Duration::from_secs(60)).expect("claimed with the lock held by another");
+                    assert!(SHOWN.may_have(slot));
                 });
-                seen.recv_timeout(std::time::Duration::from_secs(60)).expect("claimed with the lock held by another");
-                assert!(SHOWN.may_have(slot));
             });
-        });
-        assert!(with_registry(|r| SHOWN.matches_at(slot, &r.by_handle, &r.lingering)));
-        assert!(!SHOWN.may_have(slot));
+            assert!(with_registry(|r| SHOWN.matches_at(slot, &r.by_handle, &r.lingering)));
+            assert!(!SHOWN.may_have(slot));
+        }
     }
 
     /// [`slot_freed`] takes the slot out and then notes it as freed.

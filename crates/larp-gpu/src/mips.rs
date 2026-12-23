@@ -236,7 +236,7 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
@@ -1806,13 +1806,15 @@ struct WorkQueue<T> {
 struct QueueState<T> {
     jobs: VecDeque<(T, crate::list::DetileQueued)>,
     closed: bool,
+    /// Workers parked in `ready.wait`; a push wakes one only for them.
+    sleepers: usize,
 }
 
 impl<T> WorkQueue<T> {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false }),
+            state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false, sleepers: 0 }),
             ready: Condvar::new(),
         }
     }
@@ -1828,15 +1830,24 @@ impl<T> WorkQueue<T> {
             return Err((Given::Full, job));
         }
         state.jobs.push_back((job, crate::list::DetileQueued::new()));
+        let wake = state.sleepers > 0;
         drop(state);
-        self.ready.notify_one();
+        if wake {
+            self.ready.notify_one();
+        }
         Ok(())
     }
 
     fn pop(&self) -> Option<T> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.ready.wait_while(state, |s| s.jobs.is_empty() && !s.closed)
-            .unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = loop {
+            if !state.jobs.is_empty() || state.closed {
+                break state;
+            }
+            state.sleepers += 1;
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            state.sleepers -= 1;
+        };
         state.jobs.pop_front().map(|(job, _)| job)
     }
 
@@ -2118,6 +2129,61 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
+/// Batched `GetCopyableFootprints` query for subresources `first..first + count`,
+/// returning `(footprint, rows, row_bytes, subresource_bytes)` per subresource in
+/// a single D3D12 COM call instead of one call per subresource.
+fn footprints_batch(
+    d: &D3D12_RESOURCE_DESC,
+    first: u32,
+    count: u32,
+) -> Option<smallvec::SmallVec<[(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64); 16]>> {
+    if count == 0 {
+        return Some(smallvec::SmallVec::new());
+    }
+    let host = crate::host::host()?;
+    let n = count as usize;
+    let mut footprints: smallvec::SmallVec<[D3D12_PLACED_SUBRESOURCE_FOOTPRINT; 16]> =
+        smallvec::smallvec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+    let mut rows: smallvec::SmallVec<[u32; 16]> = smallvec::smallvec![0u32; n];
+    let mut row_bytes: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; n];
+    let mut total = 0u64;
+    // SAFETY: `footprints`, `rows`, and `row_bytes` each hold `count` entries.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            d,
+            first,
+            count,
+            0,
+            Some(footprints.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            Some(row_bytes.as_mut_ptr()),
+            Some(&mut total),
+        );
+    }
+    if total == u64::MAX || total == 0 {
+        return None;
+    }
+    let mut out = smallvec::SmallVec::with_capacity(n);
+    for i in 0..n {
+        let mut f = footprints[i];
+        f.Offset = 0;
+        let r = rows[i];
+        let rb = row_bytes[i];
+        let depth = u64::from(f.Footprint.Depth);
+        let pitch = u64::from(f.Footprint.RowPitch);
+        // Exact D3D12 single-subresource footprint size: all rows except the last
+        // padded to `RowPitch`, plus `row_bytes` for the final row.
+        let total_rows = u64::from(r).checked_mul(depth)?;
+        let sub_bytes = if total_rows == 0 {
+            0
+        } else {
+            (total_rows - 1).checked_mul(pitch)?.checked_add(rb)?
+        };
+        out.push((f, r, rb, sub_bytes));
+    }
+    Some(out)
+}
+
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
 fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
@@ -2272,14 +2338,36 @@ fn detile(
         return d;
     }
     // Each piece's footprint in the upload memory, from its start.
-    let mut parts = Vec::with_capacity(pieces.len());
-    let mut total = 0u64;
+    // Query all subresources in one batched `GetCopyableFootprints` COM call
+    // when multiple pieces belong to this texture.
+    let mut sub_list: smallvec::SmallVec<[(u32, u32, u32); 16]> = smallvec::SmallVec::with_capacity(pieces.len());
+    let mut min_sub = u32::MAX;
+    let mut max_sub = 0u32;
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        min_sub = min_sub.min(sub);
+        max_sub = max_sub.max(sub);
+        sub_list.push((level, slice, sub));
+    }
+    let batched = if sub_list.len() > 1 && max_sub.saturating_sub(min_sub) < 256 {
+        footprints_batch(hosted.desc(), min_sub, max_sub - min_sub + 1)
+    } else {
+        None
+    };
+    let mut parts = Vec::with_capacity(sub_list.len());
+    let mut total = 0u64;
+    for &(level, slice, sub) in &sub_list {
+        let got = match &batched {
+            Some(batch) => batch
+                .get((sub - min_sub) as usize)
+                .copied()
+                .filter(|&(_, _, _, n)| n > 0),
+            None => footprint(hosted.desc(), sub),
+        };
+        let Some((mut f, rows, row_bytes, n)) = got else {
             d.misplaced = true;
             continue;
         };
@@ -2338,7 +2426,11 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let (r, in_layout) = if whole {
+            (std::borrow::Cow::Borrowed(layout), slice)
+        } else {
+            (std::borrow::Cow::Owned(relocated(layout, slice, offset, len, &pieces, shift)), 0)
+        };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let mut cpu_image = None;
@@ -2741,7 +2833,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: crate::host::FastMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,

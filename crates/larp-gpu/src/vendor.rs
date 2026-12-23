@@ -70,6 +70,8 @@ pub(crate) struct TranslatorPolicy {
     pub wine: bool,
     pub join_edges: bool,
     pub loop_exit: bool,
+    pub loop_tails: bool,
+    pub rdna2_tuning: bool,
     pub uniform_first_lane: bool,
     pub kill_exclusions: &'static [u64],
     pub promoted_cbv_shift: bool,
@@ -83,6 +85,11 @@ impl TranslatorPolicy {
         read: impl Fn(&str) -> Result<String, VarError>,
     ) -> Self {
         let enabled = |name| read(name).is_ok_and(|v| v.trim() == "1");
+        let switch = |name, default| match read(name).as_deref().map(str::trim) {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => default,
+        };
         Self {
             wine,
             // VGLALALA, vodka-rdna #164. Keep Wine on the original CFG.
@@ -91,7 +98,15 @@ impl TranslatorPolicy {
                 Ok("0") => false,
                 _ => native_amd,
             },
-            loop_exit: enabled("LARP_LOOP_EXIT"),
+            // Aintor, vodka-rdna #159. The limit exit only differs once a loop runs into
+            // `LOOP_LIMIT`, which a normal frame does not; on RDNA 2 it is the largest single
+            // cut in spill (heaviest 65 compute programs: 85 KB -> 2.8 KB, RX 6800 driver).
+            loop_exit: switch("LARP_LOOP_EXIT", native_amd && family == GpuFamily::Rdna2),
+            // Aintor, vodka-rdna #196 (RDNA 3); with loop_exit, 2.8 KB -> 256 B on RDNA 2.
+            // Default on RDNA 2 only: that is where it was measured (RDNA 3/4 unmeasured).
+            loop_tails: switch("LARP_LOOP_TAILS", native_amd && family == GpuFamily::Rdna2),
+            // Per-program profiles and fast float math measured on an RX 6800 (RDNA 2 only).
+            rdna2_tuning: switch("LARP_RDNA2_TUNING", native_amd && family == GpuFamily::Rdna2),
             uniform_first_lane: enabled("LARP_UNIFORM_FIRST_LANE"),
             // #1928 and VGLALALA's vodka-rdna #87: native glass only.
             kill_exclusions: if native_amd && family != GpuFamily::Rdna2 {
@@ -177,6 +192,9 @@ pub(crate) struct HostPolicy {
     glass_setting: &'static str,
     pub compiler_guard: bool,
     pub pipeline_worker_cap: Option<usize>,
+    // Known RDNA 3: one pipeline worker per logical processor when the CPU
+    // topology is known, instead of the eight-job cap (#2089).
+    pub balanced_pipeline_workers: bool,
     pub probe_large_heap: bool,
     pub radeon_descriptor_holds: bool,
     pub cbv_stride_word: bool,
@@ -269,6 +287,7 @@ impl HostPolicy {
             compiler_guard: cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
                 && compiler_guard(amd, wine, setting("LARP_COMPILER_GUARD").as_deref()),
             pipeline_worker_cap: amd.then_some(8),
+            balanced_pipeline_workers: family == GpuFamily::Rdna3,
             probe_large_heap: probe_large_heap(wine, amd, setting("LARP_UNCAPPED_VIEWS").as_deref()),
             radeon_descriptor_holds: amd,
             cbv_stride_word: amd,
@@ -298,10 +317,12 @@ impl HostPolicy {
                 Some("1") => true,
                 _ => nvidia_wine || rdna2,
             },
-            // Limit long runs of independent builds on RDNA 2 (#4910).
+            // Keep the runtime override, but no default cap: capped batches
+            // (4 and 8 measured) slowed fast-drive RT builds on RX 6800;
+            // rc.4's zero-initialized post-build staging keeps the staging fix.
             rt_max_concurrent_builds: setting("LARP_RT_MAX_BATCH")
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(if rdna2 { 4 } else { 0 }),
+                .unwrap_or(0),
             stage_post_build_in_vram: match setting("LARP_RT_STAGE_POST_BUILD").as_deref().map(str::trim) {
                 Some("0") => false,
                 Some("1") => true,
@@ -389,7 +410,8 @@ impl HostPolicy {
             vendor_id = format_args!("{:#06x}", self.vendor.id()),
             device = format_args!("{:#06x}", self.device_id),
             driver = driver.as_deref(), quirks = %active.join(","),
-            worker_cap = self.pipeline_worker_cap, LARP_AMD_GLASS_PREPASS = self.glass_setting,
+            worker_cap = self.pipeline_worker_cap, balanced_workers = self.balanced_pipeline_workers,
+            LARP_AMD_GLASS_PREPASS = self.glass_setting,
             kills_go_on = emit::kills_go_on_key().as_deref().unwrap_or("off"),
             shader_opt = emit::shader_opt(), float_bits = emit::host_float_bits(),
             "host device: vendor policy"
@@ -435,6 +457,8 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
         wine,
         join_edges,
         loop_exit,
+        loop_tails,
+        rdna2_tuning,
         uniform_first_lane,
         kill_exclusions,
         promoted_cbv_shift,
@@ -444,6 +468,8 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
         rdna3: policy.family == GpuFamily::Rdna3,
         join_edges,
         loop_exit,
+        loop_tails,
+        rdna2_tuning,
         uniform_first_lane,
         kill_exclusions,
         promoted_cbv_shift,
@@ -967,6 +993,8 @@ mod tests {
                 let p = defaults(pci, id, wine);
                 assert_eq!(p.skip_amd_glass_prepass, skip);
                 assert_eq!(p.pipeline_worker_cap, amd.then_some(8));
+                // Only known RDNA 3 GPUs (0x744c here) size workers by topology.
+                assert_eq!(p.balanced_pipeline_workers, pci == AMD && id == 0x744c);
                 assert_eq!(
                     p.compiler_guard,
                     amd && !wine && cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
@@ -992,7 +1020,7 @@ mod tests {
                 let rdna2 = amd && id == 0x73df;
                 assert_eq!(p.order_rt_position_copies, rdna2 || (nv && wine));
                 assert_eq!(p.stage_post_build_in_vram, rdna2);
-                assert_eq!(p.rt_max_concurrent_builds, if rdna2 { 4 } else { 0 });
+                assert_eq!(p.rt_max_concurrent_builds, 0);
                 for flag in [p.limit_pager_budget, p.whole_buffers, p.keep_updatable_rt_whole] {
                     assert_eq!(flag, nv && wine);
                 }
@@ -1099,14 +1127,23 @@ mod tests {
     fn translator_switches_are_strict() {
         for value in ["0", " Off ", "false", "NO", "", "bad"] {
             let facts = TranslatorPolicy::resolve(true, false, GpuFamily::Other, |_| Ok(value.into()));
-            assert!(!facts.join_edges && !facts.loop_exit && !facts.uniform_first_lane);
+            assert!(!facts.join_edges && !facts.loop_exit && !facts.loop_tails && !facts.rdna2_tuning);
+            assert!(!facts.uniform_first_lane);
             assert!(!facts.promoted_cbv_shift && facts.kill_exclusions.is_empty() && facts.wine);
         }
         for value in ["1", " On ", "true", "YES"] {
             let facts = TranslatorPolicy::resolve(false, false, GpuFamily::Other, |_| Ok(value.into()));
             assert!(facts.promoted_cbv_shift);
             assert_eq!(facts.join_edges, value == "1");
+            assert_eq!((facts.loop_exit, facts.loop_tails), (value == "1", value == "1"));
         }
+        // Off by "0" on the families that default them on.
+        let facts = TranslatorPolicy::resolve(false, true, GpuFamily::Rdna2, |_| Ok("0".into()));
+        assert!(!facts.join_edges && !facts.loop_exit && !facts.loop_tails && !facts.rdna2_tuning);
+        let facts = TranslatorPolicy::resolve(false, true, GpuFamily::Rdna2, |_| Err(VarError::NotPresent));
+        assert!(facts.join_edges && facts.loop_exit && facts.loop_tails && facts.rdna2_tuning);
+        let facts = TranslatorPolicy::resolve(false, true, GpuFamily::Rdna3, |_| Err(VarError::NotPresent));
+        assert!(!facts.loop_tails && !facts.loop_exit && !facts.rdna2_tuning);
         assert_eq!(GpuFamily::detect(Vendor::Amd, 0x73f0, ""), GpuFamily::Rdna3);
         assert_eq!(
             TranslationProfile::ALL.map(TranslationProfile::name),
@@ -1123,7 +1160,9 @@ mod tests {
                     if name == "LARP_JOIN_EDGES" { Ok(setting.into()) } else { Err(VarError::NotPresent) }
                 }).translator;
                 assert_eq!(facts.join_edges, setting == "1" || (setting == "bad" && vendor == Vendor::Amd && !wine));
+                // 0x744c is RDNA 3: loop tails and exit are RDNA 2 defaults only.
                 assert!(!facts.loop_exit && !facts.uniform_first_lane);
+                assert!(!facts.loop_tails);
             }
         }
     }
@@ -1146,7 +1185,10 @@ mod tests {
             assert_eq!(simulated.facts.rdna3, matches!(profile, TranslationProfile::Amd | TranslationProfile::AmdWine));
             use TranslationProfile::*;
             assert_eq!(simulated.facts.join_edges, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
-            assert!(!simulated.facts.loop_exit && !simulated.facts.uniform_first_lane);
+            assert_eq!(simulated.facts.loop_tails, profile == AmdRdna2);
+            assert_eq!(simulated.facts.loop_exit, profile == AmdRdna2);
+            assert_eq!(simulated.facts.rdna2_tuning, profile == AmdRdna2);
+            assert!(!simulated.facts.uniform_first_lane);
             let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) { &[0xc5d4_ff74_b695_d1f2] } else { &[] };
             assert_eq!(simulated.facts.kill_exclusions, excluded);
             assert_eq!(simulated.kills.as_deref(), match profile {
