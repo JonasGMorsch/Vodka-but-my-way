@@ -20320,8 +20320,11 @@ impl HostList {
         for source in &batch.sources {
             self.hold_copy(source);
         }
-        let payloads: Vec<FedSnapshot> = batch.copies.iter().copied().filter(|c| c.copy_len != 0).collect();
-        batch.table = fedscatter::table(self, &payloads);
+        // Off costs nothing: the payload list is only the table's.
+        if fedscatter::on() {
+            let payloads: Vec<FedSnapshot> = batch.copies.iter().copied().filter(|c| c.copy_len != 0).collect();
+            batch.table = fedscatter::table(self, &payloads);
+        }
         for (shadow, address, len, _) in slots.into_keys() {
             if len != 0 {
                 let from = address as usize;
