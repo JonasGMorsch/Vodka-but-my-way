@@ -288,7 +288,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if constrained && flags & ADDRESS_32BIT != 0 && kind & MEM_RESERVE_PLACEHOLDER != 0 {
         tracing::info!(size, "XMemVirtualAlloc: reserved 32-bit title placeholder");
     } else if constrained {
-        tracing::debug!(
+        tracing::info!(
             size,
             kind = format_args!("{kind:#x}"),
             flags = format_args!("{flags:#x}"),

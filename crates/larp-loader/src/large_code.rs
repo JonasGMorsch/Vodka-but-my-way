@@ -28,7 +28,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOPY, UnmapViewOfFile, VirtualAlloc,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, UnmapViewOfFile, VirtualAlloc,
     VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -154,9 +154,17 @@ pub(crate) unsafe fn move_image(base: usize, info: &ImageInfo) -> Result<()> {
     }
     let (parts, end) = parts(base);
     let blocks = blocks(base, info);
-    let readable = parts.iter().all(|&(_, p)| p & (PAGE_GUARD | PAGE_NOACCESS) == 0);
+    // The title has two marker sections (`.retplne`, `.voltbl`) without any
+    // access: made readable for the copy, and closed again after the move.
+    let readable = parts.iter().all(|(r, p)| {
+        let mut old = 0;
+        // SAFETY: pages of the view, which nobody uses.
+        p & PAGE_GUARD == 0
+            && (p & PAGE_NOACCESS == 0
+                || unsafe { VirtualProtect(r.start as *const _, r.len(), PAGE_READONLY, &mut old) } != 0)
+    });
     if blocks.is_empty() || !readable || blocks.last().is_some_and(|(r, _)| r.end > end) {
-        tracing::warn!("large code pages: the image cannot be moved; the title keeps 4 KiB pages");
+        tracing::warn!(blocks = blocks.len(), readable, "large code pages: the image cannot be moved; the title keeps 4 KiB pages");
         return Ok(());
     }
     let mut copy = vec![0u8; end - base];
@@ -186,6 +194,8 @@ pub(crate) unsafe fn move_image(base: usize, info: &ImageInfo) -> Result<()> {
     // ordinary pieces first: they are quick, and pin the range's ends.
     let (mut large, mut small) = (0usize, 0usize);
     pieces.sort_by_key(|(_, protect)| protect.is_some());
+    // Ends with the pieces that got ordinary pages.
+    let mut ordinary = Vec::new();
     for (r, protect) in &pieces {
         let kind = MEM_RESERVE | MEM_COMMIT;
         // SAFETY: address space the view just left.
@@ -206,20 +216,21 @@ pub(crate) unsafe fn move_image(base: usize, info: &ImageInfo) -> Result<()> {
             );
         }
         small += r.len();
+        ordinary.push(r.clone());
     }
     // SAFETY: every byte of `[base, end)` is writable memory of ours.
     unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), base as *mut u8, copy.len()) };
-    for (r, protect) in &pieces {
+    // Never a large block: a change of the whole of one goes through, and
+    // would shut its code to every patch after.
+    for r in &ordinary {
         for (part, was) in &parts {
             let (from, to) = (part.start.max(r.start), part.end.min(r.end));
             if from >= to {
                 continue;
             }
             let mut old = 0;
-            // SAFETY: memory of ours. Refused for a large block, which has
-            // its protection already.
-            let done = unsafe { VirtualProtect(from as *const _, to - from, *was, &mut old) } != 0;
-            if !done && protect.is_none() {
+            // SAFETY: memory of ours.
+            if unsafe { VirtualProtect(from as *const _, to - from, *was, &mut old) } == 0 {
                 bail!("large code pages: protecting {from:#x} failed: {}", std::io::Error::last_os_error());
             }
         }
@@ -284,7 +295,7 @@ mod tests {
         for (part, protect) in &before {
             for at in part.clone().step_by(4096) {
                 match blocks.iter().find(|(r, _)| r.contains(&at)) {
-                    Some((_, p)) => assert!([*p, *protect].contains(&protect_at(at)), "{at:#x}"),
+                    Some((_, p)) => assert_eq!(protect_at(at), *p, "{at:#x}"),
                     None => assert_eq!(protect_at(at), *protect, "{at:#x}"),
                 }
             }
