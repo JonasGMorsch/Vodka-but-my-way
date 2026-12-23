@@ -4624,7 +4624,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _arena = TestArena::open(4, 4 * PAGE as u64);
-        TEST_HEADROOM.store(0, Relaxed);
+        TEST_HEADROOM.set_both(0);
         let mut map = single_virtual_map(3 * PAGE as u64);
         // SAFETY: a single live map in the test arena.
         assert!(unsafe { alloc_map(map.as_mut_ptr()) });

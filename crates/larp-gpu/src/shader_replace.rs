@@ -1964,7 +1964,7 @@ mod tests {
                     }
                     files.insert(*key, file);
                 }
-                Replacements { files, shadow_od: OnceLock::new() }
+                Replacements { files, stripped: std::collections::HashMap::new(), shadow_od: OnceLock::new() }
             };
             let without = folder(None).identity(false);
             assert_eq!(folder(Some(true)).active(*key, false).is_some(), used);
@@ -2021,7 +2021,7 @@ mod tests {
             }
             files.insert(key, file);
         }
-        assert!(super::FOLDER.set(Ok(Replacements { files, shadow_od: OnceLock::new() })).is_ok());
+        assert!(super::FOLDER.set(Ok(Replacements { files, stripped: std::collections::HashMap::new(), shadow_od: OnceLock::new() })).is_ok());
         let told = || {
             use larp_shader::emit;
             (emit::view_heap_limit(), emit::view_title_limit(), emit::settings_generation())
@@ -2297,7 +2297,7 @@ mod tests {
         let other = (ReplacementHash(42), "compute");
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
-            stripped: HashMap::new(),
+            stripped: std::collections::HashMap::new(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
         };
         let mut portable = folder(1, None);
@@ -2363,9 +2363,10 @@ mod tests {
         let other = (ReplacementHash(42), "compute");
         let with = Replacements {
             files: [(super::RAW_MATERIAL, test_file(7)), (other, test_file(4))].into(),
+            stripped: std::collections::HashMap::new(),
             shadow_od: OnceLock::new(),
         };
-        let without = Replacements { files: [(other, test_file(4))].into(), shadow_od: OnceLock::new() };
+        let without = Replacements { files: [(other, test_file(4))].into(), stripped: std::collections::HashMap::new(), shadow_od: OnceLock::new() };
         assert_eq!(crate::rrraw::requested(), raw);
         assert_eq!(with.active(super::RAW_MATERIAL, false).is_none(), raw);
         assert_eq!(with.active(other, false).unwrap().bytes, [4]);
@@ -2508,7 +2509,7 @@ mod tests {
 
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
-            stripped: HashMap::new(),
+            stripped: std::collections::HashMap::new(),
             shadow_od: OnceLock::new(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly

@@ -23568,7 +23568,13 @@ impl Meter {
                     freed[1],
                 );
             }
-            tracing::debug!(
+            let ahead = [0, 1].map(|i| crate::draw::HEAP_AHEAD[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            tracing::info!(
+                "heap pass looked ahead per frame: {:.2} times, {:.2} ms",
+                ahead[0],
+                ahead[1] / 1e3,
+            );
+            tracing::info!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms \
                  (owed {picked_owed:.1}, settle_waits {picked_settle_waits:.1}, settle_ms {picked_settle_ms:.2}), \
                  {picked_views:.0} buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots \
@@ -23711,6 +23717,8 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // The present before may still be under way behind this thread.
+        crate::xefg::behind::join();
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
         }
@@ -23979,6 +23987,32 @@ impl Host {
                 let held = present_vblanks(p.hwnd, base, flags, xefg);
                 let sync_interval = vblanks::effective_sync(base, held);
                 let reflex_frame = crate::reflex::presenting_frame();
+                if xefg && held <= 1 && !read_now && crate::xefg::behind::on() {
+                    struct Chain(IDXGISwapChain3);
+                    // SAFETY: a free-threaded object; `join` at the next use keeps its calls one at a time.
+                    unsafe impl Send for Chain {}
+                    let chain = Chain(p.swap_chain.clone());
+                    crate::xefg::behind::run(move || {
+                        let chain = chain;
+                        let started = std::time::Instant::now();
+                        crate::reflex::present_call_begin(reflex_frame);
+                        let hr = {
+                            let _guard = host().map(|h| h.present_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                            // SAFETY: the live swap chain, whose current buffer's list was sent before this.
+                            unsafe { chain.0.Present(sync_interval, flags) }
+                        };
+                        crate::reflex::present_call_end(reflex_frame);
+                        presented(hr);
+                        note_hitch_us(HITCH_PRESENT, started.elapsed().as_micros() as u64);
+                        crate::xefg::interpolation_done();
+                        crate::xefg::after_present();
+                    });
+                    if flown != 0 {
+                        present_ahead(flown, air, called.elapsed());
+                    }
+                    p.meter.frame(p.hwnd);
+                    return Some(false);
+                }
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
                 let hr = {

@@ -5240,6 +5240,7 @@ mod tests {
                         translated: Default::default(),
                         compile_started: Default::default(),
                         unreplaced: Default::default(),
+                        unpromoted: Default::default(),
                         quad: Default::default(),
                     };
                     start.wait();

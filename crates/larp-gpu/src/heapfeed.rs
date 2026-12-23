@@ -1932,12 +1932,8 @@ fn flush_sharded_batch(
         // Coalescing splits even long overlap chains at MAX_SPAN_BYTES.
         debug_assert!(count > 0);
         let Some(cut) = staging.cut(bytes) else {
-            // Return the cuts reserved before this one: no copy will read
-            // them (each is taken by this submission so its arena can
-            // rewind once the submission finishes).
-            for held in &cuts {
-                staging.taken(held.arena, number);
-            }
+            // The cuts reserved before this one still go up below; only what
+            // has no memory is lost.
             no_upload_memory();
             for block in &blocks[next_block..] {
                 for w in &writes[block.first..block.first + block.count] {
@@ -1950,8 +1946,8 @@ fn flush_sharded_batch(
                     }
                 }
             }
-            blocks.clear();
-            return lost;
+            blocks.truncate(next_block);
+            break;
         };
         let index = cut.index;
         let offset = cut.offset;
@@ -2044,7 +2040,7 @@ fn flush_sharded_batch(
         staging.taken(cut.arena, number);
     }
     blocks.clear();
-    Vec::new()
+    lost
 }
 
 /// Writers of a shard still taking bytes, by the parity of their generation.
@@ -4489,10 +4485,12 @@ mod coalesce_tests {
                 return None;
             }
             // Keep earlier cuts' pointers stable while a flush reserves
-            // several cuts before writing them.
-            if self.bytes.capacity() - self.bytes.len() < bytes + (4 << 20) {
-                self.bytes.reserve(bytes + (4 << 20));
+            // several cuts before writing them: room for all of a test's
+            // cuts at once, never moved.
+            if self.bytes.capacity() == 0 {
+                self.bytes.reserve_exact(8 * CHUNK_BUDGET);
             }
+            assert!(self.bytes.capacity() - self.bytes.len() >= bytes, "the arena would move");
             let offset = self.bytes.len();
             let index = self.cuts.len();
             self.cuts.push(bytes);

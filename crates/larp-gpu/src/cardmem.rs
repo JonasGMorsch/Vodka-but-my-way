@@ -1540,7 +1540,7 @@ mod tests {
     #[test]
     fn a_paging_stall_raises_the_pressure_at_once() {
         // As `pressure_tick` steps it: a stall counts as over the budget.
-        const STALLED: Sample = Sample { refused: 0, pool_milli: 500, card_floor: Some(MOST_PRESSURE) };
+        const STALLED: Sample = Sample { refused: 0, ram_held: false, pool_milli: 500, card: CardPressure::OverBudget };
         let mut p = Pressure::default();
         p.paging_stalled();
         assert_eq!(run(&mut p, STALLED, 1), [1], "the first frame after the stall, not the eighth");

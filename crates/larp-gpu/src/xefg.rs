@@ -25,6 +25,9 @@ use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGI
 use windows::core::{GUID, Interface};
 
 type Handle = *mut c_void;
+pub(crate) mod behind;
+mod smooth;
+
 type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
 
 const SUCCESS: i32 = 0;
@@ -264,6 +267,9 @@ struct ComputePath {
     /// (0 before the first); the graphics queue waits for it before the next
     /// present copy is submitted.
     done: AtomicU64,
+    /// Whether `queue` is XeFG's alone: nothing else is sent to it between
+    /// the frame's wait and its interpolation.
+    own: bool,
 }
 static COMPUTE_PATH: OnceLock<Option<ComputePath>> = OnceLock::new();
 
@@ -364,6 +370,7 @@ fn make_compute_path(
             fence,
             value: AtomicU64::new(0),
             done: AtomicU64::new(0),
+            own: false,
         });
     }
     // QueueMode::Own: a HIGH-priority compute queue of its own, like the title's async compute.
@@ -391,6 +398,7 @@ fn make_compute_path(
                 fence,
                 value: AtomicU64::new(0),
                 done: AtomicU64::new(0),
+                own: true,
             })
         }
         _ => {
@@ -418,7 +426,9 @@ pub(crate) fn order_after(graphics: &ID3D12CommandQueue) {
     let ordered = unsafe { graphics.Signal(&path.fence, value).and_then(|()| path.queue.Wait(&path.fence, value)) };
     if let Err(error) = ordered {
         tracing::warn!(%error, "XeFG: the compute queue could not be put behind the graphics queue");
+        return;
     }
+    smooth::hold(&path.queue, &path.fence, value);
 }
 
 /// Right after Present on a compute queue: that queue signals this fence
