@@ -5336,7 +5336,72 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+    let mut uploads = std::mem::take(&mut *lock(&OBJECT_UPLOADS));
+    if object_dedup_enabled() {
+        dedup_object_uploads(&mut uploads);
+    }
+    uploads
+}
+
+/// `LARP_OBJ_DEDUP_UPLOADS=1`: within one drain, drop a full-subresource copy
+/// that a later upload of the same host texture and subresource supersedes.
+fn object_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_OBJ_DEDUP_UPLOADS").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+fn footprint_bytes(footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> u64 {
+    let f = &footprint.Footprint;
+    if f.Height == 0 || f.Width == 0 {
+        return 0;
+    }
+    u64::from(f.RowPitch) * u64::from(f.Height - 1) + u64::from(f.Width)
+}
+
+fn dedup_object_uploads(uploads: &mut Vec<ObjectUpload>) {
+    if uploads.len() < 2 {
+        return;
+    }
+    let mut seen: crate::host::FastSet<(usize, u32)> = crate::host::FastSet::default();
+    let mut removed = 0u64;
+    let mut bytes = 0u64;
+    let before: u64 = uploads.iter().map(|u| u.copies.len() as u64).sum();
+    for u in uploads.iter_mut().rev() {
+        let host = Arc::as_ptr(&u.host) as usize;
+        u.copies.retain(|(sub, footprint)| {
+            if seen.insert((host, *sub)) {
+                true
+            } else {
+                removed += 1;
+                bytes += footprint_bytes(footprint);
+                false
+            }
+        });
+    }
+    let after: u64 = uploads.iter().map(|u| u.copies.len() as u64).sum();
+    debug_assert_eq!(before.saturating_sub(after), removed);
+    if removed != 0 {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static REMOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        REMOVED.fetch_add(removed, Relaxed);
+        BYTES.fetch_add(bytes, Relaxed);
+        let calls = CALLS.fetch_add(1, Relaxed) + 1;
+        if calls % 500 == 0 {
+            let r = REMOVED.swap(0, Relaxed);
+            let b = BYTES.swap(0, Relaxed);
+            tracing::info!(
+                drains = 500,
+                copies = r,
+                mb = b as f64 / (1024.0 * 1024.0),
+                "object uploads: superseded copies dropped (LARP_OBJ_DEDUP_UPLOADS)"
+            );
+        }
+    }
 }
 
 /// An upload a drain records.
