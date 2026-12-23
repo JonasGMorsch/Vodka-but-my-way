@@ -3874,6 +3874,14 @@ pub(crate) fn try_early_heap_feed() {
     }
 }
 
+/// `LARP_OWNED_EARLY=1`: send pending buffer-object/taken uploads ahead of the
+/// next submission while no live host flight names their destination copies.
+pub(crate) fn try_early_owned_sends() {
+    if let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) {
+        host.try_early_owned_sends();
+    }
+}
+
 fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
     match value.trim() {
         "" | "default" => None,
@@ -14192,6 +14200,74 @@ impl Host {
                     "heap early idle: copies sent ahead of next submission"
                 );
             }
+        }
+    }
+
+    /// Whether no live host flight names the GPU-owned copy `shadow`.
+    fn owned_shadow_free(&self, shadow: usize) -> bool {
+        let free = |flights: &[(u64, Option<&Touch>)], _: u64| {
+            flights.iter().all(|(_, touch)| touch.is_some_and(|t| !t.names(shadow)))
+        };
+        self.flights(crate::queues::GRAPHICS, 0, free) != Some(false)
+            && self.flights(crate::queues::COMPUTE, 0, free) != Some(false)
+    }
+
+    /// `LARP_OWNED_EARLY=1`: while no live host flight names a pending owned
+    /// copy, send the conflict-free prefix of owned buffer-object/taken uploads
+    /// on the copy queue ahead of the next submission.
+    fn try_early_owned_sends(&self) {
+        let Ok(_submitted) = self.submitted.try_lock() else { return };
+        if crate::ownedslab::zeros_waiting() {
+            return;
+        }
+        let number = started() + 1;
+        let taken = crate::shadow::take_early_owned(number, |shadow| self.owned_shadow_free(shadow));
+        if taken.is_empty() {
+            return;
+        }
+        crate::poolheap::send(self);
+        self.copies_behind_uploads();
+        self.copies_behind_tiles();
+        let (mut sent_bytes, mut sent_copies) = (0u64, 0u64);
+        let copies: Vec<CopyUp<&ID3D12Resource>> = taken
+            .iter()
+            .map(|send| {
+                sent_copies += 1;
+                sent_bytes += send.len;
+                CopyUp {
+                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    to: &send.copy.buffer,
+                    from: &send.upload,
+                    offset: send.offset,
+                    at: send.dst_at,
+                    len: send.len,
+                }
+            })
+            .collect();
+        self.copy_send(number, &copies);
+        drop(copies);
+        for send in taken {
+            if send.own_buffer() {
+                retire_at(number, send.upload);
+            }
+            retire_at(number, send.copy);
+        }
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        COPIES.fetch_add(sent_copies, Ordering::Relaxed);
+        BYTES.fetch_add(sent_bytes, Ordering::Relaxed);
+        let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if calls <= 8 || calls % 256 == 0 {
+            tracing::info!(
+                number,
+                copies = sent_copies,
+                bytes = sent_bytes,
+                total_calls = calls,
+                total_copies = COPIES.load(Ordering::Relaxed),
+                total_mb = BYTES.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+                "owned early: copies sent ahead of next submission"
+            );
         }
     }
 

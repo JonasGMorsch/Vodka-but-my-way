@@ -5891,7 +5891,9 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
         return;
     }
     if matches!(why, Upload::Written) && shadow.object_direct.is_none() && shadow.readback.is_none() && copy_off_lock() {
-        return close_off_lock(&shadow, why);
+        close_off_lock(&shadow, why);
+        maybe_early_owned();
+        return;
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
@@ -5901,6 +5903,7 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
+                maybe_early_owned();
                 return;
             }
             Err(want) => {
@@ -6098,6 +6101,7 @@ fn queue(sends: &mut Sends, piece: crate::staging::Piece, shadow: Arc<Shadow>) -
     let cut = shadow.sent.cut();
     objdirect::queued(&shadow);
     sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, len, arena });
+    OWNED_EARLY_BYTES.fetch_add(len, Ordering::Relaxed);
     OWNED_WAITING.store(true, Ordering::Release);
     (data, cut)
 }
@@ -6126,6 +6130,99 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
+/// Pending owned upload bytes since the last take (normal or early), for the
+/// `LARP_OWNED_EARLY` batch threshold.
+static OWNED_EARLY_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_OWNED_EARLY=1`: send owned uploads in safe prefixes ahead of the next
+/// submission; `LARP_OWNED_EARLY_KB` sets the pending-byte batch threshold.
+fn owned_early_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_OWNED_EARLY").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+fn owned_early_threshold() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_OWNED_EARLY_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|kb| kb.saturating_mul(1024))
+            .filter(|&b| b != 0)
+            .unwrap_or(4 << 20)
+    })
+}
+
+fn maybe_early_owned() {
+    if !owned_early_enabled() || OWNED_EARLY_BYTES.load(Ordering::Relaxed) < owned_early_threshold() {
+        return;
+    }
+    crate::host::try_early_owned_sends();
+}
+
+/// The conflict-free prefix of pending owned uploads, taken for `number` with
+/// `shadow_free` asked of each destination copy's pointer. Readback copies and
+/// alias-pool placements stop the prefix; the caller sends it ahead of the next
+/// submission.
+pub(crate) fn take_early_owned(number: u64, shadow_free: impl Fn(usize) -> bool) -> Vec<OwnedSend> {
+    let snapshot: Vec<(usize, Arc<Shadow>)> = {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        sends
+            .sends
+            .iter()
+            .map(|send| (Arc::as_ptr(&send.copy) as usize, send.copy.clone()))
+            .collect()
+    };
+    let mut keep = 0usize;
+    for (ptr, shadow) in &snapshot {
+        if shadow.readback.is_some()
+            || shadow.object_direct.is_some()
+            || crate::poolheap::buffer_where(
+                shadow.start as usize,
+                shadow.len.next_multiple_of(1 << 16),
+            )
+            .is_some()
+        {
+            break;
+        }
+        if !shadow_free(*ptr) {
+            break;
+        }
+        keep += 1;
+    }
+    if keep == 0 {
+        return Vec::new();
+    }
+    let (taken, generation) = {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if sends.sends.len() < keep {
+            return Vec::new();
+        }
+        for (i, (ptr, _)) in snapshot.iter().take(keep).enumerate() {
+            if Arc::as_ptr(&sends.sends[i].copy) as usize != *ptr {
+                return Vec::new();
+            }
+        }
+        let taken: Vec<OwnedSend> = sends.sends.drain(..keep).collect();
+        for send in &taken {
+            sends.staging.taken(send.arena, number);
+            objdirect::taken(&send.copy, number);
+        }
+        let left: u64 = sends.sends.iter().map(|send| send.len).sum();
+        OWNED_EARLY_BYTES.store(left, Ordering::Relaxed);
+        OWNED_WAITING.store(!sends.sends.is_empty(), Ordering::Release);
+        let generation = sends.generation;
+        sends.generation = generation.wrapping_add(1);
+        (taken, generation)
+    };
+    OWNED_WRITERS.wait(generation);
+    taken
+}
+
 /// The uploads waiting, in the order they were made, taken by submission
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
@@ -6141,6 +6238,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         OWNED_WAITING.store(false, Ordering::Release);
         let sends = std::mem::take(&mut s.sends);
+        OWNED_EARLY_BYTES.store(0, Ordering::Relaxed);
         for send in &sends {
             s.staging.taken(send.arena, number);
             objdirect::taken(&send.copy, number);
@@ -6960,6 +7058,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                 (_, Some((sends, piece))) => owned_upload_held(sends, piece, copy.clone(), Upload::First),
                 _ => {}
             }
+            maybe_early_owned();
             if let Some(old) = old {
                 crate::host::retire(old);
             }
