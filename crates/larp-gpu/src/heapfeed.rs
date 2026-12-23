@@ -2224,6 +2224,37 @@ fn count_refused(bytes: usize) {
     }
 }
 
+/// `LARP_HEAP_EARLY_IDLE=1`: while no host submission is in the air, let an
+/// announcing thread send queued heap copies ahead of the next submission.
+fn early_idle_feed_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HEAP_EARLY_IDLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+fn early_idle_announced(bytes: usize) {
+    thread_local! {
+        static ANNOUNCED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    const EACH: usize = 256 << 10;
+    let due = ANNOUNCED.with(|since| {
+        let next = since.get().saturating_add(bytes);
+        if next >= EACH {
+            since.set(0);
+            true
+        } else {
+            since.set(next);
+            false
+        }
+    });
+    if due {
+        crate::host::try_early_heap_feed();
+    }
+}
+
 /// [`written`] through this thread's shard, the heap made (`[start, stop)`
 /// already loaded from `RANGE` by [`written`], `stop != 0`):
 /// false when the shards are off (the caller goes the feed's way).
@@ -2261,8 +2292,12 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     // allocation nor the pending writer array and retry loop.
     if split.is_none() && to - from <= limit && held.snapshot(index, start, from, to - from, event) {
         publish_queued();
+        drop(held);
     } else {
         count_refused(refused + stage_pieces(held, index, start, pieces, event, limit));
+    }
+    if early_idle_feed_enabled() {
+        early_idle_announced(to - from);
     }
     true
 }
@@ -4148,9 +4183,28 @@ fn take_queued_pieces<T>(
     }
 }
 
+fn retire_upload(retire_at: Option<u64>, buffer: ID3D12Resource) {
+    if let Some(tag) = retire_at {
+        crate::host::retire_at(tag, buffer);
+    } else {
+        crate::host::retire(buffer);
+    }
+}
+
 /// Sends the queued heap bytes ahead of submission `number`. Staging cuts
 /// remain alive until that submission finishes on its own queue.
 pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+    send_with(number, None, send);
+}
+
+/// Sends queued heap bytes ahead of submission `number` while no submission is
+/// in progress: self-owned upload buffers are retired against `number` instead
+/// of the current (finished) submission.
+pub(crate) fn send_early(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+    send_with(number, Some(number), send);
+}
+
+fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -4384,12 +4438,12 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {
         if q.arena.is_none() && q.pieces > 0 && let Upload::Direct { buffer, .. } = q.source {
-            crate::host::retire(buffer);
+            retire_upload(retire_at, buffer);
         }
     }
     for chunk in chunks.drain(..) {
         if chunk.arena.is_none() {
-            crate::host::retire(chunk.buffer);
+            retire_upload(retire_at, chunk.buffer);
         }
     }
     drop(retire_prof);

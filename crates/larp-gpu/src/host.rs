@@ -2637,6 +2637,22 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
+/// [`retire`] tagged with a specific future submission number (for copies sent
+/// ahead of that submission, e.g. idle fed-heap feeds).
+pub(crate) fn retire_at<T: 'static>(number: u64, object: T) {
+    let Some(object) = sweepfree::capture(object) else { return };
+    if number > finished() {
+        RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+        RETIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((number, Retired(Box::new(object))));
+        return;
+    }
+    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+    drop_retired([Retired(Box::new(object))]);
+}
+
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     sweepfree::bury(finished);
@@ -3848,6 +3864,14 @@ pub(crate) fn offline_host() -> Result<&'static Host, &'static str> {
 /// The host GPU, created on first use. Optional hooks can probe this.
 pub(crate) fn host() -> Option<&'static Host> {
     host_for(HostUse::Gameplay).ok()
+}
+
+/// `LARP_HEAP_EARLY_IDLE=1`: while no host submission is in the air, let an
+/// announcing thread send queued fed-heap copies ahead of the next submission.
+pub(crate) fn try_early_heap_feed() {
+    if let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) {
+        host.try_early_heap_feed();
+    }
 }
 
 fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
@@ -14126,6 +14150,49 @@ impl Host {
             held.push(send.copy);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// `LARP_HEAP_EARLY_IDLE=1`: while no host submission is in the air,
+    /// drain queued fed-heap copies to the copy queue ahead of the next
+    /// submission. The next submission's copy-fence signal covers them and its
+    /// graphics/compute wait orders behind them; no submission number is in
+    /// progress, so the next number tags retirement of upload buffers.
+    fn try_early_heap_feed(&self) {
+        if started() > finished() {
+            return;
+        }
+        let host = self;
+        let Ok(_submitted) = host.submitted.try_lock() else { return };
+        if started() > finished() || !crate::heapfeed::queued() {
+            return;
+        }
+        let number = started() + 1;
+        let (mut sent_copies, mut sent_bytes) = (0u64, 0u64);
+        crate::heapfeed::send_early(number, |copies| {
+            sent_copies = copies.len() as u64;
+            sent_bytes = copies.iter().map(|copy| copy.len).sum();
+            host.copies_behind_uploads();
+            host.copy_send(number, copies);
+        });
+        if sent_copies != 0 {
+            static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            COPIES.fetch_add(sent_copies, Ordering::Relaxed);
+            BYTES.fetch_add(sent_bytes, Ordering::Relaxed);
+            let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if calls <= 8 || calls % 256 == 0 {
+                tracing::info!(
+                    number,
+                    copies = sent_copies,
+                    bytes = sent_bytes,
+                    total_calls = calls,
+                    total_copies = COPIES.load(Ordering::Relaxed),
+                    total_mb = BYTES.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+                    "heap early idle: copies sent ahead of next submission"
+                );
+            }
+        }
     }
 
     /// Drain before recording queue dependencies. When an earlier drain
