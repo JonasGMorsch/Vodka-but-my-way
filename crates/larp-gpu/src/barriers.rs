@@ -2182,6 +2182,49 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     });
 }
 
+/// With `LARP_CARD_TIMES`: the barrier calls recorded, by what they wait for
+/// and what they hold back.
+pub(crate) mod tally {
+    use super::{Global, Texture};
+
+    type Key = ([u32; 2], [u32; 2], bool);
+    static CALLS: std::sync::Mutex<Option<std::collections::HashMap<Key, (u64, u64)>>> = std::sync::Mutex::new(None);
+
+    pub(super) fn add(globals: &[Global], textures: &[Texture]) {
+        let (mut sync, mut access) = ([0; 2], [0; 2]);
+        let each = globals.iter().map(|g| (g.sync, g.access)).chain(textures.iter().map(|t| (t.sync, t.access)));
+        for (s, a) in each {
+            for i in 0..2 {
+                sync[i] |= s[i];
+                access[i] |= a[i];
+            }
+        }
+        let key = (sync, access, !globals.is_empty());
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let sum = calls.get_or_insert_with(Default::default).entry(key).or_default();
+        sum.0 += 1;
+        sum.1 += textures.len() as u64;
+    }
+
+    pub(crate) fn report(frames: f64) {
+        let Some(calls) = CALLS.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let mut calls: Vec<_> = calls.into_iter().collect();
+        calls.sort_by_key(|(_, n)| std::cmp::Reverse(n.0));
+        let total: u64 = calls.iter().map(|(_, n)| n.0).sum();
+        let text: Vec<String> = calls
+            .iter()
+            .take(30)
+            .map(|((s, a, global), (n, textures))| {
+                format!(
+                    "{:.1} sync {:#x}>{:#x} access {:#x}>{:#x}{} ({:.1} textures)",
+                    *n as f64 / frames, s[0], s[1], a[0], a[1], if *global { " global" } else { "" }, *textures as f64 / frames
+                )
+            })
+            .collect();
+        tracing::info!("barrier calls recorded, per frame: {:.1} in {} kinds; the most: {}", total as f64 / frames, calls.len(), text.join("; "));
+    }
+}
+
 /// D3D12 Enhanced Barriers, "Barrier Ordering": group indices are part of
 /// queue order. Keep a texture prefix *before* a subsequent global, even
 /// when both calls can share one Barrier. Compact each texture run alone.
@@ -2213,6 +2256,9 @@ fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit:
     if !after.is_empty() {
         groups[count] = texture_group(&after);
         count += 1;
+    }
+    if crate::cardzones::times() {
+        tally::add(globals, textures);
     }
     // Global and Texture have the native layouts. Both runs live through emit.
     emit(&groups[..count]);

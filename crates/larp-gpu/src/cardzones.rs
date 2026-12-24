@@ -961,6 +961,15 @@ pub(crate) fn report() {
             }
         }
     }
+    // The same by class, whose tail the heaviest forty do not show.
+    let mut classes: std::collections::BTreeMap<&str, (f64, f64)> = Default::default();
+    for (ms, n, _, name) in &all {
+        let class = if name.starts_with(BETWEEN) { continue } else { name.split([' ', ':']).next().unwrap_or("") };
+        let sum = classes.entry(class).or_default();
+        *sum = (sum.0 + ms, sum.1 + n);
+    }
+    let classes: Vec<String> = classes.iter().map(|(c, (ms, n))| format!("{c} {ms:.2} ms in {n:.0} stretches")).collect();
+    tracing::info!("the card's time by class, per frame: {}", classes.join("; "));
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
@@ -981,6 +990,7 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    crate::barriers::tally::report(frames);
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);

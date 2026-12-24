@@ -320,7 +320,7 @@ struct File {
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
         Self {
-            generation: inflate_cache::Generation::new(),
+            generation: inflate_cache::Generation::new(id.as_ref().map(store::FileId::parts)),
             length: file.metadata().ok().map(|m| m.len()),
             file,
             slots: OnceLock::new(),

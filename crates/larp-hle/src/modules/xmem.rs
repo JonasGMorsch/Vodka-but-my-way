@@ -215,6 +215,43 @@ fn allocate_with_cushion(
     result
 }
 
+/// `LARP_LARGE_TITLE_HEAPS=1`: a heap the title asks for in 2 MiB pages,
+/// commits whole and never protects or gives back (its general heap and the
+/// two like it, 2.4 GB) in 2 MiB pages, as the console has it: its own code
+/// then misses the processor's address cache far less often. Windows can not
+/// say which of such pages were written, so the layer copies whole what the
+/// card reads there.
+fn large_heap(size: usize, kind: u32, flags: u64, protect: u32) -> Option<*mut c_void> {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_LARGE_TITLE_HEAPS").is_ok_and(|v| v == "1") && larp_loader::lock_pages_allowed()
+    });
+    const GPU_COHERENT: u32 = 0x2_0000;
+    if size < 64 * MIB
+        || !size.is_multiple_of(2 * MIB)
+        || kind & (PAGES_64K | MEM_COMMIT) != PAGES_2M | MEM_COMMIT
+        || protect & GPU_COHERENT == 0
+        || protect & HOST_PROTECTION != PAGE_READWRITE
+        || !*ON
+    {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let kind = MEM_RESERVE | MEM_COMMIT | windows_sys::Win32::System::Memory::MEM_LARGE_PAGES;
+    let at = host_alloc(std::ptr::null_mut(), size, kind, PAGE_READWRITE, flags, 2 * MIB);
+    let (ms, mb) = (started.elapsed().as_millis() as u64, size / MIB);
+    match at {
+        Ok(at) => {
+            tracing::info!(mb, ms, at = format_args!("{at:p}"), "large title heap: in 2 MiB pages");
+            larp_gpu::large_heap_made(at as usize, size);
+            Some(at)
+        }
+        Err(error) => {
+            tracing::warn!(mb, ms, error, "large title heap: no 2 MiB pages; 4 KiB pages instead");
+            None
+        }
+    }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -267,9 +304,19 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    let at = match allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
-        host_alloc(base, size, kind, protect, flags, alignment)
-    }) {
+    let large = if constrained && !on_demand && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        large_heap(size, asked_kind, flags, asked_protect)
+    } else {
+        None
+    };
+    let at = match large.map_or_else(
+        || {
+            allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
+                host_alloc(base, size, kind, protect, flags, alignment)
+            })
+        },
+        Ok,
+    ) {
         Ok(at) => at,
         Err(error) => {
             tracing::warn!(

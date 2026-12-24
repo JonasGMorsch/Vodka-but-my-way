@@ -8,6 +8,7 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
+mod again;
 pub mod apu;
 pub mod audio;
 pub mod d3d12x;
@@ -36,6 +37,7 @@ pub mod xpackage;
 pub mod xstore;
 pub mod xsystem;
 pub mod xuser;
+mod xma_cache;
 
 use crate::HleModule;
 

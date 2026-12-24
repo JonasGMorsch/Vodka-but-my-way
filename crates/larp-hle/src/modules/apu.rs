@@ -12,7 +12,7 @@ use std::alloc::Layout;
 use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
@@ -204,6 +204,8 @@ struct Shared {
     event: usize,
     options: u32,
     streams: Vec<Mutex<Option<Decoder>>>,
+    /// Per stream: all its packets since it was reset ([`super::again`]).
+    chains: Vec<AtomicU64>,
     spare: Mutex<Vec<Decoder>>,
     /// Commands queued and not yet run: disconnecting waits for them.
     in_flight: AtomicU32,
@@ -308,6 +310,9 @@ fn run(job: Job) {
 fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) -> ApuResult {
     let mut result = before;
     let mut decoder = shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(command, Command::Activate { .. } | Command::Reset) {
+        shared.chains[stream].store(0, Ordering::Relaxed);
+    }
     match command {
         Command::Activate { channels } => {
             tracing::trace!(stream, channels, "Opus stream: activated");
@@ -352,7 +357,16 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
         Command::Notify => {}
         Command::Process(command) => {
             PCM.with_borrow_mut(|pcm| match decoder.as_mut() {
-                Some(d) => process(d, shared.options, &command, pcm, &mut result),
+                Some(d) => {
+                    if super::again::on() && !command.input.is_null() {
+                        // SAFETY: as `process`: the title's packet in its connection memory.
+                        let packet = unsafe { std::slice::from_raw_parts(command.input, command.input_length as usize) };
+                        let key = super::again::key(shared.chains[stream].load(Ordering::Relaxed), packet);
+                        shared.chains[stream].store(key, Ordering::Relaxed);
+                        super::again::note(super::again::OPUS, key, command.output_length as usize);
+                    }
+                    process(d, shared.options, &command, pcm, &mut result)
+                }
                 None => {
                     odd("Opus stream: packet for a stream not active", stream, format_args!(""));
                     result.error = INVALID_STREAM;
@@ -425,6 +439,7 @@ pub extern "system" fn XApuConnect(
             event: event as usize,
             options: input.options,
             streams: (0..streams).map(|_| Mutex::new(None)).collect(),
+            chains: (0..streams).map(|_| AtomicU64::new(0)).collect(),
             spare: Mutex::new(Vec::with_capacity(streams * 2)),
             in_flight: AtomicU32::new(0),
             owed: AtomicU32::new(0),

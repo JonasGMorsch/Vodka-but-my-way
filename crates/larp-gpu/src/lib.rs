@@ -159,6 +159,7 @@ mod vendor;
 pub use vendor::{TranslationFixture, TranslationProfile, runs_under_wine, stand_in_for};
 mod vmcalls;
 mod watch;
+pub use watch::large_heap_made;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]

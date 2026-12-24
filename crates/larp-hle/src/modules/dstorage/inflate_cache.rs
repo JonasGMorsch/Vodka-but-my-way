@@ -32,19 +32,39 @@ struct Key {
 }
 
 /// One open file. Queued reads keep it alive, so once it drops no request
-/// can use or insert a cache key with this generation again.
+/// can use or insert a cache key with this generation again, unless the same
+/// file, unchanged, is opened again ([`Generation::kept`]).
 pub(super) struct Generation {
     id: u64,
     touched: AtomicU16,
+    /// Its blocks outlive the close: the same file opened again has the same
+    /// `id`. They leave the cache by age or memory pressure.
+    kept: bool,
 }
 
 impl Generation {
-    pub(super) fn new() -> Self {
+    /// `file`: its path, size and time of last change, where they are known
+    /// (what the store on disk knows it by as well). The title closes and
+    /// reopens files; their blocks need not be unzipped again for that.
+    /// `LARP_INFLATE_KEEP_CLOSED=0` drops them at the close, as before.
+    pub(super) fn new(file: Option<(&str, u64, u64)>) -> Self {
         static NEXT_OPEN: AtomicU64 = AtomicU64::new(1);
-        Self {
-            id: NEXT_OPEN.fetch_add(1, Relaxed),
-            touched: AtomicU16::new(0),
-        }
+        static KEEP: OnceLock<bool> = OnceLock::new();
+        static KNOWN: Mutex<Option<HashMap<(Box<str>, u64, u64), u64>>> = Mutex::new(None);
+        let next = || NEXT_OPEN.fetch_add(1, Relaxed);
+        let file = file.filter(|_| {
+            *KEEP.get_or_init(|| std::env::var("LARP_INFLATE_KEEP_CLOSED").as_deref().map(str::trim) != Ok("0"))
+        });
+        let id = match file {
+            Some((path, size, time)) => *KNOWN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_default()
+                .entry((path.into(), size, time))
+                .or_insert_with(next),
+            None => next(),
+        };
+        Self { id, touched: AtomicU16::new(0), kept: file.is_some() }
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -64,7 +84,7 @@ impl Drop for Generation {
         // The last file reference follows all worker accesses. No cache
         // initialization or locking for files without a cacheable miss.
         let mask = *self.touched.get_mut();
-        if mask == 0 {
+        if mask == 0 || self.kept {
             return;
         }
         if !super::SCHEDULER
@@ -374,10 +394,11 @@ fn budget_mb(ram: Option<u64>) -> usize {
         // Streaming repeats many decoded zlib blocks across camera changes;
         // a 2 GiB working set on large-RAM hosts lifts reuse from ~18% at
         // 768 MiB to ~29% (measured on the fast-drive route) without
-        // competing with the title's memory. On 48 GiB+ hosts a 4 GiB set
-        // keeps the working set across longer camera revisits; resources
-        // shed it under memory pressure (`release_decoded`).
-        Some(48..) => 4096,
+        // competing with the title's memory. On 48 GiB+ hosts a 12 GiB set
+        // holds what a whole drive through the city unzips, so that blocks
+        // are not evicted and unzipped again; resources shed it under
+        // memory pressure (`release_decoded`).
+        Some(48..) => 12288,
         Some(24..) => 512,
         Some(15..) => 192,
         _ => 0,
@@ -442,7 +463,29 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
     &shards()[shard_index(key)]
 }
 
-fn count(hit: bool, size: usize, memory: bool) {
+/// Misses of blocks asked for before (`LARP_INFLATE_STATS=1`): their number and
+/// bytes where the same open file had them (dropped since), and where only an
+/// earlier opening of a file had the same place (as good as surely the same block).
+fn count_again(key: &Key) -> [(u64, u64); 2] {
+    static SEEN: Mutex<Option<std::collections::HashSet<Key>>> = Mutex::new(None);
+    static AGAIN: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+    let anywhere = match key.source {
+        // Generations count up from 0: no file has the last.
+        Source::File { offset, bytes, .. } => Key { source: Source::File { generation: u64::MAX, offset, bytes }, ..*key },
+        Source::Memory(_) => *key,
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_default();
+    let (here, before) = (!seen.insert(*key), !seen.insert(anywhere));
+    if here || before {
+        let [n, bytes] = &AGAIN[usize::from(!here)];
+        n.fetch_add(1, Relaxed);
+        bytes.fetch_add(u64::from(key.size), Relaxed);
+    }
+    AGAIN.each_ref().map(|[n, bytes]| (n.load(Relaxed), bytes.load(Relaxed) >> 20))
+}
+
+fn count(hit: bool, key: &Key, memory: bool) {
     static REPORT: OnceLock<bool> = OnceLock::new();
     if !*REPORT.get_or_init(|| std::env::var("LARP_INFLATE_STATS").as_deref() == Ok("1")) {
         return;
@@ -451,14 +494,22 @@ fn count(hit: bool, size: usize, memory: bool) {
     static MEMORY: AtomicU64 = AtomicU64::new(0);
     static HITS: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
+    let mut again = None;
     if hit {
         HITS.fetch_add(1, Relaxed);
-        BYTES.fetch_add(size as u64, Relaxed);
+        BYTES.fetch_add(u64::from(key.size), Relaxed);
+    } else {
+        again = Some(count_again(key));
     }
     if memory {
         MEMORY.fetch_add(1, Relaxed);
     }
     let requests = REQUESTS.fetch_add(1, Relaxed) + 1;
+    if let Some([dropped, reopened]) = again
+        && requests % 1024 < 8
+    {
+        tracing::info!(requests, ?dropped, ?reopened, "dstorage: unzipped again (blocks, MB)");
+    }
     if requests % 1024 == 0 {
         tracing::info!(
             requests,
@@ -546,7 +597,7 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
     let index = shard_index(&key);
     let bucket = &shards()[index];
     let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
-    count(hit.is_some(), size as usize, memory);
+    count(hit.is_some(), &key, memory);
     match hit {
         Some(data) => Lookup::Hit(data),
         None => {
@@ -937,9 +988,10 @@ pub(super) mod tests {
         let cacheable = expected.is_ok() && missing == 0 && first_read.is_none();
         let out = compare(request, key, expected, cacheable);
         drop(file);
+        // A known file's block outlives the close, and only a good one is there.
         let bucket = shard(&key).lock().unwrap();
-        assert!(!bucket.data.contains_key(&key));
-        assert!(!bucket.order.contains(&key));
+        assert_eq!(bucket.data.contains_key(&key), cacheable);
+        assert_eq!(bucket.order.contains(&key), cacheable);
         drop(bucket);
         if first_read.is_some() {
             std::fs::remove_file(alternate).unwrap();
@@ -1621,7 +1673,7 @@ pub(super) mod tests {
         }
         // Drive the worker by hand so it cannot race the assertions.
         let scheduler = SCHEDULER.get_or_init(queue_tests::idle_scheduler);
-        let file = Generation::new();
+        let file = Generation::new(None);
         let mut blocks = [0, 4096].map(|offset| {
             let key = Key {
                 source: Source::File { generation: file.id, offset, bytes: 4 },
@@ -1637,7 +1689,7 @@ pub(super) mod tests {
         let id = file.id;
         drop(file);
 
-        let other = Generation::new();
+        let other = Generation::new(None);
         let k = key(other.id);
         other.remember(shard_index(&k));
         let idle = Miss::remember(k, MIB, vec![2; 8]);
@@ -1659,8 +1711,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_reopened_file_finds_its_blocks_and_a_changed_one_does_not() {
+        let known = |size, time| Generation::new(Some(("test:\\reopened.rpf", size, time)));
+        let file = known(100, 7);
+        let k = key(file.id);
+        file.remember(shard_index(&k));
+        let block = Miss::remember(k, MIB, vec![4; 8]);
+        drop(file);
+        let again = known(100, 7);
+        let kept = shard(&k).lock().unwrap().get(&key(again.id)).unwrap();
+        assert!(Arc::ptr_eq(&kept, &block));
+        // Another time, another size, or a file not known: none of its blocks.
+        for other in [known(100, 8), known(101, 7), Generation::new(None)] {
+            assert_ne!(other.id, again.id);
+        }
+    }
+
+    #[test]
     fn workers_remember_all_shards_for_the_same_file() {
-        let file = Generation::new();
+        let file = Generation::new(None);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for i in (0..SHARDS).step_by(2) {
@@ -1744,7 +1813,7 @@ pub(super) mod tests {
             return;
         }
 
-        let file = Generation::new();
+        let file = Generation::new(None);
         let block = key(file.id);
         let other = Key { size: 7, ..block };
         let bucket = shard(&block);

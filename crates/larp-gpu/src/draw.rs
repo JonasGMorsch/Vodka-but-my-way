@@ -5683,7 +5683,8 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 
 /// Cache-line-padded per-thread counter shards so concurrent `larp-list-*`
 /// worker threads never ping-pong a shared cache line on every draw/dispatch.
-const DRAW_COUNTER_SHARDS: usize = 16;
+/// More than there are threads that draw: each then has its own ([`count_one`]).
+const DRAW_COUNTER_SHARDS: usize = 64;
 
 #[repr(align(128))]
 struct DrawCounterShard {
@@ -5728,14 +5729,23 @@ fn my_counter_shard() -> &'static DrawCounterShard {
     &DRAW_COUNTERS[idx]
 }
 
+/// One more on a counter only this thread adds to. Not a locked add: that
+/// waits for every write before it to leave the processor, 1.1 ms a frame
+/// for the draws alone (12/23). Were two threads to share the shard, they
+/// could lose a count, which no reader minds.
+#[inline]
+fn count_one(counter: &AtomicU64) {
+    counter.store(counter.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+}
+
 #[inline]
 fn inc_drawn() {
-    my_counter_shard().drawn.fetch_add(1, Ordering::Relaxed);
+    count_one(&my_counter_shard().drawn);
 }
 
 #[inline]
 fn inc_dispatched() {
-    my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
+    count_one(&my_counter_shard().dispatched);
 }
 
 /// Draws run on the host so far.

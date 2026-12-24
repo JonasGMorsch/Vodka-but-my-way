@@ -371,6 +371,39 @@ fn keep_copy(number: u64, (lease, list): Small, zeros: Vec<(ID3D12Resource, u64)
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SLAB_ZEROS_UNWAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How the graphics queue's waits for the copy queue went
+/// ([`Host::copies_awaited`]).
+mod copywait {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The copies were done already; done within the time waited here; not
+    /// done, so a wait went into the queue; not waited for, as they stand
+    /// behind tile mappings.
+    pub(super) const DONE: usize = 0;
+    pub(super) const AWAITED: usize = 1;
+    pub(super) const LEFT: usize = 2;
+    pub(super) const TILES: usize = 3;
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    /// `LARP_COPY_WAIT_SPIN_US`, 0 (off) by default.
+    pub(super) fn most() -> u64 {
+        static MOST: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+            std::env::var("LARP_COPY_WAIT_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2000)
+        });
+        *MOST
+    }
+
+    pub(super) fn note(which: usize, us: u64) {
+        COUNTS[which].fetch_add(1, Relaxed);
+        COUNTS[4].fetch_add(us, Relaxed);
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        if (CALLS.fetch_add(1, Relaxed) + 1).is_multiple_of(4096) {
+            let [done, awaited, left, tiles, us] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+            tracing::info!(done, awaited, left, tiles, us, "graphics queue's waits for the copy queue, of the last 4096");
+        }
+    }
+}
+
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -15108,6 +15141,10 @@ impl Host {
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+            copywait::note(copywait::DONE, 0);
+            return;
+        }
+        if self.copies_awaited(queue, value) {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -15117,6 +15154,38 @@ impl Host {
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+    }
+
+    /// Whether the copy queue got to `value` within `LARP_COPY_WAIT_SPIN_US`
+    /// microseconds, waited for here so that the host queue needs no wait of
+    /// its own. The graphics queue is usually some milliseconds behind what
+    /// it is sent, and a wait in it costs the card a tenth of a millisecond of
+    /// idle time even where the copy is long done when it gets there. Not
+    /// where the copy queue itself waits for tile mappings on the graphics
+    /// queue: those come after everything sent to it.
+    fn copies_awaited(&self, queue: usize, value: u64) -> bool {
+        let most = copywait::most();
+        if queue != crate::queues::GRAPHICS || (most == 0 && !crate::cardzones::times()) {
+            return false;
+        }
+        // SAFETY: a plain query.
+        if unsafe { self.tiles_fence.GetCompletedValue() } < self.tiles_waited.load(Ordering::Relaxed) {
+            copywait::note(copywait::TILES, 0);
+            return false;
+        }
+        let began = std::time::Instant::now();
+        while (began.elapsed().as_micros() as u64) < most {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            // SAFETY: a plain query.
+            if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+                copywait::note(copywait::AWAITED, began.elapsed().as_micros() as u64);
+                return true;
+            }
+        }
+        copywait::note(copywait::LEFT, most);
+        false
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:

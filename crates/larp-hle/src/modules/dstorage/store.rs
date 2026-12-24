@@ -1543,6 +1543,11 @@ impl FileId {
         self.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
     }
 
+    /// Path (in lower case), size and time of last change.
+    pub(super) fn parts(&self) -> (&str, u64, u64) {
+        (&self.path, self.size, self.time)
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -2194,10 +2199,12 @@ mod tests {
         }
         flush(&mut files);
         assert_eq!(store.pending.load(Relaxed), 0);
-        // Reopening changes the RAM generation but preserves the disk key.
+        // As after a restart: nothing in RAM, the disk key the same. (Opened
+        // again in one run, the file would find its blocks in RAM.)
         drop(files);
         let mut files = load(store, &dir.0).unwrap();
-        let second = open();
+        let mut second = open();
+        second.state.generation = inflate_cache::Generation::new(None);
         req.source = std::ptr::from_ref(&second).cast();
         req.intermediate_size = u32::MAX;
         inflate_cache::tests::LIMIT.set(Some(1 << 20));

@@ -573,6 +573,34 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     calls::covering(&ahead.ranges, ranges);
 }
 
+/// The title's heaps in 2 MiB pages (`LARP_LARGE_TITLE_HEAPS`), which Windows
+/// does not watch: starts and ends.
+static LARGE_HEAPS: [[std::sync::atomic::AtomicUsize; 2]; 8] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 2] }; 8];
+
+/// Notes a heap of the title's in memory Windows can not watch.
+pub fn large_heap_made(at: usize, len: usize) {
+    for slot in &LARGE_HEAPS {
+        if slot[0].compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            slot[1].store(at + len, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn never_watched(at: usize) -> bool {
+    for slot in &LARGE_HEAPS {
+        let start = slot[0].load(Ordering::Acquire);
+        if start == 0 {
+            return false;
+        }
+        if at >= start && at < slot[1].load(Ordering::Acquire) {
+            return true;
+        }
+    }
+    false
+}
+
 // Physical views fall back to guarded reads. Filter them before allocating
 // page intervals, retaining duplicates for the batch and retry logic.
 fn watchable_pages(
@@ -595,7 +623,7 @@ fn watchable_pages(
 }
 
 fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
-    let mut pieces = watchable_pages(ranges, known_view);
+    let mut pieces = watchable_pages(ranges, |at| known_view(at) || never_watched(at));
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
     }

@@ -1,0 +1,815 @@
+//! Small rewrites of hot spots in the title's code, one bit each in
+//! `LARP_TITLE_CUTS` (all by default, 0 = off; hex with `0x`):
+//!
+//! - `0x01` `31e30`, the frame memory every render job allocates from: one
+//!   shared word, moved with a CAS. The title works out the least common
+//!   multiple of alignment and stride with a loop of 64-bit divisions, reads
+//!   the word (shared), divides again, then swaps it (a second trip for the
+//!   same line). Here: no division for powers of two, and the first read
+//!   already takes the line for writing. Same results; what does not fit the
+//!   quick way (heap full included) runs the title's own code.
+//! - `0x02` `4d9edf0`, marks an asset as used this frame: no locked write
+//!   when the mark is there already.
+//! - `0x04` `4f2ad75`, the same for a draw's visible bit.
+//! - `0x08` `4e530b0`, world cell of a packed position: the title writes two
+//!   16-bit halves and reads them back as one word, which stalls on every
+//!   call. Here it stays in registers.
+//! - `0x10` `227a517`, `0x20` `4f2ac90`: loops over arrays of object pointers
+//!   ask for the lines of objects further on. A hint only; no pointer is
+//!   followed before the title does. (The same in the job loop `4eeaa14`,
+//!   once `0x40`, cost more than it saved: 1.1 to 1.6 ms a frame.)
+//! - `0x80` `4e51f40`, reads an asset's mark: without its frame and call.
+//! - `0x100` `4e54033` and `4e53ad0`, the job graph's counters (4352 of 7
+//!   bits, as planes of bits) one up and one down for the bits set in a
+//!   row: 32 bytes at a time in place of 16, and where the row is empty the
+//!   planes are only read.
+//! - `0x200` `4eea9a0`, the loop in which up to 13 threads run the frame's
+//!   list of jobs: takes several from the shared counter at once, fewer
+//!   towards the end so that no thread is left waiting for one with many,
+//!   and asks for the lines of its own next jobs meanwhile.
+//!
+//! Found by processor counters on the fast drive (12/23): these are where
+//! the title's own threads wait most for memory. What each saves in the
+//! game: `victory-cache/scripts/func_compare.py` on two sampled runs.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use super::verify_image_spans;
+
+const ALLOC: u32 = 0x01;
+const MARK: u32 = 0x02;
+const VISIBLE: u32 = 0x04;
+const CELL: u32 = 0x08;
+const AHEAD_CELLS: u32 = 0x10;
+const AHEAD_DRAWS: u32 = 0x20;
+const MARKED: u32 = 0x80;
+const COUNTERS: u32 = 0x100;
+const JOBS: u32 = 0x200;
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_AS_WAS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn at(rva: usize) -> usize {
+    BASE.load(Ordering::Relaxed) + rva
+}
+
+// 31e30 ---------------------------------------------------------------------
+
+const ALIGNMENTS: usize = 0x062085c0;
+const HEAP_BASES: usize = 0x077ae310;
+const HEAP_OFFSETS: usize = 0x077ae2a0;
+const HEAP_ORIGINS: usize = 0x077ae1d0;
+const HEAP_WORDS: usize = 0x077ae340;
+
+type Alloc = unsafe extern "win64" fn(u64, u8, u32, u64, u32) -> u64;
+
+/// Reads `word` and takes its line for writing, as the CAS after it needs.
+#[inline(always)]
+unsafe fn read_to_write(word: *mut u64) -> u64 {
+    let mut value = 0u64;
+    // SAFETY: the caller's aligned, writable word; adding 0 changes nothing.
+    // (An atomic `fetch_add(0)` is compiled to a fence and a plain load.)
+    unsafe {
+        std::arch::asm!("lock xadd qword ptr [{0}], {1}", in(reg) word, inout(reg) value, options(nostack));
+    }
+    value
+}
+
+/// Where a block of `size` goes in a heap whose free part is `low..high`
+/// (the halves of `word`), counted from the heap's start, and the word after
+/// it. None: not the quick way.
+#[inline(always)]
+fn room(word: u64, size: u32, top: bool, base: u64, lcm_mask: u64) -> Option<(u32, u64)> {
+    let (low, high) = (word as u32, (word >> 32) as u32);
+    if low > i32::MAX as u32 {
+        return None;
+    }
+    if top {
+        let from = high.wrapping_sub(size) & !0x7f;
+        let start = from.wrapping_sub((base.wrapping_add(from.into()) & lcm_mask) as u32);
+        (low as i32 <= start as i32).then_some((start, u64::from(start) << 32 | u64::from(low)))
+    } else {
+        let past = base.wrapping_add(low.into()) & lcm_mask;
+        let start = if past == 0 { u64::from(low) } else { u64::from(low) + lcm_mask + 1 - past } as u32;
+        let end = start.wrapping_add(size);
+        if end > i32::MAX as u32 || end as i32 > high as i32 {
+            return None;
+        }
+        Some((start, word & 0xffff_ffff_0000_0000 | u64::from(end)))
+    }
+}
+
+unsafe extern "win64" fn alloc(size: u64, top: u8, alignment: u32, stride: u64, heap: u32) -> u64 {
+    // SAFETY: the title's own tables, as its code reads them; `word` is an
+    // aligned word only ever changed by CAS.
+    unsafe {
+        let align = *(at(ALIGNMENTS) as *const u64).add(alignment as usize);
+        // Powers of two (0 would not be one): their least common multiple is the larger.
+        if align.is_power_of_two() && stride.is_power_of_two() {
+            let h = heap as usize;
+            let start = *(at(HEAP_BASES) as *const u64).add(h);
+            let base = u64::from(*(at(HEAP_OFFSETS) as *const u32).add(h))
+                .wrapping_add(start)
+                .wrapping_sub(*(at(HEAP_ORIGINS) as *const u64).add(3 * h));
+            let mask = align.max(stride) - 1;
+            let word = (at(HEAP_WORDS) as *mut u64).add(h);
+            let mut old = read_to_write(word);
+            while let Some((from, new)) = room(old, size as u32, top != 0, base, mask) {
+                match AtomicU64::from_ptr(word).compare_exchange(old, new, Ordering::SeqCst, Ordering::Relaxed) {
+                    Ok(_) => return start.wrapping_add(from.into()),
+                    Err(now) => old = now,
+                }
+            }
+        }
+        let title: Alloc = std::mem::transmute(ALLOC_AS_WAS.load(Ordering::Relaxed));
+        title(size, top, alignment, stride, heap)
+    }
+}
+
+// 4d9edf0 and 4e51f40 -------------------------------------------------------
+
+/// Asset handle → (pool's offset, word, bit), with the title's arithmetic.
+#[inline(always)]
+fn mark_at(handle: u32) -> (usize, usize, u32) {
+    let p = u64::from(handle) * 0x1049_49cd;
+    let bit = (p >> 37) as u32;
+    let pool = handle.wrapping_sub(bit.wrapping_mul(0x1f7));
+    (pool as usize * 160, (p >> 42) as usize, bit & 31)
+}
+
+unsafe extern "win64" fn mark(pools: *const u8, handle: u32) {
+    let handle = handle & 0x0fff_ffff;
+    // SAFETY: as the title's code: `pools` and what it points to are its.
+    unsafe {
+        let (word, bit) = if handle == 0x0fff_ffff {
+            (pools.add(0x7678).cast::<*mut u8>().read().add(0x104948).cast::<u32>(), 0x4000)
+        } else {
+            let (pool, word, bit) = mark_at(handle);
+            (pools.add(pool + 0x58).cast::<*mut u32>().read().add(word), 1 << bit)
+        };
+        let word = AtomicU32::from_ptr(word);
+        if word.load(Ordering::Relaxed) & bit == 0 {
+            word.fetch_or(bit, Ordering::SeqCst);
+        }
+    }
+}
+
+const POOLS: usize = 0x0764_b240;
+
+unsafe extern "win64" fn marked(handle: u32) -> bool {
+    let handle = handle & 0x0fff_ffff;
+    // SAFETY: as `mark`.
+    unsafe {
+        let pools = (at(POOLS) as *const *const u8).read_volatile();
+        if handle == 0x0fff_ffff {
+            let word = pools.add(0x7688).cast::<*const u8>().read().add(0x104948).cast::<u32>();
+            return word.read_volatile() & 0x4000 != 0;
+        }
+        let (pool, word, bit) = mark_at(handle);
+        pools.add(pool + 0x68).cast::<*const u32>().read().add(word).read_volatile() >> bit & 1 != 0
+    }
+}
+
+// 4e530b0 -------------------------------------------------------------------
+
+const CENTRE: usize = 0x0a14_bfe0;
+const CELLS: usize = 0x0a04_ec30;
+
+unsafe extern "win64" fn cell(packed: u32) -> u64 {
+    if packed & 1 == 0 {
+        return 0;
+    }
+    // SAFETY: the title's word.
+    let centre = unsafe { (at(CENTRE) as *const u32).read_volatile() };
+    let x = ((packed >> 1) as u16).wrapping_sub((centre >> 1) as u16) as i16;
+    let y = ((packed >> 17) as u16).wrapping_sub((centre >> 17) as u16) as i16;
+    if x.wrapping_abs() < 11 && y.wrapping_abs() < 11 {
+        (at(CELLS) as i64 + i64::from(x) * 0x2a0 + i64::from(y) * 0x20 + 0x1b80) as u64
+    } else {
+        0
+    }
+}
+
+// 4e53ad0 and 4e54033 -------------------------------------------------------
+
+/// Bytes in a row, and from one plane to the next.
+const ROW: usize = 0x220;
+const PLANES: usize = 0x310;
+/// Where the planes' OR is kept: the counters that are not 0.
+const ANY: usize = 0x11f0;
+
+#[target_feature(enable = "avx2")]
+unsafe extern "win64" fn counters_down(graph: *mut u8, row: i16) {
+    use std::arch::x86_64::*;
+    // SAFETY: the title's graph and its table of rows, as its code reads them.
+    unsafe {
+        let rows = graph.add(0x1aa0).cast::<*const u8>().read();
+        let row = rows.add(i32::from(row) as u32 as usize * ROW);
+        for at in (0..ROW).step_by(32) {
+            let less = _mm256_loadu_si256(row.add(at).cast());
+            let plane = |n: usize| graph.add(PLANES + n * ROW + at).cast::<__m256i>();
+            let mut any = _mm256_setzero_si256();
+            if _mm256_testz_si256(less, less) != 0 {
+                for n in 0..7 {
+                    any = _mm256_or_si256(any, _mm256_loadu_si256(plane(n)));
+                }
+            } else {
+                // Down by one is up by all ones: a bit stays only where the ones below it borrow nothing.
+                let mut borrow = less;
+                for n in 0..7 {
+                    let was = _mm256_loadu_si256(plane(n));
+                    let now = _mm256_xor_si256(was, borrow);
+                    borrow = _mm256_andnot_si256(was, borrow);
+                    _mm256_storeu_si256(plane(n), now);
+                    any = _mm256_or_si256(any, now);
+                }
+            }
+            _mm256_storeu_si256(graph.add(ANY + at).cast(), any);
+        }
+        graph.add(0x1850).write(1);
+    }
+}
+
+// 4eea9a0 -------------------------------------------------------------------
+
+/// The frame's jobs, 32 bytes each: an object (if bit 0 of the word at 12 is
+/// set), and at 16 what the job is told in its upper 56 bits.
+const JOB_LIST: usize = 0x077a_e168;
+const JOB_FRAME: usize = 0x077a_e494;
+
+type Job = unsafe extern "win64" fn(*mut *const usize, *mut u8, u32, u64);
+
+/// `queue`: the number of the next job, and how many there are.
+unsafe extern "win64" fn run_jobs(queue: *mut u32) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    // SAFETY: the title's queue and list, as its code reads them; an object
+    // is only followed where the title's code would, for a job taken here.
+    unsafe {
+        let frame = *(at(JOB_FRAME) as *const u32);
+        let list = *(at(JOB_LIST) as *const *const u8);
+        let next = AtomicU32::from_ptr(queue);
+        let count = || queue.add(1).read_volatile();
+        let object = |i: u32| {
+            let job = list.add(i as usize * 32);
+            if job.add(12).read() & 1 != 0 { job.cast::<*mut u8>().read() } else { std::ptr::null_mut() }
+        };
+        loop {
+            let left = count().saturating_sub(next.load(Ordering::Relaxed));
+            let take = (left / 64).clamp(1, 8);
+            let first = next.fetch_add(take, Ordering::SeqCst);
+            for i in first + 1..(first + take).min(count()) {
+                let object = object(i);
+                _mm_prefetch::<_MM_HINT_T0>(object.wrapping_add(0x28).cast());
+                _mm_prefetch::<_MM_HINT_T0>(object.wrapping_add(0x90).cast());
+            }
+            for i in first..first + take {
+                let count = count();
+                if i >= count {
+                    return;
+                }
+                if i + 1 < (first + take).min(count) {
+                    let object = object(i + 1);
+                    if !object.is_null() {
+                        let model = object.add(0x28).cast::<*const i8>().read();
+                        _mm_prefetch::<_MM_HINT_T0>(model);
+                        _mm_prefetch::<_MM_HINT_T0>(model.wrapping_add(0x121));
+                        _mm_prefetch::<_MM_HINT_T0>(model.wrapping_add(0x33d));
+                    }
+                }
+                let object = object(i);
+                let model = object.wrapping_add(0x28).cast::<*mut *const usize>().read();
+                let told = list.add(i as usize * 32 + 16).cast::<u64>().read() >> 8;
+                let run: Job = std::mem::transmute((*model).add(2).read());
+                run(model, object, frame, told);
+            }
+        }
+    }
+}
+
+// The stubs inside loops ----------------------------------------------------
+//
+// Each replaces whole instructions with a call to itself, runs them, and
+// leaves every register and the flags the title still reads as they would
+// have been. The scratch registers are ones the title writes before it reads
+// them on every way on from there.
+core::arch::global_asm!(
+    r"
+    .text
+    .globl larp_cut_visible
+    .globl larp_cut_visible_end
+larp_cut_visible:
+    test dword ptr [rcx + 4*rax], edx
+    jne 2f
+    lock or dword ptr [rcx + 4*rax], edx
+2:  mov rcx, [rbp + r14 + 0x18]
+    ret
+larp_cut_visible_end:
+
+    .globl larp_cut_cells
+    .globl larp_cut_cells_end
+larp_cut_cells:
+    inc r13
+    cmp ebx, 6
+    jb 2f
+    mov rax, [rsi + 0x4d0]
+    mov rax, [rax + 8*r13 + 32]
+    prefetcht0 [rax + 0x30]
+    prefetcht0 [rax + 0xb4]
+    prefetcht0 [rax + 0xc8]
+2:  dec ebx
+    ret
+larp_cut_cells_end:
+
+    .globl larp_cut_draws
+    .globl larp_cut_draws_end
+larp_cut_draws:
+    add r14, 0x20
+    lea rax, [r14 + 0xa0]
+    cmp rax, r13
+    jae 2f
+    mov rax, [rbp + rax]
+    prefetcht0 [rax + 0x90]
+2:  cmp r13, r14
+    ret
+larp_cut_draws_end:
+
+    .globl larp_cut_up
+    .globl larp_cut_up_end
+larp_cut_up:
+    xor r11d, r11d
+1:  vmovdqu ymm0, [r10 + r11]
+    vptest ymm0, ymm0
+    je 3f
+    vmovdqu ymm1, [rcx + r11 + 0x310]
+    vpxor ymm2, ymm1, ymm0
+    vpand ymm0, ymm1, ymm0
+    vmovdqu [rcx + r11 + 0x310], ymm2
+    vmovdqu ymm1, [rcx + r11 + 0x530]
+    vpxor ymm3, ymm1, ymm0
+    vpand ymm0, ymm1, ymm0
+    vmovdqu [rcx + r11 + 0x530], ymm3
+    vpor ymm1, ymm3, ymm2
+    vmovdqu ymm2, [rcx + r11 + 0x750]
+    vpxor ymm3, ymm2, ymm0
+    vpand ymm0, ymm2, ymm0
+    vmovdqu [rcx + r11 + 0x750], ymm3
+    vpor ymm1, ymm3, ymm1
+    vmovdqu ymm2, [rcx + r11 + 0x970]
+    vpxor ymm3, ymm2, ymm0
+    vpand ymm0, ymm2, ymm0
+    vmovdqu [rcx + r11 + 0x970], ymm3
+    vpor ymm1, ymm3, ymm1
+    vmovdqu ymm2, [rcx + r11 + 0xb90]
+    vpxor ymm3, ymm2, ymm0
+    vpand ymm0, ymm2, ymm0
+    vmovdqu [rcx + r11 + 0xb90], ymm3
+    vpor ymm1, ymm3, ymm1
+    vmovdqu ymm2, [rcx + r11 + 0xdb0]
+    vpxor ymm3, ymm2, ymm0
+    vpand ymm0, ymm2, ymm0
+    vmovdqu [rcx + r11 + 0xdb0], ymm3
+    vpor ymm1, ymm3, ymm1
+    vpxor ymm0, ymm0, [rcx + r11 + 0xfd0]
+    vpor ymm1, ymm0, ymm1
+    vmovdqu [rcx + r11 + 0xfd0], ymm0
+2:  vmovdqu [rcx + r11 + 0x11f0], ymm1
+    add r11, 32
+    cmp r11, 0x220
+    jne 1b
+    vzeroupper
+    ret
+3:  vmovdqu ymm1, [rcx + r11 + 0x310]
+    vpor ymm1, ymm1, [rcx + r11 + 0x530]
+    vpor ymm1, ymm1, [rcx + r11 + 0x750]
+    vpor ymm1, ymm1, [rcx + r11 + 0x970]
+    vpor ymm1, ymm1, [rcx + r11 + 0xb90]
+    vpor ymm1, ymm1, [rcx + r11 + 0xdb0]
+    vpor ymm1, ymm1, [rcx + r11 + 0xfd0]
+    jmp 2b
+larp_cut_up_end:
+    "
+);
+
+unsafe extern "C" {
+    static larp_cut_visible: u8;
+    static larp_cut_visible_end: u8;
+    static larp_cut_cells: u8;
+    static larp_cut_cells_end: u8;
+    static larp_cut_draws: u8;
+    static larp_cut_draws_end: u8;
+    static larp_cut_up: u8;
+    static larp_cut_up_end: u8;
+}
+
+struct Site {
+    bit: u32,
+    name: &'static str,
+    rva: usize,
+    /// Whole instructions there now.
+    old: &'static [u8],
+    new: New,
+}
+
+enum New {
+    /// The function's own code is never run again.
+    Instead(usize),
+    /// The function's own code stays reachable through the word.
+    Around(usize, &'static AtomicUsize),
+    /// A call to a copy of this code.
+    Stub(*const u8, *const u8),
+    /// The same in place of a whole loop: the title goes on at this address.
+    Loop(*const u8, *const u8, usize),
+}
+
+fn sites() -> [Site; 10] {
+    let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
+    [
+        // push r15; push r14; push r13; push r12; push rsi; push rdi
+        s(ALLOC, "frame memory", 0x31e30, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57],
+            New::Around(alloc as *const () as usize, &ALLOC_AS_WAS)),
+        // and edx, 0xfffffff; cmp edx, 0xfffffff; je
+        s(MARK, "mark", 0x4d9edf0,
+            &[0x81, 0xe2, 0xff, 0xff, 0xff, 0x0f, 0x81, 0xfa, 0xff, 0xff, 0xff, 0x0f, 0x74, 0x3c],
+            New::Instead(mark as *const () as usize)),
+        // lock or [rcx + 4*rax], edx; mov rcx, [rbp + r14 + 0x18]
+        s(VISIBLE, "visible", 0x4f2ad75, &[0xf0, 0x09, 0x14, 0x81, 0x4a, 0x8b, 0x4c, 0x35, 0x18],
+            New::Stub(&raw const larp_cut_visible, &raw const larp_cut_visible_end)),
+        // sub rsp, 0x28; mov edx, ecx; test dl, 1; je; lea rcx, [rsp + 0x24]
+        s(CELL, "cell", 0x4e530b0,
+            &[0x48, 0x83, 0xec, 0x28, 0x89, 0xca, 0xf6, 0xc2, 0x01, 0x74, 0x17, 0x48, 0x8d, 0x4c, 0x24, 0x24],
+            New::Instead(cell as *const () as usize)),
+        // inc r13; dec ebx
+        s(AHEAD_CELLS, "cells ahead", 0x227a517, &[0x49, 0xff, 0xc5, 0xff, 0xcb],
+            New::Stub(&raw const larp_cut_cells, &raw const larp_cut_cells_end)),
+        // add r14, 0x20; cmp r13, r14
+        s(AHEAD_DRAWS, "draws ahead", 0x4f2ac90, &[0x49, 0x83, 0xc6, 0x20, 0x4d, 0x39, 0xf5],
+            New::Stub(&raw const larp_cut_draws, &raw const larp_cut_draws_end)),
+        // push rsi; sub rsp, 0x20; mov esi, ecx; call; and esi, 0xfffffff (cut short)
+        s(MARKED, "marked", 0x4e51f40,
+            &[0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0x54, 0xce, 0xf4, 0xff, 0x81, 0xe6, 0xff, 0xff, 0xff, 0x0f],
+            New::Instead(marked as *const () as usize)),
+        // push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp, 0x28; mov eax, 1 (cut short)
+        s(JOBS, "jobs", 0x4eea9a0,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0xb8, 0x01, 0x00, 0x00, 0x00],
+            New::Instead(run_jobs as *const () as usize)),
+        // xor r11d, r11d; nop
+        s(COUNTERS, "counters up", 0x4e54033,
+            &[0x45, 0x31, 0xdb, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            New::Loop(&raw const larp_cut_up, &raw const larp_cut_up_end, 0x4e54135)),
+        // movsx rax, dx; mov rdx, -0x220; mov eax, eax; imul rax, rax, 0x220
+        s(COUNTERS, "counters down", 0x4e53ad0,
+            &[0x48, 0x0f, 0xbf, 0xc2, 0x48, 0xc7, 0xc2, 0xe0, 0xfd, 0xff, 0xff, 0x89, 0xc0, 0x48, 0x69, 0xc0, 0x20, 0x02, 0x00, 0x00],
+            New::Instead(counters_down as *const () as usize)),
+    ]
+}
+
+/// The switch: all unless `LARP_TITLE_CUTS` says otherwise.
+pub(super) fn wanted() -> u32 {
+    let Ok(text) = std::env::var("LARP_TITLE_CUTS") else {
+        return u32::MAX;
+    };
+    let text = text.trim();
+    match text.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => text.parse(),
+    }
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// The title's image is mapped at `base`, its hash checked, none of it running.
+unsafe fn put(base: usize, site: &Site) -> Result<(), larp_loader::DetourError> {
+    let target = base + site.rva;
+    // SAFETY: the caller's promise; the bytes are compared before the write.
+    unsafe {
+        match site.new {
+            New::Around(hook, was) => larp_loader::detour(target, site.old, &[], hook, was),
+            New::Stub(from, to) => larp_loader::call_stub(
+                target,
+                site.old,
+                std::slice::from_raw_parts(from, to.addr() - from.addr()),
+            ),
+            New::Loop(from, to, on) => {
+                larp_loader::call_stub(target, site.old, std::slice::from_raw_parts(from, to.addr() - from.addr()))?;
+                // Behind the call: on past the loop.
+                let mut jump = [0xe9, 0, 0, 0, 0];
+                jump[1..].copy_from_slice(&((on - (site.rva + 10)) as u32).to_le_bytes());
+                larp_loader::patch(target + 5, &[0x90; 5], &jump)
+            }
+            New::Instead(hook) => {
+                let mut jump = vec![0x90u8; site.old.len()];
+                jump[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+                jump[6..14].copy_from_slice(&(hook as u64).to_le_bytes());
+                larp_loader::patch(target, site.old, &jump)
+            }
+        }
+    }
+}
+
+pub(super) fn install(base: usize, info: &larp_pe::ImageInfo, wanted: u32) {
+    let wanted = if std::arch::is_x86_feature_detected!("avx2") { wanted } else { wanted & !COUNTERS };
+    let sites: Vec<Site> = sites().into_iter().filter(|s| wanted & s.bit != 0).collect();
+    let mut spans: Vec<_> = sites.iter().map(|s| (s.rva as u64, (s.rva + s.old.len()) as u64, None)).collect();
+    if let Err(e) = verify_image_spans(base, info, &mut spans) {
+        tracing::warn!("title cuts skipped: {e}");
+        return;
+    }
+    BASE.store(base, Ordering::Release);
+    let mut done = Vec::new();
+    for site in &sites {
+        // SAFETY: called before the title runs, with the image's hash checked.
+        match unsafe { put(base, site) } {
+            Ok(()) => done.push(site.name),
+            Err(e) => tracing::warn!("title cut \"{}\" skipped: {e}", site.name),
+        }
+    }
+    tracing::info!("title cuts in place (LARP_TITLE_CUTS={wanted:#x}): {}", done.join(", "));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// The title's image (its path in `LARP_TITLE_IMAGE`), mapped but not started.
+    fn image() -> Option<usize> {
+        let path: Vec<u16> = std::env::var("LARP_TITLE_IMAGE").ok()?.encode_utf16().chain([0]).collect();
+        // SAFETY: maps the file; no code of it runs from this.
+        let base = unsafe { LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES) };
+        assert!(!base.is_null(), "{}", std::io::Error::last_os_error());
+        Some(base as usize)
+    }
+
+    unsafe fn open(at: usize, len: usize) {
+        let mut old = 0;
+        // SAFETY: pages of the mapped image.
+        assert_ne!(unsafe { VirtualProtect(at as _, len, PAGE_EXECUTE_READWRITE, &mut old) }, 0);
+    }
+
+    /// The rewritten functions against the title's own code, on the title's
+    /// own (mapped) data. Skipped without the image.
+    #[test]
+    fn title_cuts_do_what_the_titles_code_does() {
+        let Some(base) = image() else { return };
+        BASE.store(base, Ordering::Release);
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        // SAFETY: calls the title's leaf code with data set up for it here.
+        unsafe {
+            for s in sites() {
+                assert_eq!(std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()), s.old, "{}", s.name);
+            }
+            open(at(HEAP_ORIGINS), 0x200);
+            open(at(CENTRE), 4);
+            open(at(POOLS), 8);
+
+            let theirs: Alloc = std::mem::transmute(at(0x31e30));
+            ALLOC_AS_WAS.store(at(0x31e30), Ordering::Release);
+            let mut quick = 0;
+            for _ in 0..2_000_000 {
+                let heap = rng.below(3) as u32;
+                let h = heap as usize;
+                (at(HEAP_BASES) as *mut u64).add(h).write(0x1_0000_0000 + rng.below(1 << 20) * 16);
+                (at(HEAP_OFFSETS) as *mut u32).add(h).write(rng.below(1 << 16) as u32 * 16);
+                (at(HEAP_ORIGINS) as *mut u64).add(3 * h).write(rng.below(1 << 24) * 16);
+                let low = rng.below(1 << 24);
+                let high = low + 0x20_0000 + rng.below(1 << 26);
+                let word = high << 32 | low;
+                let size = rng.below(1 << 16);
+                let stride = if rng.below(4) == 0 { rng.below(300) + 1 } else { 1 << rng.below(10) };
+                let (top, alignment) = (rng.below(2) as u8, rng.below(11) as u32);
+                let cell = (at(HEAP_WORDS) as *mut u64).add(h);
+                cell.write(word);
+                let a = theirs(size, top, alignment, stride, heap);
+                let after = cell.read();
+                cell.write(word);
+                let b = alloc(size, top, alignment, stride, heap);
+                assert_eq!((a, after), (b, cell.read()), "{size:#x} {top} {alignment} {stride} {word:#x}");
+                quick += u32::from(stride.is_power_of_two() && alignment != 9);
+            }
+            assert!(quick > 1_000_000);
+
+            let theirs: unsafe extern "win64" fn(u32) -> u64 = std::mem::transmute(at(0x4e530b0));
+            let mut hits = 0;
+            for i in 0..4_000_000u32 {
+                let centre = if i % 2 == 0 { rng.next() as u32 } else { 0x7fff_8000 ^ i };
+                (at(CENTRE) as *mut u32).write(centre);
+                let packed = if i % 3 == 0 {
+                    rng.next() as u32
+                } else {
+                    (centre & 0xfffe_fffe)
+                        .wrapping_add((rng.below(30) as u32) << 17)
+                        .wrapping_sub(15 << 17)
+                        .wrapping_add((rng.below(30) as u32) << 1)
+                        .wrapping_sub(15 << 1)
+                        | rng.below(8).min(1) as u32
+                };
+                let (a, b) = (theirs(packed), cell(packed));
+                assert_eq!(a, b, "{packed:#x} {centre:#x}");
+                hits += u32::from(a != 0);
+            }
+            assert!(hits > 100_000, "{hits}");
+
+            // The job graph's counters, up by the title's loop (copied out, with
+            // a return behind it) and down by its function.
+            let page = windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                windows_sys::Win32::System::Memory::MEM_COMMIT | windows_sys::Win32::System::Memory::MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+            .cast::<u8>();
+            let len = 0x4e54135 - 0x4e54033;
+            std::ptr::copy_nonoverlapping(at(0x4e54033) as *const u8, page, len);
+            page.add(len).write(0xc3);
+            let up = |code: usize, graph: *mut u8, row: *const u8| {
+                std::arch::asm!("call {0}", in(reg) code, in("rcx") graph, inout("r10") row => _, out("r11") _,
+                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _);
+            };
+            let down_was: unsafe extern "win64" fn(*mut u8, i16) = std::mem::transmute(at(0x4e53ad0));
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy, PartialEq)]
+            struct Graph([u8; 0x1c00]);
+            #[repr(C, align(16))]
+            struct Rows([[u8; ROW]; 64]);
+            let mut rows = Box::new(Rows([[0; ROW]; 64]));
+            for (i, row) in rows.0.iter_mut().enumerate() {
+                for _ in 0..1 << (i % 11) {
+                    row[rng.below(ROW as u64) as usize] |= 1 << rng.below(8);
+                }
+            }
+            let mut a = Box::new(Graph([0; 0x1c00]));
+            for b in &mut a.0[PLANES..ANY + ROW] {
+                *b = rng.next() as u8;
+            }
+            a.0[0x1aa0..0x1aa8].copy_from_slice(&(rows.0.as_ptr() as u64).to_le_bytes());
+            let mut b = a.clone();
+            for i in 0..200_000 {
+                let row = rng.below(64) as usize;
+                if rng.below(2) == 0 {
+                    up(page as usize, a.0.as_mut_ptr(), rows.0[row].as_ptr());
+                    up((&raw const larp_cut_up).addr(), b.0.as_mut_ptr(), rows.0[row].as_ptr());
+                } else {
+                    down_was(a.0.as_mut_ptr(), row as i16);
+                    counters_down(b.0.as_mut_ptr(), row as i16);
+                }
+                assert!(*a == *b, "step {i}, row {row}");
+            }
+
+            // The job list, run by 8 threads: every job once, told the same.
+            open(at(JOB_LIST), 8);
+            open(at(JOB_FRAME), 4);
+            static RAN: [AtomicU64; 5000] = [const { AtomicU64::new(0) }; 5000];
+            unsafe extern "win64" fn job(model: *mut *const usize, object: *mut u8, frame: u32, told: u64) {
+                // SAFETY: the test's objects.
+                let i = unsafe { object.cast::<u64>().read() } as usize;
+                assert_eq!(model as usize, unsafe { object.add(0x28).cast::<usize>().read() });
+                RAN[i].fetch_add(1 << 32 | told << 8 ^ u64::from(frame), Ordering::Relaxed);
+            }
+            let table = [0usize, 0, job as *const () as usize];
+            let models = vec![[table.as_ptr() as usize; 128]; 5000];
+            let mut objects = vec![[0u64; 32]; 5000];
+            let mut list = vec![[0u64; 4]; 5000];
+            for i in 0..5000 {
+                objects[i][0] = i as u64;
+                objects[i][5] = models[i].as_ptr() as u64;
+                list[i] = [objects[i].as_ptr() as u64, 1 << 32, (i as u64 * 7 & 0xffff) << 8 | 0x5a, 0];
+            }
+            (at(JOB_LIST) as *mut *const [u64; 4]).write(list.as_ptr());
+            (at(JOB_FRAME) as *mut u32).write(0x1234);
+            let theirs: unsafe extern "win64" fn(*mut u32) = std::mem::transmute(at(0x4eea9a0));
+            let mut ran = Vec::new();
+            for f in [theirs, run_jobs] {
+                for count in [0u32, 1, 2, 63, 64, 65, 500, 5000] {
+                    let queue = [AtomicU32::new(0), AtomicU32::new(count)];
+                    std::thread::scope(|s| {
+                        for _ in 0..8 {
+                            s.spawn(|| f(queue.as_ptr() as *mut u32));
+                        }
+                    });
+                    assert!(queue[0].load(Ordering::Relaxed) >= count);
+                    ran.push(RAN.iter().map(|r| r.swap(0, Ordering::Relaxed)).collect::<Vec<_>>());
+                }
+            }
+            let (theirs, ours) = ran.split_at(8);
+            assert!(theirs == ours);
+            assert!(ours[7].iter().all(|r| r >> 32 == 1) && ours[2].iter().filter(|&&r| r != 0).count() == 2);
+
+            // Every pool with room for every mark; two sets, for reading and writing.
+            let mut bits = vec![0u32; 0x104948 / 4 + 1];
+            let mut pools = vec![0u8; 0x8000];
+            for pool in 0..0x1f7usize {
+                for field in [0x58, 0x68] {
+                    pools.as_mut_ptr().add(pool * 160 + field).cast::<*mut u32>().write_unaligned(bits.as_mut_ptr());
+                }
+            }
+            let mut table = vec![0u64; 0x1f7 * 20 + 0x1000];
+            for pool in 0..0x1f7usize {
+                table[pool * 20 + 0x58 / 8] = bits.as_mut_ptr() as u64;
+                table[pool * 20 + 0x68 / 8] = bits.as_mut_ptr() as u64;
+            }
+            let mut all = vec![0u32; 0x104948 / 4 + 1];
+            // The one for "none" lies between two pools' fields.
+            table[0x7678 / 8] = all.as_mut_ptr() as u64;
+            table[0x7688 / 8] = all.as_mut_ptr() as u64;
+            (at(POOLS) as *mut *const u64).write(table.as_ptr());
+            let mark_was: unsafe extern "win64" fn(*const u8, u32) = std::mem::transmute(at(0x4d9edf0));
+            let marked_was: unsafe extern "win64" fn(u32) -> u8 = std::mem::transmute(at(0x4e51f40));
+            for i in 0..2_000_000u32 {
+                let handle = if i % 100 == 0 { u32::MAX } else { rng.next() as u32 };
+                let clean = handle & 0x0fff_ffff;
+                let (pool, word, bit) = mark_at(clean);
+                // Handles whose pool field is the slot for "none".
+                if clean != 0x0fff_ffff && [0x58, 0x68].iter().any(|f| [0x7678, 0x7688].contains(&(pool + f))) {
+                    continue;
+                }
+                let (cell, bit) = if clean == 0x0fff_ffff {
+                    (all.as_mut_ptr().add(0x104948 / 4), 0x4000)
+                } else {
+                    assert!(word < bits.len());
+                    (bits.as_mut_ptr().add(word), 1 << bit)
+                };
+                let before = rng.next() as u32;
+                cell.write_volatile(before);
+                assert_eq!(marked_was(handle) != 0, marked(handle), "{handle:#x}");
+                mark_was(table.as_ptr().cast(), handle);
+                let after = cell.read_volatile();
+                assert_eq!(after, before | bit);
+                cell.write_volatile(before);
+                mark(table.as_ptr().cast(), handle);
+                assert_eq!(cell.read_volatile(), after, "{handle:#x}");
+                cell.write_volatile(0);
+            }
+        }
+    }
+
+    /// What one call costs, the title's way and ours (uncontended).
+    #[test]
+    #[ignore]
+    fn title_cuts_cost() {
+        let Some(base) = image() else { return };
+        BASE.store(base, Ordering::Release);
+        // SAFETY: as the test above.
+        unsafe {
+            open(at(HEAP_ORIGINS), 0x200);
+            ALLOC_AS_WAS.store(at(0x31e30), Ordering::Release);
+            let word = at(HEAP_WORDS) as *mut u64;
+            for (name, f) in [("title", std::mem::transmute::<usize, Alloc>(at(0x31e30))), ("ours", alloc as Alloc)] {
+                for threads in [1, 8, 16] {
+                    word.write(0x7fff_ff00 << 32);
+                    let n = 200_000u64;
+                    let t = std::time::Instant::now();
+                    std::thread::scope(|s| {
+                        for _ in 0..threads {
+                            s.spawn(move || {
+                                for i in 0..n {
+                                    f(64, 0, 0, 16 << (i & 1), 0);
+                                }
+                            });
+                        }
+                    });
+                    let ns = t.elapsed().as_nanos() as f64 / n as f64;
+                    println!("{name}: {threads} threads, {ns:.0} ns a call each");
+                }
+            }
+            let rows = [[0u128; ROW / 16]; 8].map(|mut r| {
+                r[5] = 1 << 77;
+                r[20] = 3 << 9;
+                r
+            });
+            let mut graph = vec![0u128; 0x1c0];
+            graph[0x1aa] = rows.as_ptr() as u64 as u128;
+            let down_was: unsafe extern "win64" fn(*mut u8, i16) = std::mem::transmute(at(0x4e53ad0));
+            for (name, f) in [("title", down_was), ("ours", std::mem::transmute::<*const (), _>(counters_down as *const ()))] {
+                let t = std::time::Instant::now();
+                for i in 0..5_000_000 {
+                    f(graph.as_mut_ptr().cast(), i as i16 & 7);
+                }
+                println!("counters {name}: {:.1} ns", t.elapsed().as_nanos() as f64 / 5e6);
+            }
+            let theirs: unsafe extern "win64" fn(u32) -> u64 = std::mem::transmute(at(0x4e530b0));
+            for (name, f) in [("title", theirs), ("ours", cell as _)] {
+                let t = std::time::Instant::now();
+                let mut sum = 0u64;
+                for i in 0..100_000_000u32 {
+                    sum = sum.wrapping_add(f(i & 0xf_000f | 1));
+                }
+                println!("cell {name}: {:.2} ns {sum}", t.elapsed().as_nanos() as f64 / 1e8);
+            }
+        }
+    }
+}

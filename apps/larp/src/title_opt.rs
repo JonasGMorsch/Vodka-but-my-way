@@ -6,6 +6,8 @@
 //! - LARP_RT_COLLECTOR_PREFETCH=1: Four-record lookahead in the RT
 //!   collector's current 24-byte record segment. Defaults off.
 //!
+//! - LARP_TITLE_CUTS=<bits>: Small rewrites of hot spots, see `small_cuts`. All on by default, 0 = off.
+//!
 //! - LARP_FAST_SCAN_4D9D9F0=1: Native priority-ordered queue scan. Defaults off.
 //!
 //! - `LARP_PSO_CACHE=0|1` (default `0`): Per-thread 2-way 256-entry L1 cache
@@ -31,6 +33,7 @@ fn recomp_owns(_rva: usize) -> bool {
 
 mod priority_scan;
 mod rt_collector;
+mod small_cuts;
 
 const TITLE_IMAGE_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -1359,6 +1362,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     let scan_on = env_default_on("LARP_FAST_SCAN_4DA9EC0");
     let rt_prefetch_on = env_opt_in("LARP_RT_COLLECTOR_PREFETCH");
     let priority_scan_on = env_opt_in("LARP_FAST_SCAN_4D9D9F0");
+    let cuts = small_cuts::wanted();
     PSO_CACHE_VERIFY.store(pso_verify, Ordering::Release);
     tracing::info!(
         LARP_PSO_CACHE = u8::from(pso_on),
@@ -1376,7 +1380,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         u8::from(tanf_on),
         u8::from(scan_on),
     );
-    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on) {
+    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on || cuts != 0) {
         return;
     }
     if blake3_hex != TITLE_IMAGE_BLAKE3 {
@@ -1455,6 +1459,9 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     }
     if priority_scan_on {
         priority_scan::install(base, info);
+    }
+    if cuts != 0 {
+        small_cuts::install(base, info, cuts);
     }
 }
 

@@ -96,7 +96,7 @@ fn parts(base: usize) -> (Vec<(Range<usize>, u32)>, usize) {
 }
 
 /// Turns on this process's right to lock pages, where the user has it.
-fn lock_pages_allowed() -> bool {
+pub fn lock_pages_allowed() -> bool {
     let name: Vec<u16> = "SeLockMemoryPrivilege\0".encode_utf16().collect();
     // SAFETY: plain token calls on this process, with structures of ours.
     unsafe {

@@ -57,7 +57,7 @@ pub use script_guard::{enable_script_guard, script_guard_notice};
 pub use script_report::report_script_faults;
 pub use after::call_after;
 #[cfg(windows)]
-pub use large_code::large_memory;
+pub use large_code::{large_memory, lock_pages_allowed};
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
