@@ -1,5 +1,5 @@
 //! Of a buffer object the title closes again and again, only what changed
-//! goes up (`LARP_OBJECT_CHANGED=1`).
+//! goes up (`LARP_OBJECT_CHANGED=0` sends it whole).
 //!
 //! The title's unlock names no written range, so a close sent the whole
 //! object. In a drive some thirty objects of half a megabyte to two and a
@@ -36,7 +36,7 @@ const MOST_MISSES: u8 = 6;
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::copy_off_lock() && crate::safecopy::marks_supported() && std::env::var("LARP_OBJECT_CHANGED").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| super::copy_off_lock() && crate::safecopy::marks_supported() && !std::env::var("LARP_OBJECT_CHANGED").is_ok_and(|v| v.trim() == "0"))
 }
 
 static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
