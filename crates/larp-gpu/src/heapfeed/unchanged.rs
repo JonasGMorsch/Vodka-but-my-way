@@ -7,27 +7,27 @@
 //! share the memory, so nothing there cares). The feed copied all of it into
 //! upload memory and the copy queue all of it into the card.
 //!
-//! Here a large write-back is held against a copy, in the PC's memory, of what
-//! the last large write-back of the same place sent. Blocks that are equal are
-//! left out; runs of others go through [`super::written`]'s ordinary path.
-//! Every other announcement forgets the blocks it touches, before its bytes
-//! are taken and again once they are queued, so a block counts as held only
-//! when nothing else went there since.
+//! Here a large write-back is held against 64-bit marks
+//! ([`crate::safecopy::marks_known`]) of what the last large write-back of the
+//! same place sent, one for 256 bytes. Blocks whose mark is the same are left
+//! out; runs of others go through [`super::written`]'s ordinary path. Every
+//! other announcement forgets the blocks it touches, before its bytes are taken
+//! and again once they are queued, so a block counts as held only when nothing
+//! else went there since.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, TryLockError};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// What is compared, and left out, as one.
-const BLOCK: usize = 256;
-/// Title bytes are taken into a buffer of this many at a time and compared
-/// there: a fault is caught, and what is kept is what was compared.
+const BLOCK: usize = crate::safecopy::MARKED;
+/// Marked at a time; what is forgotten meanwhile is noticed for as many.
 const CHUNK: usize = 4096;
 /// Write-backs from here on are compared; smaller ones differ nearly always.
 const LEAST: usize = 256 << 10;
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_HEAP_UNCHANGED").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| crate::safecopy::marks_supported() && !std::env::var("LARP_HEAP_UNCHANGED").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Equal bytes between two runs up to which they go up as one copy.
@@ -41,103 +41,102 @@ fn gap() -> usize {
 
 /// What went up last, over the heap's range.
 struct Sent {
-    /// The heap's bytes by their offset; pages never compared stay untouched.
-    bytes: Mutex<Box<[u8]>>,
-    /// Per block: 1 when the card holds what `bytes` does.
-    held: Box<[AtomicU8]>,
+    /// Per block: the mark of the bytes the card holds; 0: not known.
+    marks: Box<[AtomicU64]>,
+    /// Per chunk: moved on by each announcement that forgets blocks of it.
+    forgotten: Box<[AtomicU32]>,
 }
 
 static SENT: OnceLock<Sent> = OnceLock::new();
 
-/// Compared, sent of it, runs sent, write-backs not compared as another was.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Compared, sent of it, runs sent.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 impl Sent {
     fn new(len: usize) -> Self {
         Self {
-            // Zeroed memory straight from the system, resident once touched.
-            bytes: Mutex::new(vec![0u8; len].into_boxed_slice()),
-            held: std::iter::repeat_with(|| AtomicU8::new(0)).take(len.div_ceil(BLOCK)).collect(),
+            marks: std::iter::repeat_with(|| AtomicU64::new(0)).take(len.div_ceil(BLOCK)).collect(),
+            forgotten: std::iter::repeat_with(|| AtomicU32::new(0)).take(len.div_ceil(CHUNK)).collect(),
         }
     }
 
     /// The blocks `[from, to)` touches (offsets) are not known any more.
     fn forget(&self, from: usize, to: usize) {
-        for held in &self.held[from / BLOCK..to.div_ceil(BLOCK).min(self.held.len())] {
-            held.store(0, Ordering::Release);
+        // The count first: a write-back that stores marks of these blocks
+        // either sees it move, or stored them before the zeros below.
+        for forgotten in &self.forgotten[from / CHUNK..to.div_ceil(CHUNK).min(self.forgotten.len())] {
+            forgotten.fetch_add(1, Ordering::SeqCst);
+        }
+        for mark in &self.marks[from / BLOCK..to.div_ceil(BLOCK).min(self.marks.len())] {
+            mark.store(0, Ordering::Release);
         }
     }
 
-    /// Holds `[from, to)` (offsets) against what went up last, `take` giving
-    /// the title's bytes at an offset, and hands the runs to send to `send`.
-    /// False, with nothing sent: another write-back is being compared.
+    /// Holds `[from, to)` (offsets) against what went up last, `read` giving
+    /// the marks of the title's bytes from an offset on (false: a page is not
+    /// there), and hands the runs to send to `send`.
     fn changed(
         &self,
         (from, to): (usize, usize),
         gap: usize,
-        mut take: impl FnMut(usize, &mut [u8]),
+        mut read: impl FnMut(usize, &mut [u64]) -> bool,
         mut send: impl FnMut(usize, usize),
-    ) -> bool {
-        let mut kept = match self.bytes.try_lock() {
-            Ok(kept) => kept,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => return false,
-        };
-        let mut buffer = [0u8; CHUNK];
+    ) {
         let mut run: Option<(usize, usize)> = None;
-        let mut at = from;
-        while at < to {
-            let end = (at / CHUNK * CHUNK + CHUNK).min(to);
-            // Said to be held ahead of the bytes being read: an announcement
-            // that comes in between forgets the block for good.
-            let blocks = at / BLOCK..end.div_ceil(BLOCK);
-            let mut was = [false; CHUNK / BLOCK];
-            for (was, block) in was.iter_mut().zip(blocks.clone()) {
-                // A block in part inside the range is never held.
-                let whole = block * BLOCK >= from && (block + 1) * BLOCK <= to;
-                *was = self.held[block].load(Ordering::Acquire) != 0 && whole;
-                self.held[block].store(u8::from(whole), Ordering::Release);
+        let mut out = |a: usize, b: usize| match &mut run {
+            Some((_, stop)) if a - *stop <= gap => *stop = b,
+            _ => {
+                if let Some((a, b)) = run.replace((a, b)) {
+                    send(a, b);
+                }
             }
-            std::sync::atomic::fence(Ordering::SeqCst);
-            let new = &mut buffer[..end - at];
-            take(at, new);
-            for (&was, block) in was.iter().zip(blocks) {
-                let (a, b) = ((block * BLOCK).max(at), ((block + 1) * BLOCK).min(end));
-                let (new, old) = (&new[a - at..b - at], &mut kept[a..b]);
-                if was && same(new, old) {
+        };
+        // Blocks in part inside the range go up and are never known.
+        let (first, last) = (from.next_multiple_of(BLOCK).min(to), (to / BLOCK * BLOCK).max(from));
+        if first > last || first == last {
+            self.forget(from, to);
+            return send(from, to);
+        }
+        if from < first {
+            self.forget(from, first);
+            out(from, first);
+        }
+        let mut at = first;
+        while at < last {
+            let end = (at / CHUNK * CHUNK + CHUNK).min(last);
+            let forgotten = &self.forgotten[at / CHUNK];
+            let before = forgotten.load(Ordering::SeqCst);
+            let marks = &self.marks[at / BLOCK..end / BLOCK];
+            let mut now = [0u64; CHUNK / BLOCK];
+            let now = &mut now[..marks.len()];
+            if !read(at, now) {
+                now.fill(0);
+            }
+            for (i, (mark, &now)) in marks.iter().zip(now.iter()).enumerate() {
+                if now != 0 && mark.load(Ordering::Relaxed) == now {
                     continue;
                 }
-                old.copy_from_slice(new);
-                match &mut run {
-                    Some((_, stop)) if a - *stop <= gap => *stop = b,
-                    _ => {
-                        if let Some((a, b)) = run.replace((a, b)) {
-                            send(a, b);
-                        }
-                    }
+                mark.store(now, Ordering::Release);
+                out(at + i * BLOCK, at + (i + 1) * BLOCK);
+            }
+            // Marks stored over blocks another announcement forgot since: not
+            // known after all.
+            fence(Ordering::SeqCst);
+            if forgotten.load(Ordering::SeqCst) != before {
+                for mark in marks {
+                    mark.store(0, Ordering::Release);
                 }
             }
             at = end;
         }
-        drop(kept);
+        if last < to {
+            self.forget(last, to);
+            out(last, to);
+        }
         if let Some((a, b)) = run {
             send(a, b);
         }
-        true
     }
-}
-
-/// Whether two blocks are equal, looked at whole: a loop the compiler makes
-/// wide loads of, without a call or a branch per word.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    let (Ok(a), Ok(b)) = (<&[u8; BLOCK]>::try_from(a), <&[u8; BLOCK]>::try_from(b)) else {
-        return a == b;
-    };
-    let mut differ = 0u8;
-    for (a, b) in a.iter().zip(b) {
-        differ |= a ^ b;
-    }
-    differ == 0
 }
 
 /// An announcement of `[address, end)` in a heap at `[start, stop)`: `send`s
@@ -156,22 +155,19 @@ pub(super) fn announced(
     let sent = SENT.get_or_init(|| Sent::new(stop - start));
     if write_back && end - address >= LEAST && (from, to) == (address, end) {
         let mut count = (0, 0);
-        let done = sent.changed(
+        sent.changed(
             (from - start, to - start),
             gap(),
-            |at, buffer| super::take(start + at, buffer.as_mut_ptr(), buffer.len()),
+            |at, marks| crate::safecopy::marks_known((start + at) as *const u8, marks),
             |a, b| {
                 count = (count.0 + b - a, count.1 + 1);
                 send(start + a, start + b);
             },
         );
-        if done {
-            COUNTS[0].fetch_add((to - from) as u64, Ordering::Relaxed);
-            COUNTS[1].fetch_add(count.0 as u64, Ordering::Relaxed);
-            COUNTS[2].fetch_add(count.1, Ordering::Relaxed);
-            return;
-        }
-        COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        COUNTS[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+        COUNTS[1].fetch_add(count.0 as u64, Ordering::Relaxed);
+        COUNTS[2].fetch_add(count.1, Ordering::Relaxed);
+        return;
     }
     sent.forget(from - start, to - start);
     send(address, end);
@@ -182,10 +178,10 @@ pub(super) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let [compared, sent, runs, busy] = COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let [compared, sent, runs] = COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "the title's large write-backs per frame (LARP_HEAP_UNCHANGED): {:.2} MB compared, {:.2} MB of them sent in {runs:.0} \
-         copies, {busy:.2} write-backs sent whole as another was compared",
+         copies",
         compared / 1e6,
         sent / 1e6
     );
@@ -195,10 +191,43 @@ pub(super) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    /// A stand-in for the marks: any hash will do here.
+    fn marks(bytes: &[u8], out: &mut [u64]) -> bool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        for (out, block) in out.iter_mut().zip(bytes.chunks(BLOCK)) {
+            let mut h = DefaultHasher::new();
+            block.hash(&mut h);
+            *out = h.finish() | 1;
+        }
+        true
+    }
+
     fn runs(sent: &Sent, title: &[u8], range: (usize, usize), gap: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        assert!(sent.changed(range, gap, |at, b| b.copy_from_slice(&title[at..at + b.len()]), |a, b| out.push((a, b))));
+        sent.changed(range, gap, |at, m| marks(&title[at..], m), |a, b| out.push((a, b)));
         out
+    }
+
+    #[test]
+    fn what_is_forgotten_while_it_is_compared_stays_forgotten() {
+        let title = vec![5u8; 16 * 1024];
+        let sent = Sent::new(title.len());
+        sent.changed(
+            (0, title.len()),
+            0,
+            |at, m| {
+                if at == 4096 {
+                    sent.forget(5000, 5001);
+                }
+                marks(&title[at..], m)
+            },
+            |_, _| {},
+        );
+        assert_eq!(runs(&sent, &title, (0, title.len()), 0), [(4096, 8192)]);
+        assert_eq!(runs(&sent, &title, (0, title.len()), 0), []);
+        // A page that is not there: goes up, and again the next time.
+        sent.changed((0, title.len()), 0, |_, _| false, |a, b| assert_eq!((a, b), (0, title.len())));
+        assert_eq!(runs(&sent, &title, (0, title.len()), 0), [(0, title.len())]);
     }
 
     #[test]

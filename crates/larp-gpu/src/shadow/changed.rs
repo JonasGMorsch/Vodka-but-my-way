@@ -5,30 +5,29 @@
 //! object. In a drive some thirty objects of half a megabyte to two and a
 //! half are closed every other frame, 17 MB a frame, with nine tenths of
 //! their bytes as they were at the close before. Here a copy that is closed
-//! often keeps, in the PC's memory, the bytes its newest upload left on the
-//! card; a close holds the title's bytes against them and sends the runs
-//! that differ.
+//! often keeps marks ([`crate::safecopy::marks_known`], 64 bits for 256 bytes)
+//! of the bytes its newest upload left on the card; a close holds the marks
+//! of the title's bytes against them and sends the runs that differ.
 //!
 //! Whose copies, and why what is kept is what the card holds: as for
 //! [`super::unchanged`]. The layer's uploads are the only writers of a
 //! buffer object's copy while the object is in its class, uploads are
-//! numbered as they are cut, and the bytes kept count only while no other
-//! upload was cut since. They change under the copy's own lock
+//! numbered as they are cut, and the marks count only while no other upload
+//! was cut since. A run's marks are taken again once it is copied: written
+//! meanwhile, the copy goes up whole the next time. They change under the copy's own lock
 //! (`Shadow::closing`) alone.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// What is compared, and left out, as one.
-const BLOCK: usize = 256;
-/// Title bytes taken into memory of ours at a time.
+const BLOCK: usize = crate::safecopy::MARKED;
+/// Marked at a time.
 const CHUNK: usize = 4096;
 /// Equal bytes between two runs up to which they go up as one copy.
 const GAP: usize = 4096;
 /// Smaller objects go up whole.
 const LEAST: u64 = 64 << 10;
-/// What all copies keep together, at most.
-const MOST_KEPT: u64 = 512 << 20;
 /// Closes passed over before the first look: an object written once or
 /// twice more after its first use keeps nothing.
 const FIRST_PASS: u8 = 2;
@@ -37,7 +36,7 @@ const MOST_MISSES: u8 = 6;
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::copy_off_lock() && std::env::var("LARP_OBJECT_CHANGED").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| super::copy_off_lock() && crate::safecopy::marks_supported() && std::env::var("LARP_OBJECT_CHANGED").is_ok_and(|v| v.trim() == "1"))
 }
 
 static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -48,8 +47,9 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(super) struct Kept(Mutex<State>);
 
 struct State {
-    /// The bytes on the card once upload `cut` is there (empty: none kept).
-    bytes: Vec<u8>,
+    /// Of the bytes on the card once upload `cut` is there (empty: none
+    /// kept).
+    marks: Vec<u64>,
     cut: u64,
     pass: u8,
     misses: u8,
@@ -60,59 +60,55 @@ struct State {
 pub(super) enum Close {
     /// Whole, as ever.
     Whole,
-    /// These runs of the bytes kept (offset, length), none if nothing
+    /// These runs of the title's bytes (offset, length), none if nothing
     /// changed.
     Runs(Vec<(usize, usize)>),
 }
 
 impl Kept {
     pub(super) const fn new() -> Kept {
-        Kept(Mutex::new(State { bytes: Vec::new(), cut: 0, pass: FIRST_PASS, misses: 0 }))
+        Kept(Mutex::new(State { marks: Vec::new(), cut: 0, pass: FIRST_PASS, misses: 0 }))
     }
 
     /// A close of a copy of `len` bytes whose newest upload is `newest`:
-    /// `read` gives the title's bytes at an offset (false: not readable).
+    /// `read` gives the marks of the title's bytes from an offset on (false:
+    /// not readable).
     /// The caller sends what comes back and notes it ([`Kept::sent`]).
-    fn close(&self, len: usize, newest: u64, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Close {
+    fn close(&self, len: usize, newest: u64, mut read: impl FnMut(usize, &mut [u64]) -> bool) -> Close {
         let s = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner());
         if s.pass > 0 {
             s.pass -= 1;
             return Close::Whole;
         }
-        let known = s.bytes.len() == len && s.cut == newest;
-        // Whatever comes of this close, the bytes count again only once its
+        let blocks = len.div_ceil(BLOCK);
+        let known = s.marks.len() == blocks && s.cut == newest;
+        // Whatever comes of this close, the marks count again only once its
         // uploads are noted.
         s.cut = 0;
-        if s.bytes.len() != len {
-            if KEPT_BYTES.load(Relaxed) + len as u64 > MOST_KEPT {
-                s.pass = u8::MAX;
-                return Close::Whole;
-            }
-            KEPT_BYTES.fetch_add(len as u64, Relaxed);
-            KEPT_BYTES.fetch_sub(s.bytes.len() as u64, Relaxed);
-            s.bytes = vec![0; len];
+        if s.marks.len() != blocks {
+            KEPT_BYTES.fetch_add(8 * blocks as u64, Relaxed);
+            KEPT_BYTES.fetch_sub(8 * s.marks.len() as u64, Relaxed);
+            s.marks = vec![0; blocks];
         }
         if !known {
-            if !read(0, &mut s.bytes) {
-                return Close::Whole;
-            }
-            return Close::Runs(vec![(0, len)]);
+            return if read(0, &mut s.marks) { Close::Runs(vec![(0, len)]) } else { Close::Whole };
         }
-        let mut buffer = [0u8; CHUNK];
+        let mut now = [0u64; CHUNK / BLOCK];
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut sent = 0;
-        for (n, kept) in s.bytes.chunks_mut(CHUNK).enumerate() {
+        for (n, kept) in s.marks.chunks_mut(CHUNK / BLOCK).enumerate() {
             let at = n * CHUNK;
-            let new = &mut buffer[..kept.len()];
-            if !read(at, new) {
+            let now = &mut now[..kept.len()];
+            if !read(at, now) {
                 return Close::Whole;
             }
-            for (i, (new, old)) in new.chunks(BLOCK).zip(kept.chunks_mut(BLOCK)).enumerate() {
-                if same(new, old) {
+            for (i, (now, kept)) in now.iter().zip(kept).enumerate() {
+                if now == kept {
                     continue;
                 }
-                old.copy_from_slice(new);
-                let (from, to) = (at + i * BLOCK, at + i * BLOCK + new.len());
+                *kept = *now;
+                let from = at + i * BLOCK;
+                let to = (from + BLOCK).min(len);
                 match runs.last_mut() {
                     Some((start, long)) if from - (*start + *long) <= GAP => {
                         sent += to - (*start + *long);
@@ -138,31 +134,48 @@ impl Kept {
     }
 
     /// The runs of the close are cut, the last as `cut` (or, with none, the
-    /// newest upload still is `cut`): the card will hold the bytes kept.
+    /// newest upload still is `cut`): the card will hold what the marks are of.
     pub(super) fn sent(&self, cut: u64) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).cut = cut;
     }
 
-    /// The bytes kept, for the runs' copies.
-    pub(super) fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(&self.0.lock().unwrap_or_else(|e| e.into_inner()).bytes)
+    /// Whether the marks of `runs` still are those of the title's bytes
+    /// ([`Kept::close`]'s `read`), now that they are copied.
+    fn still(&self, runs: &[(usize, usize)], mut read: impl FnMut(usize, &mut [u64]) -> bool) -> bool {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = [0u64; CHUNK / BLOCK];
+        runs.iter().all(|&(at, len)| {
+            let first = at / BLOCK;
+            s.marks[first..(at + len).div_ceil(BLOCK)].chunks(CHUNK / BLOCK).enumerate().all(|(n, kept)| {
+                let now = &mut now[..kept.len()];
+                read(first * BLOCK + n * CHUNK, now) && now == kept
+            })
+        })
     }
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
         let s = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        KEPT_BYTES.fetch_sub(s.bytes.len() as u64, Relaxed);
+        KEPT_BYTES.fetch_sub(8 * s.marks.len() as u64, Relaxed);
     }
 }
 
-/// Whether two blocks are equal, looked at whole (a loop the compiler makes
-/// wide loads of).
-fn same(a: &[u8], b: &[u8]) -> bool {
-    let (Ok(a), Ok(b)) = (<&[u8; BLOCK]>::try_from(a), <&[u8; BLOCK]>::try_from(b)) else {
-        return a == b;
-    };
-    a.iter().zip(b).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+/// The marks of the `len` bytes at `start`, from `at` on; a last block in
+/// part is marked with zeros behind it.
+fn marks(start: usize, len: usize, at: usize, into: &mut [u64]) -> bool {
+    let whole = ((len - at) / BLOCK).min(into.len());
+    let (blocks, tail) = into.split_at_mut(whole);
+    if !crate::safecopy::marks_known((start + at) as *const u8, blocks) {
+        return false;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    let from = at + whole * BLOCK;
+    let mut last = [0u8; BLOCK];
+    crate::safecopy::copy_known((start + from) as *const u8, last.as_mut_ptr(), len - from)
+        && crate::safecopy::marks_known(last.as_ptr(), tail)
 }
 
 /// How the close of `shadow` goes up, its own lock held (`Shadow::closing`).
@@ -171,11 +184,15 @@ pub(super) fn close(shadow: &super::Shadow) -> Close {
     if !on() || shadow.len < LEAST || !object.in_class() || shadow.object_direct.is_some() || shadow.readback.is_some() {
         return Close::Whole;
     }
-    let how = shadow.kept.close(object.len, shadow.sent.newest(), |at, into| {
-        crate::host::read_title((object.start + at) as *const u8, into)
-    });
+    let how = shadow.kept.close(object.len, shadow.sent.newest(), |at, into| marks(object.start, object.len, at, into));
     // (Asked after the bytes are read, as `unchanged::same` does.)
     if object.in_class() { how } else { Close::Whole }
+}
+
+/// `runs` of `object`'s bytes are copied: whether what was copied is what
+/// `kept` has marks of.
+pub(super) fn copied(kept: &Kept, object: &crate::bufobj::Object, runs: &[(usize, usize)]) -> bool {
+    kept.still(runs, |at, into| marks(object.start, object.len, at, into))
 }
 
 pub(super) fn line(frames: f64) {
@@ -185,7 +202,7 @@ pub(super) fn line(frames: f64) {
     let [closes, bytes, sent, runs] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "buffer objects' closes per frame (LARP_OBJECT_CHANGED): {closes:.1} compared of {:.2} MB, {:.2} MB of them sent in {runs:.0} \
-         copies; {:.0} MB kept",
+         copies; {:.1} MB of marks kept",
         bytes / 1e6,
         sent / 1e6,
         KEPT_BYTES.load(Relaxed) as f64 / 1e6
@@ -221,10 +238,7 @@ mod tests {
                 card.copy_from_slice(&title);
                 title[next(len)] ^= 1;
             }
-            let how = kept.close(len, cuts, |at, into| {
-                into.copy_from_slice(&title[at..at + into.len()]);
-                true
-            });
+            let how = kept.close(len, cuts, |at, into| marks(title.as_ptr() as usize, len, at, into));
             match how {
                 Close::Whole => {
                     cuts += 1;
@@ -233,13 +247,19 @@ mod tests {
                 }
                 Close::Runs(runs) => {
                     parts += usize::from(runs != [(0, len)]);
-                    kept.with(|bytes| {
-                        for &(at, n) in &runs {
-                            cuts += 1;
-                            card[at..at + n].copy_from_slice(&bytes[at..at + n]);
-                        }
-                    });
-                    kept.sent(cuts);
+                    for &(at, n) in &runs {
+                        cuts += 1;
+                        card[at..at + n].copy_from_slice(&title[at..at + n]);
+                    }
+                    assert!(kept.still(&runs, |at, into| marks(title.as_ptr() as usize, len, at, into)));
+                    // Written after its copy: not noted, so it goes up whole.
+                    if let Some(&(at, _)) = runs.first().filter(|_| round % 9 == 0) {
+                        title[at] ^= 0x40;
+                        assert!(!kept.still(&runs, |at, into| marks(title.as_ptr() as usize, len, at, into)));
+                        title[at] ^= 0x40;
+                    } else {
+                        kept.sent(cuts);
+                    }
                 }
             }
             assert!(card == title, "round {round}");
@@ -251,7 +271,7 @@ mod tests {
     fn a_page_that_cannot_be_read_goes_the_old_way_and_forgets() {
         let len = 100_000;
         let kept = Kept::new();
-        let good = |_: usize, into: &mut [u8]| {
+        let good = |_: usize, into: &mut [u64]| {
             into.fill(3);
             true
         };

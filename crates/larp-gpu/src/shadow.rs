@@ -182,7 +182,7 @@ pub(crate) struct Shadow {
     /// upload carried, for a close that would send the same again
     /// ([`unchanged`]).
     sent: unchanged::Sent,
-    /// Of such a copy closed often: the bytes its newest upload left on the
+    /// Of such a copy closed often: marks of what its newest upload left on the
     /// card, for a close that changed little ([`changed`]).
     kept: changed::Kept,
     /// Held by a close of the copy that reads with the uploads' lock let go
@@ -6011,7 +6011,7 @@ fn close_off_lock(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
-/// A close that sends `runs` (offset, length) of the bytes the copy keeps
+/// A close that sends `runs` (offset, length) of the title's bytes
 /// ([`changed`]), out of one piece of upload memory; called and ordered as
 /// [`close_off_lock`], the copy's own lock held. False, with nothing
 /// queued: no upload memory, and the close goes on as a whole one.
@@ -6042,21 +6042,25 @@ fn close_in_runs(shadow: &Arc<Shadow>, runs: &[(usize, usize)]) -> bool {
                     let writing = OWNED_WRITERS.enter(sends.generation);
                     drop(sends);
                     drop(made);
-                    shadow.kept.with(|kept| {
-                        let mut to = data;
-                        for &(at, len) in runs {
-                            // SAFETY: `bytes` bytes at least at `data`, cut for
-                            // this close alone and read by nobody until
-                            // `writing` is dropped (as in `close_off_lock`);
-                            // the runs lie in the bytes kept.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(kept[at..at + len].as_ptr(), to, len);
-                                to = to.add(len);
-                            }
+                    let mut to = data;
+                    let mut read = true;
+                    for &(at, len) in runs {
+                        // SAFETY: `bytes` bytes at least at `data`, cut for
+                        // this close alone and read by nobody until `writing`
+                        // is dropped (as in `close_off_lock`).
+                        let into = unsafe { std::slice::from_raw_parts_mut(to, len) };
+                        if !crate::host::read_title((object.start + at) as *const u8, into) {
+                            // A page not readable reads as zeros.
+                            into.fill(0);
+                            read = false;
                         }
-                    });
+                        // SAFETY: as above.
+                        to = unsafe { to.add(len) };
+                    }
                     drop(writing);
-                    shadow.kept.sent(cut);
+                    if read && changed::copied(&shadow.kept, object, runs) {
+                        shadow.kept.sent(cut);
+                    }
                     break;
                 }
                 Err(want) => {
