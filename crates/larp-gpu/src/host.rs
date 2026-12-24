@@ -5336,6 +5336,9 @@ pub(crate) struct HostList {
     /// What depth/twin copies made equal on this list when `gpu_work` is
     /// GPU_TWIN_SYNCED (tracks up to 8 concurrent pairs under `LARP_TWIN_VERSIONING`).
     synced_twin: Mutex<TwinSyncTracker>,
+    /// The depth texture whose stencil plane was just given its twin's
+    /// contents, or 0 ([`HostList::stencil_changed`]).
+    stencil_same: std::sync::atomic::AtomicUsize,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
@@ -14145,6 +14148,7 @@ impl Host {
                 compute_run: std::sync::atomic::AtomicU32::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
+                stencil_same: std::sync::atomic::AtomicUsize::new(0),
                 barrier_batches: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
@@ -19751,6 +19755,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        self.stencil_same.store(0, Ordering::Relaxed);
         self.segments.store(0, Ordering::Relaxed);
         self.writing.store(false, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
@@ -19829,6 +19834,7 @@ impl HostList {
     /// this host list since it opened.
     #[inline(always)]
     pub(crate) fn note_gpu_work(&self) {
+        self.stencil_changed();
         self.note_gpu_commands(|| false);
     }
 
@@ -19889,7 +19895,19 @@ impl HostList {
         self.note_gpu_commands(|| true);
     }
 
+    /// What was recorded may write a stencil plane: anything but a direct
+    /// dispatch, which reaches a depth texture only through its twin, and
+    /// the twin only in the unordered access layout. [`TwinSync`] cannot
+    /// speak for a texture with a depth plane twin, whose own plane it does
+    /// not know; into the twin only the stencil plane is copied, though.
+    pub(crate) fn stencil_changed(&self) {
+        if self.stencil_same.load(Ordering::Relaxed) != 0 {
+            self.stencil_same.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn invalidate_twin_contents(&self) {
+        self.stencil_changed();
         if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
         }
@@ -19993,7 +20011,13 @@ impl HostList {
             // only invalidate pairs that reference the written texture itself.
             self.note_gpu_commands(|| true);
             self.invalidate_twin_for(copy.texture.as_raw() as usize);
+            if self.stencil_same.load(Ordering::Relaxed) == copy.texture.as_raw() as usize {
+                self.stencil_changed();
+            }
         } else {
+            if write {
+                self.stencil_changed();
+            }
             self.note_gpu_commands(|| !write);
         }
         if hit {
@@ -20302,6 +20326,14 @@ impl HostList {
                 return true;
             }
         }
+        let stencil = twin.through.is_some() && sub == crate::barriers::WHOLE;
+        if colour && stencil && self.stencil_same.load(Ordering::Relaxed) == depth.texture.as_raw() as usize {
+            // `LARP_STENCIL_SAME=1` leaves the copy out. Off: no gain measured yet.
+            static ON: OnceLock<bool> = OnceLock::new();
+            if *ON.get_or_init(|| std::env::var("LARP_STENCIL_SAME").is_ok_and(|v| v.trim() == "1")) {
+                return false;
+            }
+        }
         let sync = TwinSync::for_copy(
             depth.texture.as_raw() as usize,
             twin.colour.texture.as_raw() as usize,
@@ -20350,7 +20382,16 @@ impl HostList {
                 twin.through.is_some(),
             )
         });
-        crate::cardzones::own(self, "layer: depth textures and their twins");
+        if crate::cardzones::telling() {
+            // SAFETY: a live texture.
+            let d = unsafe { depth.texture.GetDesc() };
+            let way = if colour { "depth to twin" } else { "twin to depth" };
+            crate::cardzones::mark(self, (d.Width << 20 | u64::from(d.Height) << 1 | u64::from(colour)) << 8 | d.Format.0 as u64, || {
+                format!("layer: twins {way} {}x{} format {} slices {}", d.Width, d.Height, d.Format.0, d.DepthOrArraySize).into()
+            });
+        } else {
+            crate::cardzones::own(self, "layer: depth textures and their twins");
+        }
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         let sub = if requested == sub && sync.is_some_and(|range| range.is_whole(depth.shape())) {
             crate::barriers::WHOLE
@@ -20359,6 +20400,8 @@ impl HostList {
         };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
+        let same = if copied && stencil && !colour { depth.texture.as_raw() as usize } else { 0 };
+        self.stencil_same.store(same, Ordering::Relaxed);
         if copied
             && let Some(entry) = known
         {

@@ -2473,6 +2473,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
             list.stated(&read.copies[at], sub, layout, written);
+            // Draws may write it from here without naming it once more.
+            if written && layout != LAYOUT_UNORDERED_ACCESS {
+                list.stencil_changed();
+            }
         });
         if invalidates_twin {
             list.invalidate_twin_contents();

@@ -300,11 +300,16 @@ thread_local! {
     static TELL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether [`tell`] logs, and the twins' copies are timed one by one.
+pub(crate) fn telling() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TWIN_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `LARP_TWIN_LOG=1`, with `LARP_CARD_TIMES=1`: two frames in 600 log each copy between a depth texture and its twin,
 /// and the four kinds of work recorded behind it: whether anything reads what was copied.
 pub(crate) fn tell(what: impl FnOnce() -> String) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("LARP_TWIN_LOG").is_ok_and(|v| v.trim() == "1")) && crate::frame::current() % 600 < 2 {
+    if telling() && crate::frame::current() % 600 < 2 {
         tracing::info!("twin log: frame {} {}", crate::frame::current(), what());
         TELL.set(5);
     }
