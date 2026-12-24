@@ -42,6 +42,11 @@
 //! - `0x2000` `50a1190`, which puts together what a list has twice, by holding
 //!   each entry against all after it: their keys are first put side by side,
 //!   and a key's thing is looked at only once it is found again.
+//! - `0x4000` `2363235`, inside `2363100`, which for each entry of a list goes
+//!   through a whole hash table, place by place, for things with one number:
+//!   sixteen places' marks at once, and on to the next with that number.
+//! - `0x8000` `4de9760`, triangles that hide things: which face away, for
+//!   eight at once (see `occluders`).
 //!
 //! Found by processor counters on the fast drive (12/23): these are where
 //! the title's own threads wait most for memory. What each saves in the
@@ -64,12 +69,14 @@ const LIGHTS: u32 = 0x400;
 const TRIANGLES: u32 = 0x800;
 const SKIN: u32 = 0x1000;
 const TWICE: u32 = 0x2000;
+const WALK: u32 = 0x4000;
+const OCCLUDERS: u32 = 0x8000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 
 #[inline(always)]
-fn at(rva: usize) -> usize {
+pub(super) fn at(rva: usize) -> usize {
     BASE.load(Ordering::Relaxed) + rva
 }
 
@@ -684,6 +691,49 @@ larp_cut_lights:
 17: .float 3.0
 larp_cut_lights_end:
 
+    // esi: the place left, r14d: how many (sixteen to a group), r12: the
+    // groups, ebx: the number wanted, ebp: which bits of it count. The place
+    // to look at next to eax: the next used one with that number, or r14d.
+    .globl larp_cut_walk
+    .globl larp_cut_walk_end
+larp_cut_walk:
+    mov eax, 0x80808080
+    vmovd xmm1, eax
+    vpbroadcastd xmm1, xmm1
+    mov eax, r14d
+    cmp esi, r14d
+    je 5f
+    inc esi
+2:  cmp esi, r14d
+    jae 5f
+    mov ecx, esi
+    shr ecx, 4
+    imul rcx, rcx, 0x190
+    add rcx, r12
+    vpcmpeqb xmm0, xmm1, [rcx + 0x10]
+    vpmovmskb r8d, xmm0
+    xor r8d, 0xffff
+    mov edx, esi
+    and edx, 15
+    shrx r8d, r8d, edx
+    shlx r8d, r8d, edx
+    and esi, -16
+3:  test r8d, r8d
+    je 4f
+    tzcnt edx, r8d
+    blsr r8d, r8d
+    lea r9d, [rdx + 2*rdx]
+    mov r9d, [rcx + 8*r9 + 0x2c]
+    xor r9d, ebx
+    test r9d, ebp
+    jne 3b
+    lea eax, [rsi + rdx]
+    ret
+4:  add esi, 16
+    jmp 2b
+5:  ret
+larp_cut_walk_end:
+
     .globl larp_cut_up
     .globl larp_cut_up_end
 larp_cut_up:
@@ -748,6 +798,8 @@ unsafe extern "C" {
     static larp_cut_cells_end: u8;
     static larp_cut_draws: u8;
     static larp_cut_draws_end: u8;
+    static larp_cut_walk: u8;
+    static larp_cut_walk_end: u8;
     static larp_cut_up: u8;
     static larp_cut_up_end: u8;
     static larp_cut_lights: u8;
@@ -774,7 +826,7 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 14] {
+fn sites() -> [Site; 16] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
@@ -821,6 +873,13 @@ fn sites() -> [Site; 14] {
         s(TWICE, "twice in a list", 0x50a1190,
             &[0x56, 0x57, 0x53, 0x44, 0x8b, 0x49, 0x24, 0x41, 0x83, 0xf9, 0x02, 0x0f, 0x82, 0xba, 0x00, 0x00, 0x00],
             New::Instead(put_together as *const () as usize)),
+        // push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx
+        s(OCCLUDERS, "occluders", 0x4de9760,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            New::Around(super::occluders::occluders as *const () as usize, &super::occluders::AS_WAS)),
+        // mov eax, r14d; cmp esi, r14d; je; inc esi
+        s(WALK, "table walk", 0x2363235, &[0x44, 0x89, 0xf0, 0x44, 0x39, 0xf6, 0x74, 0x2f, 0xff, 0xc6],
+            New::Loop(&raw const larp_cut_walk, &raw const larp_cut_walk_end, 0x236326c)),
         // xor r11d, r11d; nop
         s(COUNTERS, "counters up", 0x4e54033,
             &[0x45, 0x31, 0xdb, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -876,7 +935,7 @@ unsafe fn put(base: usize, site: &Site) -> Result<(), larp_loader::DetourError> 
 }
 
 pub(super) fn install(base: usize, info: &larp_pe::ImageInfo, wanted: u32) {
-    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS | TRIANGLES | SKIN | TWICE) };
+    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS | TRIANGLES | SKIN | TWICE | WALK | OCCLUDERS) };
     let sites: Vec<Site> = sites().into_iter().filter(|s| wanted & s.bit != 0).collect();
     let mut spans: Vec<_> = sites.iter().map(|s| (s.rva as u64, (s.rva + s.old.len()) as u64, None)).collect();
     if let Err(e) = verify_image_spans(base, info, &mut spans) {
@@ -1008,6 +1067,155 @@ larp_test_lights:
             (at(0x550cf4a) as *mut u8).write(0xc3);
         }
         at(0x550cdf7)
+    }
+
+    // u32 walk(code, groups, place, places, number)
+    core::arch::global_asm!(
+        r"
+    .text
+    .globl larp_test_walk
+larp_test_walk:
+    mov rax, [rsp + 0x28]
+    push rbx
+    push rbp
+    push rsi
+    push r12
+    push r13
+    push r14
+    sub rsp, 0x28
+    mov ebx, eax
+    mov ebp, 0x3fffff
+    mov r12, rdx
+    mov esi, r8d
+    xor r13d, r13d
+    mov r14d, r9d
+    call rcx
+    add rsp, 0x28
+    pop r14
+    pop r13
+    pop r12
+    pop rsi
+    pop rbp
+    pop rbx
+    ret
+"
+    );
+    unsafe extern "win64" {
+        fn larp_test_walk(code: usize, groups: *const u8, place: u32, places: u32, number: u32) -> u32;
+    }
+
+    /// The title's loop, asked again until what it finds has the number (what
+    /// it does with others is nothing), and ours.
+    #[test]
+    fn walks_find_the_same() {
+        let Some(base) = image() else { return };
+        // SAFETY: the title's loop, copied, with a table made for it.
+        unsafe {
+            let page = windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(), 0x1000, windows_sys::Win32::System::Memory::MEM_COMMIT | windows_sys::Win32::System::Memory::MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE,
+            ).cast::<u8>();
+            let (from, to) = (0x2363235, 0x236326c);
+            std::ptr::copy_nonoverlapping((base + from) as *const u8, page, to - from);
+            page.add(to - from).write(0xc3);
+            let ours = (&raw const larp_cut_walk) as usize;
+            let mut rng = Rng(0xa1b);
+            for used in [0, 5, 40, 90, 100] {
+                let (mut old, mut new, mut found) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 0);
+                for _ in 0..400 {
+                    let groups = 1 + rng.below(40) as usize;
+                    let mut table: Vec<u8> = (0..groups * 0x190 + 0x10).map(|_| rng.next() as u8).collect();
+                    let number = rng.below(4) as u32 * 0x155555;
+                    for g in 0..groups {
+                        for i in 0..16 {
+                            table[g * 0x190 + 0x10 + i] = if rng.below(100) >= used { 0x80 } else { [0, 1, 0x7f, 0x81, 0xfe, 0xff][rng.below(6) as usize] };
+                            let id = if rng.below(12) == 0 { number } else { rng.next() as u32 } | (rng.next() as u32) << 22;
+                            table[g * 0x190 + 0x2c + 24 * i..][..4].copy_from_slice(&id.to_le_bytes());
+                        }
+                    }
+                    let places = 16 * groups as u32;
+                    let id = |i: u32| {
+                        let at = (i >> 4) as usize * 0x190 + 0x2c + 24 * (i & 15) as usize;
+                        u32::from_le_bytes(table[at..at + 4].try_into().unwrap()) & 0x3fffff
+                    };
+                    let mut all = |code: usize, spent: &mut std::time::Duration| {
+                        let mut list = Vec::new();
+                        let start = std::time::Instant::now();
+                        let mut at = 0;
+                        while at != places {
+                            at = larp_test_walk(code, table.as_ptr(), at, places, number);
+                            if at != places && id(at) == number {
+                                list.push(at);
+                            }
+                        }
+                        *spent += start.elapsed();
+                        list
+                    };
+                    let was = all(page as usize, &mut old);
+                    let is = all(ours, &mut new);
+                    assert!(was == is, "{used} {was:?} {is:?}");
+                    assert!(larp_test_walk(ours, table.as_ptr(), places, places, number) == places);
+                    found += is.len();
+                }
+                println!("walks, {used} % used, {found} found: {} -> {} ns a table", old.as_nanos() / 400, new.as_nanos() / 400);
+            }
+        }
+    }
+
+    /// Boxes and heaps of triangles, some close to the eye, some with odd
+    /// numbers, one after the other into one picture.
+    #[test]
+    fn occluders_are_the_same() {
+        use super::super::occluders::{self, Occluders};
+        let Some(base) = image() else { return };
+        BASE.store(base, Ordering::Release);
+        const SIZE: usize = 0xa900 + 0x700 * 64 + 0x1000;
+        // SAFETY: the title's function, with a picture made for it.
+        unsafe {
+            let theirs: Occluders = std::mem::transmute(at(0x4de9760));
+            occluders::AS_WAS.store(at(0x4de9760), Ordering::Release);
+            let mut kept = 0;
+            for (corners, odd) in [(36, false), (36, true), (300, false), (300, true), (5, true), (1, false)] {
+                let mut rng = Rng(0x0cc1);
+                let (mut old, mut new, mut all) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 0);
+                for _ in 0..60 {
+                    let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                    let mut picture = vec![[0u128; 2]; SIZE / 32];
+                    let floats = picture.as_mut_ptr().cast::<f32>();
+                    // x and y to the picture's 256 x 128 or so, w the distance.
+                    let m = [200.0, unit() * 20.0, 0.0, 0.0, unit() * 20.0, 100.0, 0.0, 0.0, 128.0, 64.0, 1.0, 1.0, 0.0, 0.0, 0.1, 0.0];
+                    std::ptr::copy_nonoverlapping(m.as_ptr(), floats.add(0x18), 16);
+                    floats.add(0x33).write(0.01);
+                    floats.add(0x3c).write(if unit() > 0.0 { 0.02 } else { 1e9 });
+                    floats.add(0x3d).cast::<u32>().write((unit().abs() * 8.0) as u32 & 7);
+                    let mut other = picture.clone();
+                    for _ in 0..80 {
+                        let points = 3 + rng.below(if corners > 36 { 250 } else { 8 }) as usize;
+                        let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                        let (x, y, z) = (unit() * 4.0, unit() * 4.0, 5.0 + unit() * if odd { 3.8 } else { 3.0 });
+                        let mut at_: Vec<Weights> = (0..points).map(|_| Weights([x + unit(), y + unit(), z + unit(), unit()])).collect();
+                        if odd && rng.below(4) == 0 {
+                            at_[rng.below(points as u64) as usize].0[rng.below(3) as usize] = [0.0, -0.0, 1e-30, 3.0][rng.below(4) as usize];
+                        }
+                        let list: Vec<u8> = (0..corners + 2).map(|_| rng.below(points as u64) as u8).collect();
+                        let run = |f: Occluders, to: &mut Vec<[u128; 2]>, spent: &mut std::time::Duration| {
+                            let start = std::time::Instant::now();
+                            f(to.as_mut_ptr().cast(), at_.as_ptr().cast(), list.as_ptr(), corners, points as i32, 0);
+                            *spent += start.elapsed();
+                        };
+                        run(theirs, &mut picture, &mut old);
+                        run(occluders::occluders, &mut other, &mut new);
+                        all += corners.div_euclid(3).max(1) as u128;
+                    }
+                    let bytes = |p: &Vec<[u128; 2]>| std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), SIZE).to_vec();
+                    let (a, b) = (bytes(&picture), bytes(&other));
+                    assert!(a == b, "{corners} {odd}: at {:x?}", a.iter().zip(&b).position(|(a, b)| a != b));
+                    kept += picture.as_ptr().cast::<u8>().add(0xf8).cast::<i32>().read();
+                }
+                println!("occluders of {corners} corners: {} -> {} ns a triangle, {kept} kept", old.as_nanos() / all, new.as_nanos() / all);
+            }
+            assert!((5000..1_000_000).contains(&kept));
+        }
     }
 
     #[test]

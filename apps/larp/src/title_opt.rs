@@ -31,6 +31,7 @@ fn recomp_owns(_rva: usize) -> bool {
     false
 }
 
+mod occluders;
 mod priority_scan;
 mod rt_collector;
 mod skin;
