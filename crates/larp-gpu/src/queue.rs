@@ -285,7 +285,7 @@ fn send_late(
     }
 }
 
-/// `LARP_SUBMIT_AHEAD_TRANSLATE` (default on, with `LARP_SUBMIT_AHEAD=1`
+/// `LARP_SUBMIT_AHEAD_TRANSLATE` (default on, with `LARP_SUBMIT_AHEAD`
 /// only): the layer thread also waits for the lists' translation. `0` waits on
 /// the title's thread and hands over the finished lists.
 ///
