@@ -715,11 +715,11 @@ fn trimmed(t: &HeapEvents, state: PageState) -> usize {
     state.cursor - (state.cursor % t.transient.trim).min(state.left)
 }
 
-/// `LARP_TRANSIENT_USED=1`: of a page given back, only what its context
-/// wrote goes up ([`leaving_page`]).
+/// Of a page given back, only what its context wrote goes up
+/// ([`leaving_page`]); `LARP_TRANSIENT_USED=0` sends pages whole.
 fn used_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_TRANSIENT_USED").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("LARP_TRANSIENT_USED").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// A context is about to leave its page, which its state still names: its

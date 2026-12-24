@@ -1,5 +1,5 @@
-//! `LARP_HEAP_UNCHANGED=1`: of the title's large cache write-backs, only what
-//! the card does not hold already goes up.
+//! Of the title's large cache write-backs, only what the card does not hold
+//! already goes up (`LARP_HEAP_UNCHANGED=0`: all of it).
 //!
 //! The title's frame heaps are written back whole once a frame, some ten
 //! megabytes each, and a frame's buffer holds mostly the bytes it held the
@@ -27,7 +27,7 @@ const LEAST: usize = 256 << 10;
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_HEAP_UNCHANGED").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("LARP_HEAP_UNCHANGED").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Equal bytes between two runs up to which they go up as one copy.
