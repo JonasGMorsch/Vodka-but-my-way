@@ -1083,6 +1083,32 @@ pub(crate) struct State {
     indirect_count_pin: Option<IndirectPin>,
 }
 
+/// Which of the shorter ways through a bind are taken (`LARP_BIND_CUTS`, a
+/// mask; all unless set). Each gives what the longer way gives.
+mod bind_cut {
+    /// The hash of a transient table a record at a time.
+    pub(super) const HASH: u32 = 1;
+    /// Whether a stage reads an entry, by the plan's bits.
+    pub(super) const HAS: u32 = 2;
+    /// A stage's reads against its tables' ends, by the furthest of each.
+    pub(super) const BOUNDS: u32 = 4;
+    /// No prefetch of what a carried entry will not look up.
+    pub(super) const CARRIED: u32 = 8;
+
+    #[inline]
+    pub(super) fn on(cut: u32) -> bool {
+        static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MASK.get_or_init(|| {
+            let mask = std::env::var("LARP_BIND_CUTS").ok().and_then(|v| {
+                let v = v.trim();
+                v.strip_prefix("0x").map_or_else(|| v.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok())
+            }).unwrap_or(u32::MAX);
+            tracing::info!("perf: shorter ways through a bind (LARP_BIND_CUTS) mask={mask:#x}");
+            mask
+        }) & cut != 0
+    }
+}
+
 /// Process-invariant runtime optimization flags cached directly on [`State`].
 #[derive(Clone, Copy)]
 struct DrawFlags {
@@ -2871,7 +2897,10 @@ fn snapshot_promoted_slots(
 /// overwritten by an adjacent non-overlapping transient fill and must not rely
 /// on per-slot byte-range invalidation.
 fn transient_reads_in_bounds(
-    stage: &crate::pipeline::host::Stage,
+    srvs: &[(u8, u8, u32, u32, u32)],
+    table_srvs: &[(u8, u8, u32, u8, u32)],
+    bundle: Option<&crate::pipeline::host::BundlePlan>,
+    cbvs: &[(u8, u32, u32)],
     table_slots: &[SlotTable],
 ) -> bool {
     let check = |slot: u8, entry: u32| -> bool {
@@ -2886,13 +2915,24 @@ fn transient_reads_in_bounds(
             None => true,
         }
     };
-    stage.promoted_cbvs.iter().all(|&(slot, entry, _)| check(slot, entry))
-        && stage.promoted_srvs.iter().all(|&(_, slot, entry, _, _)| check(slot, entry))
-        && stage.promoted_table_srvs.iter().all(|&(_, slot, entry, _, _)| check(slot, entry))
-        && stage
-            .promoted_bundle
-            .as_ref()
+    cbvs.iter().all(|&(slot, entry, _)| check(slot, entry))
+        && srvs.iter().all(|&(_, slot, entry, _, _)| check(slot, entry))
+        && table_srvs.iter().all(|&(_, slot, entry, _, _)| check(slot, entry))
+        && bundle
             .is_none_or(|b| b.entries.iter().all(|&(_, _, slot, entry, _)| check(slot, entry)))
+}
+
+impl crate::pipeline::host::PromotedSlots {
+    /// [`transient_reads_in_bounds`], by the furthest entry read of each table.
+    #[inline]
+    fn in_bounds(&self, table_slots: &[SlotTable]) -> bool {
+        self.furthest().all(|(slot, entry)| {
+            table_slots.get(usize::from(slot)).is_none_or(|table| {
+                !matches!(table.described, Described::Transient(_))
+                    || table.transient_count.is_none_or(|count| entry < u32::from(count))
+            })
+        })
+    }
 }
 
 /// Whether the promoted arguments of a stage that reads tables at `slots`
@@ -3993,7 +4033,12 @@ impl Reads<'_> {
     }
 
     fn has(&self, k: u32) -> bool {
-        self.names(k) || self.picks.binary_search(&k).is_ok()
+        if !bind_cut::on(bind_cut::HAS) {
+            return self.names(k) || self.picks.binary_search(&k).is_ok();
+        }
+        // (The bits are of what is named: `TablePlan::named_bits`.)
+        self.bits.get(k as usize / 64).is_some_and(|w| w >> (k % 64) & 1 != 0)
+            || !self.picks.is_empty() && self.picks.binary_search(&k).is_ok()
     }
 
     #[inline(always)]
@@ -4742,6 +4787,14 @@ impl TransientTableCache {
 
     #[inline]
     fn hash(layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> u64 {
+        if bind_cut::on(bind_cut::HASH) {
+            Self::hash_wide(layout, count, entries, records)
+        } else {
+            Self::hash_chain(layout, count, entries, records)
+        }
+    }
+
+    fn hash_chain(layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> u64 {
         let mut h = layout ^ u64::from(count);
         for (&entry, record) in entries.iter().zip(records) {
             for word in [u64::from(entry & TABLE_SHAPE), record[0], record[1], record[2], record[3]] {
@@ -4749,6 +4802,49 @@ impl TransientTableCache {
             }
         }
         h ^ (h >> 32)
+    }
+
+    /// A whole record at each step: the two halves of each of its words, under
+    /// a key of its place, multiplied by each other, and the word itself
+    /// added to the lane beside. (The processor multiplies no 64-bit words
+    /// side by side.) The entries are the layout's: [`Self::lookup`] compares
+    /// them, the hash need not read them.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline]
+    fn hash_wide(layout: u64, count: u32, _: &[u32], records: &[[u64; 4]]) -> u64 {
+        use core::arch::x86_64::*;
+        const K: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut lanes = [0u64; 4];
+        // SAFETY: AVX2 is of the build's target; unaligned loads and stores
+        // of 32 bytes, of records and of the array.
+        unsafe {
+            let step = _mm256_set1_epi64x(K as i64);
+            let mut key = _mm256_setr_epi64x(
+                0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344, 0xa409_3822_299f_31d0_u64 as i64, 0x082e_fa98_ec4e_6c89,
+            );
+            let mut all = _mm256_set1_epi64x((layout ^ u64::from(count)) as i64);
+            for record in records {
+                let words = _mm256_loadu_si256(record.as_ptr().cast());
+                let keyed = _mm256_xor_si256(words, key);
+                let product = _mm256_mul_epu32(keyed, _mm256_srli_epi64::<32>(keyed));
+                all = _mm256_add_epi64(all, _mm256_add_epi64(product, _mm256_shuffle_epi32::<0b01_00_11_10>(words)));
+                key = _mm256_add_epi64(key, step);
+            }
+            _mm256_storeu_si256(lanes.as_mut_ptr().cast(), all);
+        }
+        // (A product's upper bits never reach the lower by themselves.)
+        let mut h = 0u64;
+        for lane in lanes {
+            h = (h ^ lane ^ (lane >> 32)).wrapping_mul(K);
+            h ^= h >> 29;
+        }
+        h
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[inline]
+    fn hash_wide(layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> u64 {
+        Self::hash_chain(layout, count, entries, records)
     }
 
     // A retained way can span several streaming changes. Stamp just this
@@ -4788,8 +4884,12 @@ impl TransientTableCache {
         let index = hash as usize & (TRANSIENT_SETS - 1);
         let matches = |saved: &[u32], words: &[[u64; 4]]| {
             saved.len() == entries.len() && words.len() == records.len()
-                && saved.iter().zip(entries).all(|(a, b)| (a ^ b) & TABLE_SHAPE == 0)
-                && words.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
+                && saved.iter().zip(entries).fold(0, |all, (a, b)| all | (a ^ b)) & TABLE_SHAPE == 0
+                // (None saved is zero: `cacheable_transient`. As the hash is
+                // the same they nearly always are: no way out in between.)
+                && words.iter().zip(records).fold(0, |all, (a, b)| {
+                    all | (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])
+                }) == 0
         };
         match &mut self.storage {
             TransientStorage::Compact(sets) => sets.get_mut(index)?.find(self.generation, hash, |b| {
@@ -9554,7 +9654,7 @@ impl State {
                 && eligible_but_for_uavs
                 && !promoted_read_only
                 && hoisted_epochs.is_some()
-                && could_keep_promoted(stage.promoted_slots(), &self.compute, &self.table_slots[1])
+                && could_keep_promoted(stage.promoted_slots().map(|s| &**s), &self.compute, &self.table_slots[1])
             {
                 crate::tablefill::add(crate::tablefill::N::StagesIneligibleUav, 1);
             }
@@ -9574,8 +9674,15 @@ impl State {
                 cached_promoted_slot = self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots)
                     .map(PromotedHit::Address);
                 if cached_promoted_slot.is_none()
-                    && transient_reads_in_bounds(stage, table_slots)
                     && let Some(slots) = stage.promoted_slots()
+                    && if bind_cut::on(bind_cut::BOUNDS) {
+                        slots.in_bounds(table_slots)
+                    } else {
+                        transient_reads_in_bounds(
+                            &stage.promoted_srvs, &stage.promoted_table_srvs, stage.promoted_bundle.as_ref(),
+                            &stage.promoted_cbvs, table_slots,
+                        )
+                    }
                     && let Some((tables, table_count)) = snapshot_promoted_slots(
                         slots, roots, table_slots, self.promoted_stage_cache.transient_fill_gen,
                     )
@@ -14648,9 +14755,16 @@ impl State {
             }
             #[cfg(target_arch = "x86_64")]
             let prefetch = self.flags.stand_prefetch && staged_here.is_some();
+            let skip_carried = from_before && !streaming_changed && bind_cut::on(bind_cut::CARRIED);
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
-                if prefetch {
+                // (Not for what is carried from the list before, `carries`
+                // below: nothing of it is looked up here.)
+                if prefetch
+                    && !(skip_carried
+                        && built.before.get(i + 3).is_some_and(|&old| Own::of(old) == Own::None)
+                        && records_eq_nonzero(&built.records[i + 3], &snapshot.entries[i + 3]))
+                {
                     self.staged_memo.prefetch_ahead(&snapshot.entries, i);
                 }
                 let e = built.entries[i];
@@ -18476,6 +18590,41 @@ mod tests {
         state.transient_tables.sync(0, scope, false);
         assert_eq!(slab(&state), initial);
         assert!(!hit(&mut state.transient_tables));
+    }
+
+    /// Tables that differ in one bit go apart, over the few bits the set is
+    /// picked by as well.
+    #[test]
+    fn transient_hash_tells_single_bits_apart_and_fills_every_set() {
+        let entries: Vec<u32> = (0..12).collect();
+        let records: Vec<[u64; 4]> = (0..12u64).map(|i| [0x11 | i << 40, 0x2000 * i, 0, i << 32]).collect();
+        let first = TransientTableCache::hash_wide(0x1000, 12, &entries, &records);
+        let mut seen = std::collections::HashSet::from([first]);
+        let mut sets = [0u32; TRANSIENT_SETS];
+        for i in 0..12 {
+            for bit in 0..256 {
+                let mut other = records.clone();
+                other[i][bit / 64] ^= 1 << (bit % 64);
+                let h = TransientTableCache::hash_wide(0x1000, 12, &entries, &other);
+                assert!(seen.insert(h), "record {i} bit {bit}");
+                sets[h as usize & (TRANSIENT_SETS - 1)] += 1;
+            }
+        }
+        assert!(sets.iter().all(|&n| (48..=150).contains(&n)), "{sets:?}");
+        let before = |r: &[[u64; 4]]| TransientTableCache::hash_chain(0x1000, 12, &entries, r);
+        let time = |hash: &dyn Fn(&[[u64; 4]]) -> u64| {
+            (0..30).map(|_| {
+                let start = std::time::Instant::now();
+                let mut all = 0;
+                for _ in 0..2000 {
+                    all ^= hash(std::hint::black_box(&records));
+                }
+                std::hint::black_box(all);
+                start.elapsed().as_nanos() as f64 / 2000.0
+            }).fold(f64::MAX, f64::min)
+        };
+        println!("hash of 12 records: {:.0} -> {:.0} ns", time(&before),
+            time(&|r| TransientTableCache::hash_wide(0x1000, 12, &entries, r)));
     }
 
     #[test]
@@ -22376,6 +22525,18 @@ mod promoted_stage_cache_tests {
                 }
                 let bundle = (!bundle.entries.is_empty()).then_some(&bundle);
                 let old = collect_promoted_table_slots(&srvs, &table, bundle, &cbvs, roots, tables);
+                if let Some(slots) = promoted_slots(&srvs, &table, bundle, &cbvs) {
+                    for (i, count) in [(0, 1), (1, 3), (2, 0), (3, 9), (4, 40), (5, 2)] {
+                        let mut counted = State::default();
+                        for slot in 0..6 {
+                            counted.set_table_noted(false, slot, 0x2000 + u64::from(slot) * 32, Some(0xAA));
+                            counted.table_slots[0][slot as usize].transient_count = Some(200);
+                        }
+                        counted.table_slots[0][i].transient_count = Some(count);
+                        let tables = &counted.table_slots[0];
+                        assert_eq!(slots.in_bounds(tables), transient_reads_in_bounds(&srvs, &table, bundle, &cbvs, tables));
+                    }
+                }
                 let new = promoted_slots(&srvs, &table, bundle, &cbvs)
                     .and_then(|slots| snapshot_promoted_slots(&slots, roots, tables, 0));
                 assert_eq!(new, old);

@@ -910,6 +910,15 @@ impl Plan {
 pub(crate) struct PromotedSlots {
     slots: [u8; crate::draw::PROMOTED_STAGE_MAX_TABLES],
     len: u8,
+    /// The furthest entry read of each slot's table.
+    furthest: [u32; crate::draw::PROMOTED_STAGE_MAX_TABLES],
+}
+
+impl PromotedSlots {
+    #[inline]
+    pub(crate) fn furthest(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
+        self.iter().copied().zip(self.furthest)
+    }
 }
 
 impl std::ops::Deref for PromotedSlots {
@@ -928,22 +937,27 @@ pub(crate) fn promoted_slots(
 ) -> Option<PromotedSlots> {
     const { assert!(crate::draw::PROMOTED_STAGE_MAX_TABLES <= u8::MAX as usize); }
     let mut out = PromotedSlots::default();
-    for slot in srvs.iter().map(|v| v.1)
-        .chain(table_srvs.iter().map(|v| v.1))
-        .chain(bundle.into_iter().flat_map(|b| b.entries.iter().map(|v| v.2)))
-        .chain(cbvs.iter().map(|v| v.0))
+    for (slot, entry) in srvs.iter().map(|v| (v.1, v.2))
+        .chain(table_srvs.iter().map(|v| (v.1, v.2)))
+        .chain(bundle.into_iter().flat_map(|b| b.entries.iter().map(|v| (v.2, v.3))))
+        .chain(cbvs.iter().map(|v| (v.0, v.1)))
     {
-        if !out.contains(&slot) {
-            *out.slots.get_mut(usize::from(out.len))? = slot;
+        let at = if let Some(at) = out.iter().position(|&s| s == slot) {
+            at
+        } else {
+            let at = usize::from(out.len);
+            *out.slots.get_mut(at)? = slot;
             out.len += 1;
-        }
+            at
+        };
+        out.furthest[at] = out.furthest[at].max(entry);
     }
     Some(out)
 }
 
 impl Stage {
-    pub(crate) fn promoted_slots(&self) -> Option<&[u8]> {
-        self.plan.promoted_slots.get()?.as_deref()
+    pub(crate) fn promoted_slots(&self) -> Option<&PromotedSlots> {
+        self.plan.promoted_slots.get()?.as_ref()
     }
 
     pub(crate) fn translated(&self) -> &Translated {

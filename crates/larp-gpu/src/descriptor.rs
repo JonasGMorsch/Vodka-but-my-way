@@ -2663,11 +2663,14 @@ fn read_records_single_pass<T, O>(
     }
 }
 
-/// Share one acquire fence across up to 32 independent snapshots. As in
-/// `read_striped`, each record is coherent, not necessarily from one instant
-/// across the table. Keep the load injectable for atomic writer-race tests.
+static READ_RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// As the loop of [`read_records_batch`], but entries one after the other in
+/// one group of slots ([`stripe_shift`]) are read under one look at their
+/// stripe before and one after. (A table's entries mostly are neighbours.)
+/// Where a writer came between, each of the run is read again by itself.
 #[inline]
-fn read_records_batch<T, O>(
+fn read_records_runs<T, O>(
     entries: &[T],
     out: &mut [O],
     handle_of: impl Fn(&T) -> u64,
@@ -2676,6 +2679,60 @@ fn read_records_batch<T, O>(
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK: usize = 32;
+    let shift = 5 + stripe_shift();
+    let mut runs: [MaybeUninit<(&'static AtomicU64, u64, usize)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
+    for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
+        let mut count = 0;
+        // (No handle has this group: `shift` is 5 at least.)
+        let mut group = u64::MAX;
+        let mut open = false;
+        for (i, (entry, words)) in entries.iter().zip(out.iter_mut()).enumerate() {
+            let handle = handle_of(entry);
+            if handle == 0 || handle > u64::MAX - 31 {
+                *words = pack([0; 4]);
+                continue;
+            }
+            if handle >> shift != group {
+                group = handle >> shift;
+                let counter = stripe(handle);
+                let before = counter.load(Ordering::Acquire);
+                open = before & STRIPE_WRITERS == 0;
+                runs[count].write((counter, before, i));
+                count += 1;
+            }
+            if open {
+                *words = pack(read(handle));
+            }
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let mut end = entries.len();
+        for run in runs[..count].iter().rev() {
+            // SAFETY: the loop above wrote the first `count`.
+            let (counter, before, start) = unsafe { run.assume_init() };
+            if before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before {
+                for (entry, words) in entries[start..end].iter().zip(&mut out[start..end]) {
+                    let handle = handle_of(entry);
+                    if handle != 0 && handle <= u64::MAX - 31 {
+                        *words = pack(read_striped(handle, || read(handle)));
+                    }
+                }
+            }
+            end = start;
+        }
+    }
+}
+
+/// Share one acquire fence across up to 32 independent snapshots. As in
+/// `read_striped`, each record is coherent, not necessarily from one instant
+/// across the table. Keep the load injectable for atomic writer-race tests.
+#[inline]
+fn read_records_batch<T, O>(
+    entries: &[T],
+    out: &mut [O],
+    handle_of: impl Fn(&T) -> u64,
+    read: impl FnMut(u64) -> [u64; 4],
+    pack: impl Fn([u64; 4]) -> O,
+) {
     assert_eq!(entries.len(), out.len());
     static SINGLE_PASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if entries.len() <= 1 || *SINGLE_PASS.get_or_init(|| {
@@ -2683,6 +2740,22 @@ fn read_records_batch<T, O>(
     }) {
         return read_records_single_pass(entries, out, handle_of, read, pack);
     }
+    if *READ_RUNS.get_or_init(|| crate::perf_flags::env_default_on("LARP_DESC_RUNS", "read neighbouring descriptors under one check")) {
+        return read_records_runs(entries, out, handle_of, read, pack);
+    }
+    read_records_each(entries, out, handle_of, read, pack);
+}
+
+#[inline]
+fn read_records_each<T, O>(
+    entries: &[T],
+    out: &mut [O],
+    handle_of: impl Fn(&T) -> u64,
+    mut read: impl FnMut(u64) -> [u64; 4],
+    pack: impl Fn([u64; 4]) -> O,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const CHUNK: usize = 32;
     let mut pending: [MaybeUninit<(*const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
@@ -3655,6 +3728,53 @@ mod placed_view_tests {
                 }
             }
         });
+    }
+
+    /// Tables, holes, repeats and single slots: both ways of reading.
+    #[test]
+    fn runs_read_what_single_slots_do() {
+        let slots: Vec<[u64; 4]> = (0..4096u64).map(|i| [i * 4 + 1, i * 4 + 2, i * 4 + 3, i * 4 + 4]).collect();
+        let mut seed = 0x9e37_79b9u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let lists: Vec<Vec<u64>> = (0..3000)
+            .map(|_| {
+                let most = if next(9) == 0 { 90 } else { 18 }; let (at, n) = (next(3900), 2 + next(most));
+                (0..n).map(|i| match next(24) {
+                    0 => 0,
+                    1 => u64::MAX - next(31),
+                    2 => slots[next(4096) as usize].as_ptr() as u64,
+                    _ => slots[(at + i) as usize].as_ptr() as u64,
+                }).collect()
+            })
+            .collect();
+        let mut out = vec![[0; 4]; 100];
+        let mut best = [std::time::Duration::MAX; 2];
+        for _ in 0..40 {
+            let start = std::time::Instant::now();
+            for list in &lists {
+                read_records_each(list, &mut out[..list.len()], |&h| h, read_words_4u64, std::convert::identity);
+            }
+            best[0] = best[0].min(start.elapsed());
+            let start = std::time::Instant::now();
+            for list in &lists {
+                read_records_runs(list, &mut out[..list.len()], |&h| h, read_words_4u64, std::convert::identity);
+            }
+            best[1] = best[1].min(start.elapsed());
+        }
+        let records: usize = lists.iter().map(Vec::len).sum();
+        for list in &lists {
+            out.fill([7; 4]);
+            read_records_runs(list, &mut out[..list.len()], |&h| h, read_words_4u64, std::convert::identity);
+            for (&handle, &words) in list.iter().zip(&out) {
+                assert_eq!(words, if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { record_words(handle) });
+            }
+        }
+        println!("records: {:.1} -> {:.1} ns each", best[0].as_nanos() as f64 / records as f64, best[1].as_nanos() as f64 / records as f64);
     }
 
     #[test]
