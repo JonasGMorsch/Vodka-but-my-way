@@ -37,6 +37,11 @@
 //!   through all triangles, unless it is given the answers. Here they are
 //!   given: each triangle is held against eight points at once, in the same
 //!   steps.
+//! - `0x1000` `4e333f0`, the matrices of a skeleton's bones: eight bones at
+//!   once (see `skin`).
+//! - `0x2000` `50a1190`, which puts together what a list has twice, by holding
+//!   each entry against all after it: their keys are first put side by side,
+//!   and a key's thing is looked at only once it is found again.
 //!
 //! Found by processor counters on the fast drive (12/23): these are where
 //! the title's own threads wait most for memory. What each saves in the
@@ -57,6 +62,8 @@ const COUNTERS: u32 = 0x100;
 const JOBS: u32 = 0x200;
 const LIGHTS: u32 = 0x400;
 const TRIANGLES: u32 = 0x800;
+const SKIN: u32 = 0x1000;
+const TWICE: u32 = 0x2000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_AS_WAS: AtomicUsize = AtomicUsize::new(0);
@@ -379,6 +386,83 @@ unsafe fn find_eight(
     }
 }
 
+// 50a1190 -------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Use {
+    _0: u64,
+    /// The thing used; at 0x14 of it a word, below 0 where uses may be joined.
+    key: *const u8,
+    _10: u16,
+    a: u16,
+    b: u32,
+    _18: u32,
+    c: u16,
+    d: u16,
+}
+
+/// Joins to each use the later ones of the same thing, whose keys become 0.
+/// (AVX2 is there: `install`.)
+#[target_feature(enable = "avx2")]
+unsafe extern "win64" fn put_together(list: *const u8) {
+    use std::arch::x86_64::*;
+    const FEW: usize = 256;
+    // SAFETY: the title's argument: how many uses at 0x24, where at 0x28.
+    unsafe {
+        let n = list.add(0x24).cast::<u32>().read() as usize;
+        let uses = list.add(0x28).cast::<*mut Use>().read_unaligned();
+        if n < 2 {
+            return;
+        }
+        // Three more, for the last read of four.
+        let mut few = std::mem::MaybeUninit::<[u64; FEW + 4]>::uninit();
+        let mut many = Vec::new();
+        let keys: *mut u64 = if n <= FEW {
+            few.as_mut_ptr().cast()
+        } else {
+            many.reserve_exact(n + 4);
+            many.as_mut_ptr()
+        };
+        for i in 0..n {
+            keys.add(i).write((*uses.add(i)).key as u64);
+        }
+        for i in n..n + 4 {
+            keys.add(i).write(0);
+        }
+        for i in 0..n - 1 {
+            let key = keys.add(i).read();
+            if key == 0 {
+                continue;
+            }
+            let wanted = _mm256_set1_epi64x(key as i64);
+            let mut from = i + 1;
+            while from < n {
+                let same = _mm256_cmpeq_epi64(_mm256_loadu_si256(keys.add(from).cast()), wanted);
+                let mut same = _mm256_movemask_pd(_mm256_castsi256_pd(same));
+                if same != 0 {
+                    if (key as *const u8).add(0x14).cast::<i16>().read() >= 0 {
+                        break;
+                    }
+                    let to = &mut *uses.add(i);
+                    while same != 0 {
+                        let j = from + same.trailing_zeros() as usize;
+                        same &= same - 1;
+                        let other = &mut *uses.add(j);
+                        to.a |= other.a;
+                        to.b |= other.b;
+                        to.c |= other.c;
+                        to.d |= other.d & 0x1f;
+                        other.key = std::ptr::null();
+                        keys.add(j).write(0);
+                    }
+                }
+                from += 4;
+            }
+        }
+    }
+}
+
 // 4eea9a0 -------------------------------------------------------------------
 
 /// The frame's jobs, 32 bytes each: an object (if bit 0 of the word at 12 is
@@ -690,7 +774,7 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 12] {
+fn sites() -> [Site; 14] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
@@ -729,6 +813,14 @@ fn sites() -> [Site; 12] {
         s(TRIANGLES, "points in triangles", 0x4da0750,
             &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
             New::Around(blend as *const () as usize, &BLEND_AS_WAS)),
+        // the same
+        s(SKIN, "skin", 0x4e333f0,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            New::Around(super::skin::skin as *const () as usize, &super::skin::AS_WAS)),
+        // push rsi; push rdi; push rbx; mov r9d, [rcx + 0x24]; cmp r9d, 2; jb
+        s(TWICE, "twice in a list", 0x50a1190,
+            &[0x56, 0x57, 0x53, 0x44, 0x8b, 0x49, 0x24, 0x41, 0x83, 0xf9, 0x02, 0x0f, 0x82, 0xba, 0x00, 0x00, 0x00],
+            New::Instead(put_together as *const () as usize)),
         // xor r11d, r11d; nop
         s(COUNTERS, "counters up", 0x4e54033,
             &[0x45, 0x31, 0xdb, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -784,7 +876,7 @@ unsafe fn put(base: usize, site: &Site) -> Result<(), larp_loader::DetourError> 
 }
 
 pub(super) fn install(base: usize, info: &larp_pe::ImageInfo, wanted: u32) {
-    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS | TRIANGLES) };
+    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS | TRIANGLES | SKIN | TWICE) };
     let sites: Vec<Site> = sites().into_iter().filter(|s| wanted & s.bit != 0).collect();
     let mut spans: Vec<_> = sites.iter().map(|s| (s.rva as u64, (s.rva + s.old.len()) as u64, None)).collect();
     if let Err(e) = verify_image_spans(base, info, &mut spans) {
@@ -916,6 +1008,176 @@ larp_test_lights:
             (at(0x550cf4a) as *mut u8).write(0xc3);
         }
         at(0x550cdf7)
+    }
+
+    #[test]
+    fn lists_are_put_together_the_same() {
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with lists made for it.
+        unsafe {
+            type Join = unsafe extern "win64" fn(*const u8);
+            let theirs: Join = std::mem::transmute(base + 0x50a1190);
+            for (sizes, twice, n) in [(0..70, 20, 30_000), (250..262, 20, 1000), (3..4, 5, 20_000), (8..9, 5, 20_000), (24..25, 5, 10_000), (80..81, 5, 3000)] {
+                let mut rng = Rng(0x7171);
+                let things: Vec<[u16; 32]> = (0..600).map(|_| std::array::from_fn(|_| rng.next() as u16)).collect();
+                let (mut old, mut new) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+                for _ in 0..n {
+                    let count = sizes.start + rng.below((sizes.end - sizes.start) as u64) as usize;
+                    let mut uses: Vec<[u64; 4]> = (0..count).map(|_| std::array::from_fn(|_| rng.next())).collect();
+                    for i in 0..count {
+                        uses[i][1] = match rng.below(100) {
+                            0..5 => 0,
+                            v if v < 5 + twice && i > 0 => uses[rng.below(i as u64) as usize][1],
+                            _ => things[rng.below(600) as usize].as_ptr() as u64,
+                        };
+                    }
+                    let run = |join: Join, uses: &[[u64; 4]], spent: &mut std::time::Duration| {
+                        let mut best = std::time::Duration::MAX;
+                        let mut mine = Vec::new();
+                        for _ in 0..3 {
+                            mine = uses.to_vec();
+                            let mut list = [0u32; 12];
+                            list[9] = count as u32;
+                            list.as_mut_ptr().add(10).cast::<u64>().write_unaligned(mine.as_mut_ptr() as u64);
+                            let start = std::time::Instant::now();
+                            join(list.as_ptr().cast());
+                            best = best.min(start.elapsed());
+                        }
+                        *spent += best;
+                        mine
+                    };
+                    let was = run(theirs, &uses, &mut old);
+                    assert!(was == run(put_together, &uses, &mut new));
+                }
+                println!("lists of {sizes:?}: {} -> {} ns a list", old.as_nanos() / n, new.as_nanos() / n);
+            }
+        }
+    }
+
+    /// Skeletons with some bones posed, some not, some hidden, in one part or
+    /// with a second, all bones or a list.
+    #[test]
+    fn skins_are_the_same() {
+        use super::super::skin::{self, Ask, Skin};
+        let Some(base) = image() else { return };
+        BASE.store(base, Ordering::Release);
+        #[repr(C, align(32))]
+        #[derive(Clone, Copy)]
+        struct Block([f32; 16]);
+        // SAFETY: the title's function, with a skeleton made for it.
+        unsafe {
+            let theirs: Skin = std::mem::transmute(at(0x4e333f0));
+            skin::AS_WAS.store(at(0x4e333f0), Ordering::Release);
+            let ask = |skin: Skin, odd: bool, sizes: &[usize], posed: u64, hides: bool, n: usize| {
+                let mut rng = Rng(0x5eed);
+                let (mut all, mut spent, mut bones) = (Vec::new(), std::time::Duration::ZERO, 0);
+                for _ in 0..n {
+                    let total = sizes[rng.below(sizes.len() as u64) as usize];
+                    let own = if rng.below(3) == 0 { 1 + rng.below(total as u64) as usize } else { total };
+                    let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                    // A turn from a random quaternion, scaled a little.
+                    let mut rest: Vec<Block> = (0..total)
+                        .map(|_| {
+                            let q = [unit(), unit(), unit(), unit()];
+                            let l = q.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-3);
+                            let [x, y, z, w] = q.map(|v| v / l);
+                            let k = 1.0 + unit() * 0.1;
+                            Block([
+                                k * (1.0 - 2.0 * (y * y + z * z)), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 0.0,
+                                2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 0.0,
+                                2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y), 0.0,
+                                unit(), unit(), unit() * 2.0, 1.0,
+                            ])
+                        })
+                        .collect();
+                    let places = total + 2;
+                    let mut pose = vec![Block([0.0; 16]); (places * 0x60 + 0x30 + 4 * total + total.div_ceil(32) * 4 + 64).div_ceil(64) + 1];
+                    let words = pose.as_mut_ptr().cast::<f32>();
+                    for i in 0..places * 24 + 12 {
+                        *words.add(i) = unit() * if i % 12 < 4 { 0.7 } else { 1.5 };
+                    }
+                    if odd {
+                        let mut value = || [f32::NAN, f32::INFINITY, 0.0, -0.0, 1e30, -1e-30][rng.below(6) as usize];
+                        let (a, b) = (value(), value());
+                        rest[rng.below(total as u64) as usize].0[rng.below(16) as usize] = a;
+                        *words.add(rng.below(places as u64 * 24) as usize) = b;
+                        rest[rng.below(total as u64) as usize] = Block([0.0; 16]);
+                    }
+                    let tables = pose.as_mut_ptr().cast::<u8>().add(places * 0x60 + 0x30);
+                    let (place, by) = (tables.cast::<i16>(), tables.cast::<i16>().add(total));
+                    let hidden = tables.add(4 * total).cast::<u32>();
+                    let mut parents = Vec::new();
+                    for bone in 0..total {
+                        let up = if bone == 0 { -1 } else { bone.saturating_sub(1 + rng.below(4) as usize) as i16 };
+                        parents.push(up);
+                        let is = rng.below(100) < posed;
+                        place.add(bone).write(if is { rng.below(places as u64 - 1) as i16 } else { -1 });
+                        // The nearest above that is posed.
+                        let mut at = up;
+                        while at >= 0 && place.add(at as usize).read() == -1 && rng.below(50) != 0 {
+                            at = parents[at as usize];
+                        }
+                        by.add(bone).write(at);
+                        if hides && rng.below(6) == 0 {
+                            *hidden.add(bone / 32) |= 1 << (bone % 32);
+                        }
+                    }
+                    let mut part = [0u64; 16];
+                    part[0x30 / 8] = rest.as_ptr() as u64;
+                    part[0x40 / 8] = parents.as_ptr() as u64;
+                    part[0x68 / 8] = (own as u64) << 32;
+                    let mut skeleton = [0u64; 0x200 / 8];
+                    skeleton[0] = pose.as_ptr() as u64;
+                    skeleton[2] = 1;
+                    skeleton[3] = part.as_ptr() as u64;
+                    skeleton[0x198 / 8] = parents.as_ptr().add(own) as u64;
+                    skeleton[0x1a0 / 8] = rest.as_ptr().add(own) as u64;
+                    skeleton[0x1d0 / 8] = own as u64 | (total as u64) << 32;
+                    skeleton[0x1d8 / 8] = places as u64;
+                    let list: Vec<u16> = (0..1 + rng.below(total as u64 * 2)).map(|_| rng.below(total as u64) as u16).collect();
+                    let listed = hides && rng.below(2) == 0;
+                    let zeros = rng.below(4) == 0;
+                    let count = if listed { list.len() } else { total };
+                    let mut out = vec![Block([7.0; 16]); (count + 2).next_multiple_of(4)];
+                    let ask = Ask {
+                        skeleton: skeleton.as_ptr().cast(),
+                        out: out.as_mut_ptr().cast(),
+                        kind: 1,
+                        bones: if listed { list.as_ptr() } else { std::ptr::null() },
+                        count: list.len() as u16,
+                        parts: (hides && rng.below(8) == 0) as u8,
+                        zeros: zeros as u8,
+                    };
+                    // The best of some: the rest is what else the machine does.
+                    let mut best = std::time::Duration::MAX;
+                    for _ in 0..12 {
+                        let start = std::time::Instant::now();
+                        for _ in 0..4 {
+                            skin(&ask);
+                        }
+                        best = best.min(start.elapsed() / 4);
+                    }
+                    spent += best;
+                    bones += count;
+                    all.push(out.iter().flat_map(|b| b.0).map(|v| if v.is_nan() { 1 } else { v.to_bits() }).collect::<Vec<_>>());
+                }
+                (all, spent.as_nanos() as f64 / bones as f64)
+            };
+            let any: Vec<usize> = (1..90).collect();
+            type Case<'a> = (bool, &'a [usize], u64, bool, usize);
+            let cases: [Case; 8] = [
+                (false, &any, 50, true, 4000), (true, &any, 50, true, 8000), (false, &[1], 50, false, 5000),
+                (false, &[4], 50, false, 3000), (false, &[8], 100, false, 3000), (false, &[60], 100, false, 1000),
+                (false, &[60], 50, false, 1000), (false, &[60], 5, false, 1000),
+            ];
+            for (odd, sizes, posed, hides, n) in cases {
+                let (was, old) = ask(theirs, odd, sizes, posed, hides, n);
+                let (is, new) = ask(skin::skin, odd, sizes, posed, hides, n);
+                let wrong = was.iter().zip(&is).filter(|(a, b)| a != b).count();
+                println!("skin of {:?}.. bones, {posed} % posed: {old:.0} -> {new:.0} ns a bone; {wrong} of {n} differ", sizes[0]);
+                assert!(wrong == 0);
+            }
+        }
     }
 
     /// Points in meshes of random triangles, blended by the title's function
