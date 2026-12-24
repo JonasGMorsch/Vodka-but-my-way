@@ -66,6 +66,9 @@
     (0xce30cb330ef34306, OptProfile::AggressiveSinkRemat),
     (0xcf4ce294accdd428, OptProfile::Aggressive),
     (0xd1934235b4c1a802, OptProfile::AggressiveSinkRemat),
+    // 86 -> 64 registers (16 waves for 11): 0.45-0.58 -> under 0.17 ms a frame at 4K. Checked by
+    // the validator and by pictures of a drive, not by the shadow test.
+    (0xd894b34b80070ea1, OptProfile::BalancedWide),
     (0xdafaedf3b3cf3c09, OptProfile::AggressiveRemat),
     (0xdb18772fff8e2c62, OptProfile::AggressiveSinkRemat),
     (0xdbdad6ff83aadb1c, OptProfile::AggressiveSinkRemat),
