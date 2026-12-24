@@ -17,7 +17,7 @@
 //! meanwhile, the copy goes up whole the next time. They change under the
 //! copy's own lock (`Shadow::closing`) alone.
 //!
-//! **Taken buffers** (`crate::wcheap`, `LARP_TAKEN_TWIN=1`). Shaders write
+//! **Taken buffers** (`crate::wcheap`, `LARP_TAKEN_TWIN=0` sends them whole). Shaders write
 //! those in place, and a close puts the title's bytes back over what they
 //! left, so what was last sent does not say what the copy holds, and all of
 //! it is due at each close: 8 MB a frame, nineteen twentieths as at the
@@ -59,7 +59,7 @@ fn twins() -> bool {
     *ON.get_or_init(|| {
         // (Two ways the uploads can go that know nothing of a twin.)
         let elsewhere = super::owned_early_enabled() || crate::host::prelude_uploads_on();
-        let on = on() && std::env::var("LARP_TAKEN_TWIN").is_ok_and(|v| v.trim() == "1");
+        let on = on() && !std::env::var("LARP_TAKEN_TWIN").is_ok_and(|v| v.trim() == "0");
         if on && elsewhere {
             tracing::warn!("LARP_TAKEN_TWIN: not with LARP_OWNED_EARLY or LARP_PRELUDE_UPLOADS, off");
         }

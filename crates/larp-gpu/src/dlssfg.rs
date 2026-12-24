@@ -1093,6 +1093,8 @@ pub(crate) struct XefgInputs {
     pub(crate) vectors_jittered: bool,
     pub(crate) vectors_at_output: bool,
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+    /// Held, no later frame's inputs are copied into `depth` and `vectors`.
+    pub(crate) pair: Box<dyn std::any::Any + Send>,
 }
 
 /// What neural rendering ([`crate::dlss::nr`]) reads of the frame the title
@@ -1176,6 +1178,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_jittered: i.vectors_jittered,
         vectors_at_output: i.vectors_at_output,
         camera,
+        pair: Box::new(i.copies.clone()),
     })
 }
 
