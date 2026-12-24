@@ -60,6 +60,7 @@ mod objdirect;
 pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
     unchanged::line(frames);
+    changed::line(frames);
     OWNED_WRITERS.line(frames);
 }
 
@@ -181,6 +182,9 @@ pub(crate) struct Shadow {
     /// upload carried, for a close that would send the same again
     /// ([`unchanged`]).
     sent: unchanged::Sent,
+    /// Of such a copy closed often: the bytes its newest upload left on the
+    /// card, for a close that changed little ([`changed`]).
+    kept: changed::Kept,
     /// Held by a close of the copy that reads with the uploads' lock let go
     /// ([`close_off_lock`]), from before its cut until its bytes are in
     /// its piece: closes of one copy cut and read one after the other.
@@ -2872,6 +2876,7 @@ impl Shadow {
             uploaded: None,
             object_direct: None,
             sent: unchanged::Sent::new(),
+            kept: changed::Kept::new(),
             closing: Mutex::new(()),
             readback: None,
             held: Default::default(),
@@ -5212,6 +5217,9 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
         crate::host::release_each(released, |arena| unsafe { arena.GetDesc() }.Width);
     }
 }
+/// `LARP_OBJECT_CHANGED`: of an object closed again, only what changed.
+mod changed;
+
 /// `LARP_UNLOCK_SKIP_UNCHANGED=1` (opt-in, default off; needs
 /// [`copy_off_lock`]): a close of a buffer object whose title bytes are
 /// those its newest upload carried sends nothing.
@@ -5351,6 +5359,11 @@ mod unchanged {
             s.misses = (s.misses + 1).min(MOST_MISSES);
             s.pass = (1 << s.misses) - 1;
             false
+        }
+
+        /// The number of the newest upload cut.
+        pub(super) fn newest(&self) -> u64 {
+            self.state().cuts
         }
 
         /// With `OWNED_SENDS` held, in the section that queues it: an
@@ -5952,6 +5965,11 @@ fn close_off_lock(shadow: &Arc<Shadow>, why: Upload) {
     if matches!(look, unchanged::Look::Probe) && unchanged::same(shadow) {
         return;
     }
+    if let changed::Close::Runs(runs) = changed::close(shadow)
+        && close_in_runs(shadow, &runs)
+    {
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5991,6 +6009,75 @@ fn close_off_lock(shadow: &Arc<Shadow>, why: Upload) {
             }
         }
     }
+}
+
+/// A close that sends `runs` (offset, length) of the bytes the copy keeps
+/// ([`changed`]), out of one piece of upload memory; called and ordered as
+/// [`close_off_lock`], the copy's own lock held. False, with nothing
+/// queued: no upload memory, and the close goes on as a whole one.
+fn close_in_runs(shadow: &Arc<Shadow>, runs: &[(usize, usize)]) -> bool {
+    let Some(object) = &shadow.uploaded else { return false };
+    let bytes: usize = runs.iter().map(|&(_, len)| len).sum();
+    if bytes > 0 {
+        let mut made: Option<crate::staging::Made> = None;
+        loop {
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            match sends.staging.cut_from(bytes as u64, &mut made) {
+                Ok(piece) => {
+                    let (data, mut offset, mut cut) = (piece.data, piece.offset, 0);
+                    for &(at, len) in runs {
+                        cut = shadow.sent.cut();
+                        sends.sends.push(OwnedSend {
+                            copy: shadow.clone(),
+                            upload: piece.buffer.clone(),
+                            dst_at: shadow.base_offset() + at as u64,
+                            offset,
+                            len: len as u64,
+                            arena: piece.arena,
+                        });
+                        offset += len as u64;
+                    }
+                    OWNED_EARLY_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+                    OWNED_WAITING.store(true, Ordering::Release);
+                    let writing = OWNED_WRITERS.enter(sends.generation);
+                    drop(sends);
+                    drop(made);
+                    shadow.kept.with(|kept| {
+                        let mut to = data;
+                        for &(at, len) in runs {
+                            // SAFETY: `bytes` bytes at least at `data`, cut for
+                            // this close alone and read by nobody until
+                            // `writing` is dropped (as in `close_off_lock`);
+                            // the runs lie in the bytes kept.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(kept[at..at + len].as_ptr(), to, len);
+                                to = to.add(len);
+                            }
+                        }
+                    });
+                    drop(writing);
+                    shadow.kept.sent(cut);
+                    break;
+                }
+                Err(want) => {
+                    drop(sends);
+                    drop(made.take());
+                    match want.make_for_close() {
+                        Some(m) => made = Some(m),
+                        None => return false,
+                    }
+                }
+            }
+        }
+    } else {
+        shadow.kept.sent(shadow.sent.newest());
+    }
+    // The object's last event has these bytes, whether they went up now or
+    // were there (the check hashes them).
+    #[cfg(feature = "diagnostics")]
+    crate::bufobj::check::now(object);
+    let _ = object;
+    true
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
