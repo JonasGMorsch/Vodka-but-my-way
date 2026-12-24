@@ -32,9 +32,11 @@
 //!   at seven points of it. The title goes from point to point until one gets
 //!   over 0.8; here all seven are worked out at once, in the same steps, and
 //!   the same one is taken: the same bits.
-//! - `0x800` `4da09d0`, which finds the triangle a point is in (or nearest
-//!   to), where there are 24 or more: eight at a time, in the same steps, and
-//!   of them only those looked at one by one that better the best so far.
+//! - `0x800` `4da0750`, which blends by where points lie in one mesh of
+//!   triangles: the title looks each point up on its own (`4da09d0`), going
+//!   through all triangles, unless it is given the answers. Here they are
+//!   given: each triangle is held against eight points at once, in the same
+//!   steps.
 //!
 //! Found by processor counters on the fast drive (12/23): these are where
 //! the title's own threads wait most for memory. What each saves in the
@@ -241,100 +243,140 @@ unsafe extern "win64" fn counters_down(graph: *mut u8, row: i16) {
     }
 }
 
-// 4da09d0 -------------------------------------------------------------------
+// 4da0750 -------------------------------------------------------------------
 
-static TRIANGLE_AS_WAS: AtomicUsize = AtomicUsize::new(0);
+static BLEND_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 
-/// How many triangles, and theirs: three rows each, whose products with the
-/// point are its weights in the triangle.
-#[repr(C)]
-struct Triangles {
-    _0: u32,
-    count: i32,
-    rows: *const [[f32; 4]; 3],
-}
+/// Kind, points and how many, the mesh (from 0x24 on: how many triangles, and
+/// their rows, whose products with a point are its weights), what is added
+/// to; and, if both are there, each point's triangle and weights.
+type Blend = unsafe extern "win64" fn(u32, *const [f32; 4], *const f32, u32, *const u8, *mut f32, *const u32, *const Weights);
 
-type TriangleAt = unsafe extern "win64" fn(u32, *const [f32; 4], *const Triangles, *mut [f32; 4]) -> u32;
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct Weights([f32; 4]);
 
-/// Three times the number of the triangle `point` is in, its weights there in
-/// `weights`; the nearest where it is in none: that of the greatest least
-/// weight, if no more weights are below 0 than of the one before.
-unsafe extern "win64" fn triangle_at(kind: u32, point: *const [f32; 4], of: *const Triangles, weights: *mut [f32; 4]) -> u32 {
-    // SAFETY: the title's arguments.
+unsafe extern "win64" fn blend(
+    kind: u32,
+    points: *const [f32; 4],
+    scales: *const f32,
+    count: u32,
+    mesh: *const u8,
+    out: *mut f32,
+    triangles: *const u32,
+    weights: *const Weights,
+) {
+    /// Points whose answers go on the stack.
+    const FEW: usize = 64;
+    // SAFETY: the title's arguments, and its own code with what it asks for.
     unsafe {
-        // Few triangles (its own loop is quicker up to about 20), another
-        // kind, or a point nowhere: the title's own code.
-        if (*of).count < 24 || kind & !2 != 0 || !(*point).iter().take(3).all(|p| p.is_finite()) {
-            let was: TriangleAt = std::mem::transmute(TRIANGLE_AS_WAS.load(Ordering::Relaxed));
-            return was(kind, point, of, weights);
+        let was: Blend = std::mem::transmute(BLEND_AS_WAS.load(Ordering::Relaxed));
+        if kind & !2 != 0 || count < 2 || !triangles.is_null() && !weights.is_null() {
+            return was(kind, points, scales, count, mesh, out, triangles, weights);
         }
-        find_triangle(&*point, (*of).rows, (*of).count as usize, &mut *weights)
+        let n = count as usize;
+        let mut few = std::mem::MaybeUninit::<([u32; FEW], [Weights; FEW])>::uninit();
+        let mut many = (Vec::new(), Vec::new());
+        let (triangles, weights): (*mut u32, *mut Weights) = if n <= FEW {
+            (&raw mut (*few.as_mut_ptr()).0 as _, &raw mut (*few.as_mut_ptr()).1 as _)
+        } else {
+            many.0.reserve_exact(n);
+            many.1.reserve_exact(n);
+            (many.0.as_mut_ptr(), many.1.as_mut_ptr())
+        };
+        let of = mesh.add(0x24).cast::<i32>().read().max(0) as usize;
+        let rows = mesh.add(0x28).cast::<*const [[f32; 4]; 3]>().read_unaligned();
+        for first in (0..n).step_by(8) {
+            if !find_eight(points.add(first), (n - first).min(8), rows, of, triangles.add(first), weights.add(first)) {
+                return was(kind, points, scales, count, mesh, out, std::ptr::null(), std::ptr::null());
+            }
+        }
+        was(kind, points, scales, count, mesh, out, triangles, weights);
     }
 }
 
+/// For each of up to eight points three times the number of the triangle it
+/// is in, and its weights there; the nearest where it is in none: that of the
+/// greatest least weight, if no more weights are below 0 than of the one
+/// before. False if a point is nowhere.
+///
 /// # Safety
-/// `rows` has `count` triangles. (AVX2 and FMA are there: `install`.)
+/// `n` points, room for their answers, `count` triangles. (AVX2 and FMA are
+/// there: `install`.)
 #[target_feature(enable = "avx2,fma")]
-unsafe fn find_triangle(point: &[f32; 4], rows: *const [[f32; 4]; 3], count: usize, weights: &mut [f32; 4]) -> u32 {
+unsafe fn find_eight(
+    points: *const [f32; 4],
+    n: usize,
+    rows: *const [[f32; 4]; 3],
+    count: usize,
+    found: *mut u32,
+    weights: *mut Weights,
+) -> bool {
     use std::arch::x86_64::*;
-    let p = [0, 1, 2].map(|i| _mm256_set1_ps(point[i]));
-    // The fourth weight, of rows' zeros: a zero with some sign.
-    let fourth = 0f32.mul_add(point[2], 0f32.mul_add(point[1], 0.0 * point[0]));
-    *weights = [0.0; 4];
-    let (mut found, mut best, mut below) = (u32::MAX, f32::MIN, 3);
-    let mut first = 0;
-    while first < count {
-        let left = count - first;
-        let mut last = [[[0f32; 4]; 3]; 8];
-        // SAFETY: eight triangles from here on, or a copy of those left.
-        let eight = unsafe {
-            if left >= 8 {
-                rows.add(first).cast::<f32>()
-            } else {
-                std::ptr::copy_nonoverlapping(rows.add(first), last.as_mut_ptr(), left);
-                last.as_ptr().cast::<f32>()
-            }
-        };
-        let weight = |row: usize| {
-            // SAFETY: one row of each of the eight.
-            let two = |i: usize| unsafe {
-                let at = eight.add(4 * row + 12 * i);
-                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(_mm_loadu_ps(at)), _mm_loadu_ps(at.add(48)))
-            };
-            let (a, b, c, d) = (two(0), two(1), two(2), two(3));
-            let (ab, cd) = (_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, d));
-            let (ab2, cd2) = (_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, d));
-            let x = _mm256_shuffle_ps::<0x44>(ab, cd);
-            let y = _mm256_shuffle_ps::<0xee>(ab, cd);
-            let z = _mm256_shuffle_ps::<0x44>(ab2, cd2);
-            _mm256_fmadd_ps(z, p[2], _mm256_fmadd_ps(y, p[1], _mm256_mul_ps(x, p[0])))
-        };
-        let w = [weight(0), weight(1), weight(2)];
-        let least = _mm256_min_ps(_mm256_min_ps(w[0], w[1]), w[2]);
-        let mut better = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_set1_ps(best), least)) as u32;
-        if left < 8 {
-            better &= (1 << left) - 1;
-        }
-        if better != 0 {
-            // SAFETY: plain data of the same size.
-            let (w, least): ([[f32; 8]; 3], [f32; 8]) = unsafe { (std::mem::transmute(w), std::mem::transmute(least)) };
-            while better != 0 {
-                let i = better.trailing_zeros() as usize;
-                better &= better - 1;
-                if best < least[i] {
-                    // (As the title counts them: what is not a number by its sign.)
-                    let minus = w.iter().filter(|w| w[i] != 0.0 && w[i].is_sign_negative()).count();
-                    if minus <= below {
-                        *weights = [w[0][i], w[1][i], w[2][i], fourth];
-                        found = 3 * (first + i) as u32;
-                        (best, below) = (least[i], minus);
-                    }
-                }
+    // SAFETY: the caller's promise; the rest is on the stack.
+    unsafe {
+        let mut turned = [[0f32; 8]; 3];
+        for i in 0..n {
+            let point = &*points.add(i);
+            for axis in 0..3 {
+                turned[axis][i] = point[axis];
             }
         }
-        first += 8;
+        let (px, py, pz) =
+            (_mm256_loadu_ps(turned[0].as_ptr()), _mm256_loadu_ps(turned[1].as_ptr()), _mm256_loadu_ps(turned[2].as_ptr()));
+        let zero = _mm256_setzero_ps();
+        // Times 0 is 0 (with some sign, wanted below) unless one is nowhere.
+        let fourth = _mm256_fmadd_ps(zero, pz, _mm256_fmadd_ps(zero, py, _mm256_mul_ps(zero, px)));
+        if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_UNORD_Q>(fourth, fourth)) != 0 {
+            return false;
+        }
+        let mut best = _mm256_set1_ps(f32::MIN);
+        // Weights below 0, counted down: -3 is three.
+        let mut below = _mm256_set1_epi32(-3);
+        let mut which = _mm256_set1_epi32(-1);
+        let (mut ka, mut kb, mut kc) = (zero, zero, zero);
+        for t in 0..count {
+            let row = rows.add(t).cast::<f32>();
+            let a = _mm256_mul_ps(_mm256_broadcast_ss(&*row), px);
+            let b = _mm256_mul_ps(_mm256_broadcast_ss(&*row.add(4)), px);
+            let c = _mm256_mul_ps(_mm256_broadcast_ss(&*row.add(8)), px);
+            let a = _mm256_fmadd_ps(_mm256_broadcast_ss(&*row.add(1)), py, a);
+            let b = _mm256_fmadd_ps(_mm256_broadcast_ss(&*row.add(5)), py, b);
+            let c = _mm256_fmadd_ps(_mm256_broadcast_ss(&*row.add(9)), py, c);
+            let a = _mm256_fmadd_ps(_mm256_broadcast_ss(&*row.add(2)), pz, a);
+            let b = _mm256_fmadd_ps(_mm256_broadcast_ss(&*row.add(6)), pz, b);
+            let c = _mm256_fmadd_ps(_mm256_broadcast_ss(&*row.add(10)), pz, c);
+            let least = _mm256_min_ps(_mm256_min_ps(a, b), c);
+            let better = _mm256_cmp_ps::<_CMP_LT_OQ>(best, least);
+            // (What is not a number counts by its sign, as in the title.)
+            let na = _mm256_srai_epi32::<31>(_mm256_castps_si256(_mm256_and_ps(a, _mm256_cmp_ps::<_CMP_NEQ_UQ>(a, zero))));
+            let nb = _mm256_srai_epi32::<31>(_mm256_castps_si256(_mm256_and_ps(b, _mm256_cmp_ps::<_CMP_NEQ_UQ>(b, zero))));
+            let nc = _mm256_srai_epi32::<31>(_mm256_castps_si256(_mm256_and_ps(c, _mm256_cmp_ps::<_CMP_NEQ_UQ>(c, zero))));
+            let minus = _mm256_add_epi32(_mm256_add_epi32(na, nb), nc);
+            let take = _mm256_andnot_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(below, minus)), better);
+            best = _mm256_blendv_ps(best, least, take);
+            below = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(below), _mm256_castsi256_ps(minus), take));
+            which = _mm256_castps_si256(_mm256_blendv_ps(
+                _mm256_castsi256_ps(which),
+                _mm256_castsi256_ps(_mm256_set1_epi32(3 * t as i32)),
+                take,
+            ));
+            ka = _mm256_blendv_ps(ka, a, take);
+            kb = _mm256_blendv_ps(kb, b, take);
+            kc = _mm256_blendv_ps(kc, c, take);
+        }
+        let mut numbers = [0u32; 8];
+        let mut kept = [[0f32; 8]; 4];
+        _mm256_storeu_si256(numbers.as_mut_ptr().cast(), which);
+        for (kept, v) in kept.iter_mut().zip([ka, kb, kc, fourth]) {
+            _mm256_storeu_ps(kept.as_mut_ptr(), v);
+        }
+        for i in 0..n {
+            found.add(i).write(numbers[i]);
+            weights.add(i).write(Weights([kept[0][i], kept[1][i], kept[2][i], kept[3][i]]));
+        }
+        true
     }
-    found
 }
 
 // 4eea9a0 -------------------------------------------------------------------
@@ -683,9 +725,10 @@ fn sites() -> [Site; 12] {
         s(LIGHTS, "lights", 0x550cdf7,
             &[0xc5, 0xf8, 0x28, 0x0d, 0xb1, 0x19, 0xc6, 0x00, 0xc5, 0xf8, 0x29, 0x4d, 0xc0],
             New::Loop(&raw const larp_cut_lights, &raw const larp_cut_lights_end, 0x550cf4a)),
-        // push rsi; push rdi; sub rsp, 0x68; vmovaps [rsp + 0x50], xmm11
-        s(TRIANGLES, "triangles", 0x4da09d0, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50],
-            New::Around(triangle_at as *const () as usize, &TRIANGLE_AS_WAS)),
+        // push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx
+        s(TRIANGLES, "points in triangles", 0x4da0750,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            New::Around(blend as *const () as usize, &BLEND_AS_WAS)),
         // xor r11d, r11d; nop
         s(COUNTERS, "counters up", 0x4e54033,
             &[0x45, 0x31, 0xdb, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -875,27 +918,25 @@ larp_test_lights:
         at(0x550cdf7)
     }
 
-    /// Meshes of flat triangles, each as three rows that give the point's
-    /// weights, asked of the title's function and of ours.
+    /// Points in meshes of random triangles, blended by the title's function
+    /// alone and with our answers.
     #[test]
-    fn points_find_the_same_triangles() {
+    fn points_blend_the_same() {
         let Some(base) = image() else { return };
         BASE.store(base, Ordering::Release);
         #[repr(C, align(16))]
         #[derive(Clone, Copy)]
         struct Row([[f32; 4]; 3]);
-        #[repr(C, align(16))]
-        struct Four([f32; 4]);
-        // SAFETY: the title's leaf function, with a mesh made for it.
+        // SAFETY: the title's function, with a mesh made for it.
         unsafe {
-            let theirs: TriangleAt = std::mem::transmute(at(0x4da09d0));
-            TRIANGLE_AS_WAS.store(at(0x4da09d0), Ordering::Release);
-            let ask = |find: TriangleAt, odd: bool, counts: &[i32], n: usize| {
+            let theirs: Blend = std::mem::transmute(at(0x4da0750));
+            BLEND_AS_WAS.store(at(0x4da0750), Ordering::Release);
+            let ask = |blend: Blend, odd: bool, meshes: &[usize], many: &[usize], n: usize| {
                 let mut rng = Rng(0x7ea5);
-                let mut found = Vec::new();
-                let mut spent = std::time::Duration::ZERO;
+                let (mut all, mut spent, mut asked) = (Vec::new(), std::time::Duration::ZERO, 0);
                 for _ in 0..n {
-                    let count = counts[rng.below(counts.len() as u64) as usize];
+                    let count = meshes[rng.below(meshes.len() as u64) as usize];
+                    let points = many[rng.below(many.len() as u64) as usize];
                     let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
                     let mut rows: Vec<Row> = (0..count.max(1))
                         .map(|_| {
@@ -904,40 +945,53 @@ larp_test_lights:
                             Row([[a[0], a[1], a[2], 0.0], [b[0], b[1], b[2], 0.0], [-a[0] - b[0], -a[1] - b[1], 1.0 - a[2] - b[2], 0.0]])
                         })
                         .collect();
-                    let mut point = Four([unit(), unit(), 1.0, 0.0]);
+                    let mut at_: Vec<Weights> = (0..points).map(|_| Weights([unit(), unit(), 1.0, 0.0])).collect();
+                    let scales: Vec<f32> = (0..points).map(|_| unit()).collect();
                     if odd {
                         for _ in 0..rng.below(6) {
                             let i = rng.below(rows.len() as u64) as usize;
-                            let v = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, f32::MIN, 1e38][rng.below(7) as usize];
+                            let v = [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, f32::MIN, 1e38][rng.below(8) as usize];
                             rows[i].0[rng.below(3) as usize][rng.below(3) as usize] = v;
                         }
-                        if rng.below(20) == 0 {
-                            point.0[rng.below(3) as usize] = [f32::NAN, f32::INFINITY, -0.0, 0.0][rng.below(4) as usize];
+                        if rng.below(9) == 0 {
+                            at_[rng.below(points as u64) as usize].0[rng.below(3) as usize] =
+                                [f32::NAN, f32::INFINITY, -0.0, 0.0][rng.below(4) as usize];
                         }
-                        if rng.below(4) == 0 {
-                            // The same triangle twice: the first is to be found.
-                            let (i, j) = (rng.below(rows.len() as u64) as usize, rng.below(rows.len() as u64) as usize);
-                            rows[i] = rows[j];
-                        }
+                        // The same triangle twice: the first is to be found.
+                        let (i, j) = (rng.below(rows.len() as u64) as usize, rng.below(rows.len() as u64) as usize);
+                        rows[i] = rows[j];
                     }
-                    let mesh = Triangles { _0: 0, count, rows: rows.as_ptr().cast() };
-                    let mut weights = Four([0.0; 4]);
+                    let corners: Vec<u16> = (0..3 * count.max(1)).map(|_| rng.below(40) as u16).collect();
+                    let mut mesh = [0u64; 8];
+                    mesh[1] = corners.as_ptr() as u64;
+                    mesh[4] = (count as u64) << 32;
+                    mesh[5] = rows.as_ptr() as u64;
+                    let mut out = [0f32; 40];
+                    let scales = if rng.below(5) == 0 { std::ptr::null() } else { scales.as_ptr() };
+                    let kind = rng.below(2) as u32 * 2;
                     let start = std::time::Instant::now();
-                    let which = find(rng.below(2) as u32 * 2, &point.0, &mesh, &mut weights.0);
+                    blend(kind, at_.as_ptr().cast(), scales, points as u32, mesh.as_ptr().cast(), out.as_mut_ptr(),
+                        std::ptr::null(), std::ptr::null());
                     spent += start.elapsed();
-                    found.push((which, weights.0.map(|w| if w.is_nan() { 1 } else { w.to_bits() })));
+                    asked += points;
+                    all.push(out.map(|w| if w.is_nan() { 1 } else { w.to_bits() }));
                 }
-                (found, spent.as_nanos() as f64 / n as f64)
+                (all, spent.as_nanos() as f64 / asked as f64)
             };
-            let any: Vec<i32> = (0..70).chain([100, 129, 500]).collect();
-            let asks: [(bool, &[i32], usize); 7] =
-                [(false, &any, 60_000), (true, &any, 60_000), (false, &[2], 20_000), (false, &[8], 20_000), (false, &[24], 20_000), (false, &[64], 20_000), (false, &[300], 5000)];
-            for (i, (odd, counts, n)) in asks.into_iter().enumerate() {
-                let (was, old) = ask(theirs, odd, counts, n);
-                let (is, new) = ask(triangle_at, odd, counts, n);
-                assert!(was == is, "{counts:?}");
-                assert!(i != 0 || was.iter().filter(|f| f.0 != u32::MAX).count() > 50_000);
-                println!("triangles, {n} of {:?}..: {old:.0} -> {new:.0} ns", &counts[..1]);
+            let any: Vec<usize> = (0..70).chain([100, 129, 500]).collect();
+            let many: Vec<usize> = (1..30).collect();
+            type Ask<'a> = (bool, &'a [usize], &'a [usize], usize);
+            let asks: [Ask; 10] = [
+                (false, &any, &many, 40_000), (true, &any, &many, 80_000), (false, &[2], &[1], 20_000), (false, &[2], &[4], 20_000),
+                (false, &[8], &[4], 20_000), (false, &[8], &[16], 20_000), (false, &[24], &[1], 20_000), (false, &[24], &[16], 10_000),
+                (false, &[64], &[16], 5000), (false, &[300], &[16], 1000),
+            ];
+            for (i, (odd, meshes, many, n)) in asks.into_iter().enumerate() {
+                let (was, old) = ask(theirs, odd, meshes, many, n);
+                let (is, new) = ask(blend, odd, meshes, many, n);
+                assert!(was == is, "{meshes:?} {many:?} {odd}");
+                assert!(i != 0 || was.iter().filter(|out| out.iter().any(|&v| v != 0)).count() > 30_000);
+                println!("{:?}.. points in {:?}.. triangles: {old:.0} -> {new:.0} ns a point", many[0], meshes[0]);
             }
         }
     }
