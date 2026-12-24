@@ -286,7 +286,27 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         list.flush_pending_barriers();
-        marked(&list.list, &list.zones, key, scope, name(), timed);
+        let name = name();
+        if TELL.get() != 0 {
+            TELL.set(TELL.get() - 1);
+            tracing::info!("twin log: list {:p} then {name}", std::ptr::from_ref(list));
+        }
+        marked(&list.list, &list.zones, key, scope, name, timed);
+    }
+}
+
+thread_local! {
+    /// How many of the next kinds of work [`mark`] logs on this thread ([`tell`]).
+    static TELL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// `LARP_TWIN_LOG=1`, with `LARP_CARD_TIMES=1`: two frames in 600 log each copy between a depth texture and its twin,
+/// and the four kinds of work recorded behind it: whether anything reads what was copied.
+pub(crate) fn tell(what: impl FnOnce() -> String) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("LARP_TWIN_LOG").is_ok_and(|v| v.trim() == "1")) && crate::frame::current() % 600 < 2 {
+        tracing::info!("twin log: frame {} {}", crate::frame::current(), what());
+        TELL.set(5);
     }
 }
 

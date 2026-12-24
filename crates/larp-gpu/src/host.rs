@@ -7207,6 +7207,15 @@ impl FedSnapshots {
     }
 }
 
+/// Grows the zero copy that starts slab `slab` in this batch up to `to`, the
+/// end of a slot with a tail: a slab is mostly far from full, and what no
+/// slot of the list took is not worth clearing. False if the batch did not
+/// start the slab: the slot then keeps a tail of its own.
+fn wipe_slot(copies: &mut [FedSnapshot], slab: u32, to: u32) -> bool {
+    let start = copies.iter_mut().rev().find(|c| c.slab_idx == slab && c.dst_offset == 0 && c.copy_len == 0);
+    start.map(|zeros| zeros.pad_len = zeros.pad_len.max(to)).is_some()
+}
+
 /// Whether zeroing the slabs' spans once pays for `copies`. Nearly every
 /// snapshot has a zero tail, thousands a frame: it saves one more copy a tail.
 fn wipes(copies: &[FedSnapshot]) -> bool {
@@ -20331,6 +20340,16 @@ impl HostList {
                 named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
             });
         }
+        crate::cardzones::tell(|| {
+            // SAFETY: a live texture.
+            let d = unsafe { depth.texture.GetDesc() };
+            format!(
+                "list {:p} {} {:p} {}x{} format {} mips {} slices {} sub {sub:?} stencil {}",
+                std::ptr::from_ref(self), if colour { "depth to twin" } else { "twin to depth" },
+                std::sync::Arc::as_ptr(depth), d.Width, d.Height, d.Format.0, d.MipLevels, d.DepthOrArraySize,
+                twin.through.is_some(),
+            )
+        });
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         let sub = if requested == sub && sync.is_some_and(|range| range.is_whole(depth.shape())) {
@@ -20433,6 +20452,8 @@ impl HostList {
                 return None;
             }
             let mut batch = std::mem::take(&mut c.pending);
+            // The start of a slab whose slots all came without a tail.
+            batch.copies.retain(|copy| copy.copy_len != 0 || copy.pad_len != 0);
             batch.destinations.extend(c.slabs.iter().map(|(buffer, _)| buffer.clone()));
             Some((batch, std::mem::take(&mut c.slots)))
         })?;
@@ -20690,7 +20711,8 @@ impl HostList {
                     c.base = base;
                     c.used = 0;
                     // One copy from the zero source covers every pad tail in
-                    // this slab; slots are disjoint and written once.
+                    // this slab; slots are disjoint and written once. It
+                    // grows with the slots taken ([`wipe_slot`]).
                     c.pending.zeros = Some(zero_src);
                     c.pending.copies.push(FedSnapshot {
                         src_offset: 0,
@@ -20698,7 +20720,7 @@ impl HostList {
                         dst_offset: 0,
                         src_idx: 0,
                         copy_len: 0,
-                        pad_len: size as u32,
+                        pad_len: 0,
                     });
                 }
                 if c.slabs.last().is_none_or(|(_, cap)| c.used + room > *cap) {
@@ -20714,13 +20736,15 @@ impl HostList {
                     })
                 };
                 pending.zeros = Some(zero_src);
+                let slab_idx = (c.slabs.len() - 1) as u32;
+                let wiped = pad_len == 0 || wipe_slot(&mut pending.copies, slab_idx, (c.used + room) as u32);
                 pending.copies.push(FedSnapshot {
                     src_offset,
-                    slab_idx: (c.slabs.len() - 1) as u32,
+                    slab_idx,
                     dst_offset: c.used as u32,
                     src_idx: src_idx as u32,
                     copy_len: copy_len as u32,
-                    pad_len: 0,
+                    pad_len: if wiped { 0 } else { pad_len as u32 },
                 });
                 let gpu = c.base + c.used;
                 c.used += room;
@@ -28361,8 +28385,12 @@ mod fed_prelude_tests {
         assert!(noted.read.is_empty());
         assert_eq!(noted.snapshots.len(), 5);
         assert_eq!(batch.destinations.len(), 2);
-        assert_eq!(batch.copies.len(), 5);
-        assert_eq!((batch.copies[4].slab_idx, batch.copies[4].dst_offset), (1, 0));
+        // Each slab starts with one copy of zeros that ends with its last slot.
+        let (zeros, slots): (Vec<&FedSnapshot>, Vec<&FedSnapshot>) = batch.copies.iter().partition(|c| c.copy_len == 0);
+        assert_eq!(zeros.iter().map(|c| (c.slab_idx, c.dst_offset, c.pad_len)).collect::<Vec<_>>(), [(0, 0, 4 << 16), (1, 0, 1 << 16)]);
+        assert_eq!(slots.len(), 5);
+        assert!(slots.iter().all(|c| c.pad_len == 0));
+        assert_eq!((slots[4].slab_idx, slots[4].dst_offset), (1, 0));
         drop(batch);
         noted.snapshots.clear();
         assert!(list.take_fed_snapshots(&mut noted).is_none() && noted.snapshots.is_empty());
