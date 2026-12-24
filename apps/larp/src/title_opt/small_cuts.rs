@@ -27,6 +27,11 @@
 //!   list of jobs: takes several from the shared counter at once, fewer
 //!   towards the end so that no thread is left waiting for one with many,
 //!   and asks for the lines of its own next jobs meanwhile.
+//! - `0x400` `550cdf7`, inside `550c7c0`, which sorts the spot lights into a
+//!   grid of 30 x 30 x 15 cells: how much of a light reaches a cell, the most
+//!   at seven points of it. The title goes from point to point until one gets
+//!   over 0.8; here all seven are worked out at once, in the same steps, and
+//!   the same one is taken: the same bits.
 //!
 //! Found by processor counters on the fast drive (12/23): these are where
 //! the title's own threads wait most for memory. What each saves in the
@@ -45,6 +50,7 @@ const AHEAD_DRAWS: u32 = 0x20;
 const MARKED: u32 = 0x80;
 const COUNTERS: u32 = 0x100;
 const JOBS: u32 = 0x200;
+const LIGHTS: u32 = 0x400;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_AS_WAS: AtomicUsize = AtomicUsize::new(0);
@@ -334,6 +340,124 @@ larp_cut_draws:
     ret
 larp_cut_draws_end:
 
+    // In: xmm2 the cell's middle, xmm3 the light, xmm5 what is enough (0.8),
+    // r12 the light's data (direction, cosine, scale). Out: xmm15. Like the
+    // title's loop it leaves xmm2, 3, 5, 8, 9, 12, 13 and rax alone.
+    .globl larp_cut_lights
+    .globl larp_cut_lights_end
+larp_cut_lights:
+    vbroadcastss ymm0, xmm2
+    vmovshdup xmm1, xmm2
+    vbroadcastss ymm1, xmm1
+    vpermilps xmm4, xmm2, 0xaa
+    vbroadcastss ymm4, xmm4
+    vaddps ymm0, ymm0, [rip + 10f]
+    vaddps ymm1, ymm1, [rip + 11f]
+    vaddps ymm4, ymm4, [rip + 12f]
+    vbroadcastss ymm6, xmm3
+    vsubps ymm0, ymm6, ymm0
+    vmovshdup xmm6, xmm3
+    vbroadcastss ymm6, xmm6
+    vsubps ymm1, ymm6, ymm1
+    vpermilps xmm6, xmm3, 0xaa
+    vbroadcastss ymm6, xmm6
+    vsubps ymm4, ymm6, ymm4
+    // The way to the light, made as long as 1 (one step of Newton's).
+    vmulps ymm10, ymm0, ymm0
+    vmulps ymm6, ymm1, ymm1
+    vaddps ymm10, ymm10, ymm6
+    vmulps ymm6, ymm4, ymm4
+    vaddps ymm10, ymm10, ymm6
+    vrsqrtps ymm6, ymm10
+    vmulps ymm7, ymm6, ymm6
+    vmulps ymm7, ymm10, ymm7
+    vbroadcastss ymm11, [rip + 13f]
+    vfmsub213ps ymm7, ymm11, ymm11
+    vfnmsub132ps ymm7, ymm6, ymm6
+    vxorps xmm15, xmm15, xmm15
+    vcmpltps ymm6, ymm15, ymm10
+    vbroadcastss ymm11, [rip + 14f]
+    vmulps ymm0, ymm7, ymm0
+    vmulps ymm1, ymm7, ymm1
+    vmulps ymm4, ymm7, ymm4
+    vblendvps ymm0, ymm11, ymm0, ymm6
+    vblendvps ymm1, ymm11, ymm1, ymm6
+    vblendvps ymm4, ymm11, ymm4, ymm6
+    // Along the light's direction, between 0 and 1.
+    vbroadcastss ymm6, [r12 + 0x10]
+    vmulps ymm0, ymm6, ymm0
+    vbroadcastss ymm6, [r12 + 0x14]
+    vmulps ymm1, ymm6, ymm1
+    vbroadcastss ymm6, [r12 + 0x18]
+    vmulps ymm4, ymm6, ymm4
+    vaddps ymm0, ymm0, ymm1
+    vaddps ymm4, ymm4, ymm15
+    vaddps ymm0, ymm0, ymm4
+    vbroadcastss ymm11, [rip + 15f]
+    vcmpltps ymm6, ymm0, ymm15
+    vminps ymm0, ymm11, ymm0
+    vandnps ymm0, ymm6, ymm0
+    // Between the light's edge and its middle, smoothed.
+    vbroadcastss ymm1, [r12 + 0x2c]
+    vbroadcastss ymm14, [r12 + 0x34]
+    vsubps ymm0, ymm0, ymm1
+    vmulps ymm0, ymm14, ymm0
+    vminps ymm6, ymm11, ymm0
+    vcmpltps ymm4, ymm0, ymm15
+    vandnps ymm0, ymm4, ymm6
+    vmulps ymm6, ymm0, ymm0
+    vbroadcastss ymm10, [rip + 16f]
+    vbroadcastss ymm1, [rip + 17f]
+    vfmadd213ps ymm10, ymm6, ymm1
+    vmulps ymm7, ymm6, ymm6
+    vmulps ymm7, ymm10, ymm7
+    vsubps ymm0, ymm0, ymm7
+    vfmadd213ps ymm0, ymm6, ymm7
+    vcmpunordps ymm4, ymm0, ymm0
+    vbroadcastss ymm1, xmm5
+    vcmpltps ymm1, ymm1, ymm0
+    vmovmskps esi, ymm4
+    vmovmskps r10d, ymm1
+    test esi, esi
+    jne 3f
+    test r10d, r10d
+    jne 2f
+    vextractf128 xmm4, ymm0, 1
+    vmaxps xmm0, xmm0, xmm4
+    vmovshdup xmm4, xmm0
+    vmaxps xmm0, xmm0, xmm4
+    vmovhlps xmm4, xmm0, xmm0
+    vmaxss xmm0, xmm0, xmm4
+    vmaxss xmm15, xmm15, xmm0
+    ret
+    // The first point that is enough: those before it are less.
+2:  tzcnt r10d, r10d
+    vmovd xmm4, r10d
+    vpermps ymm0, ymm4, ymm0
+    vmovaps xmm15, xmm0
+    ret
+    // Something is not a number: point by point, as the title does.
+3:  sub rsp, 0x28
+    vmovups [rsp], ymm0
+    xor esi, esi
+4:  vmaxss xmm15, xmm15, [rsp + 4*rsi]
+    vucomiss xmm15, xmm5
+    ja 5f
+    inc esi
+    cmp esi, 7
+    jb 4b
+5:  add rsp, 0x28
+    ret
+10: .float -8.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+11: .float 0.0, 0.0, -8.0, 0.0, 8.0, 0.0, 0.0, 0.0
+12: .float 0.0, 0.0, 0.0, 0.0, 0.0, -8.0, 8.0, 8.0
+13: .float -0.5
+14: .long 0x80000000
+15: .float 1.0
+16: .float -2.0
+17: .float 3.0
+larp_cut_lights_end:
+
     .globl larp_cut_up
     .globl larp_cut_up_end
 larp_cut_up:
@@ -400,6 +524,8 @@ unsafe extern "C" {
     static larp_cut_draws_end: u8;
     static larp_cut_up: u8;
     static larp_cut_up_end: u8;
+    static larp_cut_lights: u8;
+    static larp_cut_lights_end: u8;
 }
 
 struct Site {
@@ -422,7 +548,7 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 10] {
+fn sites() -> [Site; 11] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
@@ -453,6 +579,10 @@ fn sites() -> [Site; 10] {
         s(JOBS, "jobs", 0x4eea9a0,
             &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0xb8, 0x01, 0x00, 0x00, 0x00],
             New::Instead(run_jobs as *const () as usize)),
+        // vmovaps xmm1, [rip + ..]; vmovaps [rbp - 0x40], xmm1
+        s(LIGHTS, "lights", 0x550cdf7,
+            &[0xc5, 0xf8, 0x28, 0x0d, 0xb1, 0x19, 0xc6, 0x00, 0xc5, 0xf8, 0x29, 0x4d, 0xc0],
+            New::Loop(&raw const larp_cut_lights, &raw const larp_cut_lights_end, 0x550cf4a)),
         // xor r11d, r11d; nop
         s(COUNTERS, "counters up", 0x4e54033,
             &[0x45, 0x31, 0xdb, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -508,7 +638,7 @@ unsafe fn put(base: usize, site: &Site) -> Result<(), larp_loader::DetourError> 
 }
 
 pub(super) fn install(base: usize, info: &larp_pe::ImageInfo, wanted: u32) {
-    let wanted = if std::arch::is_x86_feature_detected!("avx2") { wanted } else { wanted & !COUNTERS };
+    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS) };
     let sites: Vec<Site> = sites().into_iter().filter(|s| wanted & s.bit != 0).collect();
     let mut spans: Vec<_> = sites.iter().map(|s| (s.rva as u64, (s.rva + s.old.len()) as u64, None)).collect();
     if let Err(e) = verify_image_spans(base, info, &mut spans) {
@@ -530,6 +660,166 @@ pub(super) fn install(base: usize, info: &larp_pe::ImageInfo, wanted: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // f32 probe(code, middle, light, data): runs the title's loop, or ours,
+    // with the registers as they are where it begins.
+    core::arch::global_asm!(
+        r"
+    .text
+    .globl larp_test_lights
+larp_test_lights:
+    push rbp
+    push rsi
+    push r12
+    push r13
+    sub rsp, 0x1a8
+    vmovups [rsp + 0x100], xmm6
+    vmovups [rsp + 0x110], xmm7
+    vmovups [rsp + 0x120], xmm8
+    vmovups [rsp + 0x130], xmm9
+    vmovups [rsp + 0x140], xmm10
+    vmovups [rsp + 0x150], xmm11
+    vmovups [rsp + 0x160], xmm12
+    vmovups [rsp + 0x170], xmm13
+    vmovups [rsp + 0x180], xmm14
+    vmovups [rsp + 0x190], xmm15
+    lea rbp, [rsp + 0x50]
+    and rbp, -16
+    vmovups xmm2, [rdx]
+    vmovups xmm3, [r8]
+    mov r12, r9
+    lea r9, [rbp - 0x40]
+    mov r13, r9
+    xor esi, esi
+    mov eax, 0x3f800000
+    vmovd xmm9, eax
+    mov eax, 0xc0000000
+    vmovd xmm8, eax
+    mov eax, 0x3f4ccccd
+    vmovd xmm5, eax
+    vxorps xmm12, xmm12, xmm12
+    vxorps xmm13, xmm13, xmm13
+    vxorps xmm15, xmm15, xmm15
+    call rcx
+    vmovaps xmm0, xmm15
+    vmovups xmm6, [rsp + 0x100]
+    vmovups xmm7, [rsp + 0x110]
+    vmovups xmm8, [rsp + 0x120]
+    vmovups xmm9, [rsp + 0x130]
+    vmovups xmm10, [rsp + 0x140]
+    vmovups xmm11, [rsp + 0x150]
+    vmovups xmm12, [rsp + 0x160]
+    vmovups xmm13, [rsp + 0x170]
+    vmovups xmm14, [rsp + 0x180]
+    vmovups xmm15, [rsp + 0x190]
+    vzeroupper
+    add rsp, 0x1a8
+    pop r13
+    pop r12
+    pop rsi
+    pop rbp
+    ret
+"
+    );
+    unsafe extern "win64" {
+        fn larp_test_lights(code: usize, middle: *const f32, light: *const f32, data: *const u8) -> f32;
+    }
+
+    /// A light near the grid's middle: position, data (direction, cosine,
+    /// scale), and a cell, as the title has them.
+    fn light(rng: &mut Rng, odd: bool) -> ([f32; 4], [f32; 14], [f32; 4]) {
+        let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+        let pos = [unit() * 240.0, unit() * 240.0, unit() * 120.0, 0.0];
+        let mut dir = [unit(), unit(), unit()];
+        let long = dir.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-3);
+        dir = dir.map(|v| v / long);
+        let (outer, more) = (unit() * 0.99, unit().abs() * 0.5 + 0.001);
+        let reach = 60.0;
+        let grid = |v: f32| (v / 16.0).floor() * 16.0 + 8.0;
+        let cell = [grid(pos[0] + unit() * reach), grid(pos[1] + unit() * reach), grid(pos[2] + unit() * reach), 0.0];
+        let mut data = [0.0; 14];
+        data[4..7].copy_from_slice(&dir);
+        data[11] = outer;
+        data[13] = 1.0 / more;
+        let (mut pos, mut data) = (pos, data);
+        if odd {
+            let values = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1e30, f32::MIN_POSITIVE, 1.0];
+            for _ in 0..1 + rng.below(3) {
+                let v = values[rng.below(8) as usize];
+                match rng.below(8) {
+                    i @ 0..3 => pos[i as usize] = v,
+                    i @ 3..6 => data[i as usize + 1] = v,
+                    6 => data[11] = v,
+                    _ => data[13] = v,
+                }
+            }
+            if rng.below(3) == 0 {
+                // On the very point: no way to the light at all.
+                pos = cell;
+                pos[rng.below(3) as usize] += [0.0, 8.0, -8.0][rng.below(3) as usize];
+            }
+        }
+        (pos, data, cell)
+    }
+
+    /// The lights' loop in the mapped image, with a return behind it.
+    unsafe fn their_lights() -> usize {
+        // SAFETY: a page of the mapped image, of which only this loop is run.
+        unsafe {
+            open(at(0x550cf4a), 1);
+            (at(0x550cf4a) as *mut u8).write(0xc3);
+        }
+        at(0x550cdf7)
+    }
+
+    #[test]
+    fn lights_reach_the_same_cells() {
+        let Some(base) = image() else { return };
+        BASE.store(base, Ordering::Release);
+        let mut rng = Rng(0x0dd_ba11);
+        // SAFETY: the title's loop and ours, with data made for them.
+        unsafe {
+            let (theirs, ours) = (their_lights(), &raw const larp_cut_lights as usize);
+            let (mut none, mut enough, mut nan) = (0, 0, 0);
+            for i in 0..6_000_000u32 {
+                let (pos, data, cell) = light(&mut rng, i % 4 == 0);
+                let run = |code| larp_test_lights(code, cell.as_ptr(), pos.as_ptr(), data.as_ptr().cast());
+                let (a, b) = (run(theirs), run(ours));
+                // (Of zeros, either: the title goes on to the next cell.)
+                assert!(a.to_bits() == b.to_bits() || a == 0.0 && b == 0.0 || a.is_nan() && b.is_nan(),
+                    "{a} {b} {pos:?} {data:?} {cell:?}");
+                none += u32::from(a == 0.0);
+                enough += u32::from(a > 0.8);
+                nan += u32::from(a.is_nan());
+            }
+            println!("none {none}, enough {enough}, not a number {nan}");
+            assert!(none > 100_000 && enough > 100_000 && nan > 100);
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn lights_cost() {
+        let Some(base) = image() else { return };
+        BASE.store(base, Ordering::Release);
+        let mut rng = Rng(77);
+        let all: Vec<_> = (0..4096).map(|_| light(&mut rng, false)).collect();
+        // SAFETY: as above.
+        unsafe {
+            for (name, code) in [("title", their_lights()), ("ours", &raw const larp_cut_lights as usize)] {
+                let mut best = f64::MAX;
+                for _ in 0..40 {
+                    let start = std::time::Instant::now();
+                    for (pos, data, cell) in &all {
+                        std::hint::black_box(larp_test_lights(code, cell.as_ptr(), pos.as_ptr(), data.as_ptr().cast()));
+                    }
+                    best = best.min(start.elapsed().as_nanos() as f64 / all.len() as f64);
+                }
+                println!("lights {name}: {best:.1} ns a cell");
+            }
+        }
+    }
+
     use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
 
