@@ -14,11 +14,21 @@
 //! buffer object's copy while the object is in its class, uploads are
 //! numbered as they are cut, and the marks count only while no other upload
 //! was cut since. A run's marks are taken again once it is copied: written
-//! meanwhile, the copy goes up whole the next time. They change under the copy's own lock
-//! (`Shadow::closing`) alone.
+//! meanwhile, the copy goes up whole the next time. They change under the
+//! copy's own lock (`Shadow::closing`) alone.
+//!
+//! **Taken buffers** (`crate::wcheap`, `LARP_TAKEN_TWIN=1`). Shaders write
+//! those in place, and a close puts the title's bytes back over what they
+//! left, so what was last sent does not say what the copy holds, and all of
+//! it is due at each close: 8 MB a frame, nineteen twentieths as at the
+//! close before. A copy closed often gets a twin in the card's memory that
+//! only the layer writes: the marks are of the twin's bytes, changes go up to
+//! it, and one copy inside the card puts the twin's bytes over the copy.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 /// What is compared, and left out, as one.
 const BLOCK: usize = crate::safecopy::MARKED;
@@ -43,8 +53,52 @@ static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Closes compared, their bytes, the bytes sent of them, the runs.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Whether taken buffers have twins.
+fn twins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // (Two ways the uploads can go that know nothing of a twin.)
+        let elsewhere = super::owned_early_enabled() || crate::host::prelude_uploads_on();
+        let on = on() && std::env::var("LARP_TAKEN_TWIN").is_ok_and(|v| v.trim() == "1");
+        if on && elsewhere {
+            tracing::warn!("LARP_TAKEN_TWIN: not with LARP_OWNED_EARLY or LARP_PRELUDE_UPLOADS, off");
+        }
+        on && !elsewhere
+    })
+}
+
+/// What all twins take of the card's memory, at most.
+const MOST_TWINS: u64 = 256 << 20;
+static TWIN_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Closes of taken buffers by their twins, and the bytes reset.
+static RESETS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// What a copy keeps for it.
-pub(super) struct Kept(Mutex<State>);
+pub(super) struct Kept(Mutex<State>, OnceLock<Option<Twin>>);
+
+struct Twin(ID3D12Resource, u64);
+
+impl Drop for Twin {
+    fn drop(&mut self) {
+        TWIN_BYTES.fetch_sub(self.1, Relaxed);
+    }
+}
+
+impl Twin {
+    fn new(len: u64) -> Option<Twin> {
+        if TWIN_BYTES.fetch_add(len, Relaxed) + len > MOST_TWINS {
+            TWIN_BYTES.fetch_sub(len, Relaxed);
+            return None;
+        }
+        let made = crate::host::host().and_then(|host| host.uav_buffer(crate::hostmem::Pool::Copies, len));
+        let Some(buffer) = made else {
+            TWIN_BYTES.fetch_sub(len, Relaxed);
+            return None;
+        };
+        crate::host::name(&buffer, || "a taken buffer's twin".to_string());
+        Some(Twin(buffer, len))
+    }
+}
 
 struct State {
     /// Of the bytes on the card once upload `cut` is there (empty: none
@@ -67,7 +121,12 @@ pub(super) enum Close {
 
 impl Kept {
     pub(super) const fn new() -> Kept {
-        Kept(Mutex::new(State { marks: Vec::new(), cut: 0, pass: FIRST_PASS, misses: 0 }))
+        Kept(Mutex::new(State { marks: Vec::new(), cut: 0, pass: FIRST_PASS, misses: 0 }), OnceLock::new())
+    }
+
+    /// The copy's twin, if it has one.
+    pub(super) fn twin(&self) -> Option<&ID3D12Resource> {
+        self.1.get()?.as_ref().map(|t| &t.0)
     }
 
     /// A close of a copy of `len` bytes whose newest upload is `newest`:
@@ -180,8 +239,24 @@ fn marks(start: usize, len: usize, at: usize, into: &mut [u64]) -> bool {
 
 /// How the close of `shadow` goes up, its own lock held (`Shadow::closing`).
 pub(super) fn close(shadow: &super::Shadow) -> Close {
-    let Some(object) = &shadow.uploaded else { return Close::Whole };
-    if !on() || shadow.len < LEAST || !object.in_class() || shadow.object_direct.is_some() || shadow.readback.is_some() {
+    if !on() || shadow.len < LEAST || shadow.object_direct.is_some() || shadow.readback.is_some() {
+        return Close::Whole;
+    }
+    let Some(object) = &shadow.uploaded else {
+        if !shadow.taken || !twins() {
+            return Close::Whole;
+        }
+        let how = shadow.kept.close(shadow.len as usize, shadow.sent.newest(), |at, into| {
+            marks(shadow.start as usize, shadow.len as usize, at, into)
+        });
+        if how == Close::Whole || shadow.kept.1.get_or_init(|| Twin::new(shadow.len)).is_none() {
+            return Close::Whole;
+        }
+        RESETS[0].fetch_add(1, Relaxed);
+        RESETS[1].fetch_add(shadow.len, Relaxed);
+        return how;
+    };
+    if !object.in_class() {
         return Close::Whole;
     }
     let how = shadow.kept.close(object.len, shadow.sent.newest(), |at, into| marks(object.start, object.len, at, into));
@@ -189,10 +264,10 @@ pub(super) fn close(shadow: &super::Shadow) -> Close {
     if object.in_class() { how } else { Close::Whole }
 }
 
-/// `runs` of `object`'s bytes are copied: whether what was copied is what
-/// `kept` has marks of.
-pub(super) fn copied(kept: &Kept, object: &crate::bufobj::Object, runs: &[(usize, usize)]) -> bool {
-    kept.still(runs, |at, into| marks(object.start, object.len, at, into))
+/// `runs` of `shadow`'s bytes are copied: whether what was copied is what
+/// it keeps marks of.
+pub(super) fn copied(shadow: &super::Shadow, runs: &[(usize, usize)]) -> bool {
+    shadow.kept.still(runs, |at, into| marks(shadow.start as usize, shadow.len as usize, at, into))
 }
 
 pub(super) fn line(frames: f64) {
@@ -207,6 +282,15 @@ pub(super) fn line(frames: f64) {
         sent / 1e6,
         KEPT_BYTES.load(Relaxed) as f64 / 1e6
     );
+    if twins() {
+        let [resets, bytes] = RESETS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "taken buffers' closes per frame through twins in the card's memory (LARP_TAKEN_TWIN, among those above): {resets:.1}, \
+             {:.2} MB put back by the card; twins {:.0} MB",
+            bytes / 1e6,
+            TWIN_BYTES.load(Relaxed) as f64 / 1e6
+        );
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +349,20 @@ mod tests {
             assert!(card == title, "round {round}");
         }
         assert!(parts > 300 && whole > 5, "{parts} in parts, {whole} whole");
+    }
+
+    #[test]
+    fn of_uploads_and_resets_of_one_copy_the_newest_counts() {
+        use super::super::{Role::*, sends_that_count};
+        let count = |sends: &[(usize, super::super::Role)]| sends_that_count(sends.iter().copied());
+        // Changes to the twin always go; one reset a copy, the last.
+        assert_eq!(count(&[(1, Twin), (1, Reset), (2, Up), (1, Twin), (1, Reset)]), [true, false, true, true, true]);
+        // A whole upload after a reset takes its place, one before it goes.
+        assert_eq!(count(&[(1, Up), (1, Reset)]), [false, true]);
+        assert_eq!(count(&[(1, Twin), (1, Reset), (1, Up)]), [true, false, true]);
+        assert_eq!(count(&[(1, Reset), (1, Up), (1, Reset)]), [false, false, true]);
+        // With no reset nothing is left out.
+        assert_eq!(count(&[(1, Up), (1, Up), (2, Up)]), [true, true, true]);
     }
 
     #[test]

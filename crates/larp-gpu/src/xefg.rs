@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{A
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
 
@@ -38,6 +38,7 @@ const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RV_UNTIL_NEXT_PRESENT: u32 = 0;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_WARNING: u32 = 2;
@@ -605,6 +606,8 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// The picture tagged last, by address ([`keep_picture`]).
+    last_picture: usize,
     meter: Meter,
 }
 
@@ -811,7 +814,8 @@ fn build(
     );
     let running = Running {
         fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
-        tagged: false, slept: None, meter: Meter::new(),
+        tagged: false, slept: None, last_picture: 0,
+        meter: Meter::new(),
     };
     Ok((swap_chain, running, most))
 }
@@ -828,7 +832,8 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
 /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
-/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
+/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses. `rests`: `hudless` is a
+/// display buffer of the title's, in the common layout behind this list ([`keep_picture`]).
 ///
 /// Returns the depth and motion vector copies tagged: the caller holds them on the list until it has run. Intel's
 /// swap chain records its reads of them into `list` (valid only now), and the copies' other holders (the layer's
@@ -841,6 +846,7 @@ pub(crate) fn tag(
     hudless: &ID3D12Resource,
     hudless_state: D3D12_RESOURCE_STATES,
     size: [u32; 2],
+    rests: bool,
 ) -> Option<[ID3D12Resource; 2]> {
     let mut running = held();
     let r = running.as_mut()?;
@@ -888,6 +894,11 @@ pub(crate) fn tag(
         reset_history: u32::from(input.reset || !r.enabled),
         frame_render_time: 0.0,
     };
+    let mut picture = tag(RES_HUDLESS_COLOR, hudless, size, hudless_state);
+    if rests && keep_picture() && r.last_picture != hudless.as_raw() as usize {
+        (picture.validity, picture.incoming_state) = (RV_UNTIL_NEXT_PRESENT, D3D12_RESOURCE_STATE_COMMON.0);
+    }
+    r.last_picture = hudless.as_raw() as usize;
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
@@ -897,7 +908,7 @@ pub(crate) fn tag(
             code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
         }
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+            code = (api.tag_resource)(r.fg, raw, id, &picture);
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
@@ -916,6 +927,24 @@ pub(crate) fn tag(
     r.tagged = true;
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
+}
+
+/// `LARP_XEFG_KEEP_PICTURE=1`: the picture without the interface is told to stay as it is until the interpolation
+/// has read it, so that XeFG makes no copy of it on the graphics queue (33 MB at 4K, behind which the next frame
+/// waits). It does stay: the title draws its next frame into another of its display buffers (checked by the
+/// caller's frame before, `last_picture`), and that frame's present copy waits on the card for this frame's
+/// interpolation ([`order_graphics_before`]) ahead of any later frame that could draw into this one again. Only on
+/// a compute queue, where that wait is made.
+fn keep_picture() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    compute_path().is_some()
+        && *ON.get_or_init(|| {
+            let on = std::env::var("LARP_XEFG_KEEP_PICTURE").is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::info!("XeFG: the title's picture is read where it is, not copied first (LARP_XEFG_KEEP_PICTURE)");
+            }
+            on
+        })
 }
 
 fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {

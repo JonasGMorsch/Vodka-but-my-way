@@ -669,7 +669,7 @@ fn prelude_uploads_mode() -> PreludeUploads {
     if crate::vendor::selected() { *MODE.get_or_init(resolve) } else { resolve() }
 }
 
-fn prelude_uploads_on() -> bool {
+pub(crate) fn prelude_uploads_on() -> bool {
     prelude_uploads_mode() != PreludeUploads::Off
 }
 
@@ -14386,25 +14386,54 @@ impl Host {
             self.flush_slab_zeros(number, batch, coalesce.as_deref_mut());
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        // Copies whose bytes come from their twins in the card's memory
+        // (`shadow::changed`): last, behind what goes up to the twins.
+        let (up, resets) = if up.iter().any(|send| send.role == crate::shadow::Role::Reset) {
+            let count = crate::shadow::sends_that_count(
+                up.iter().map(|send| (std::sync::Arc::as_ptr(&send.copy) as usize, send.role)),
+            );
+            let (mut stay, mut resets) = (Vec::with_capacity(up.len()), Vec::new());
+            for (send, counts) in up.into_iter().zip(count) {
+                if !counts {
+                    if send.own_buffer() {
+                        retire(send.upload);
+                    }
+                } else if send.role == crate::shadow::Role::Reset {
+                    resets.push(send);
+                } else {
+                    stay.push(send);
+                }
+            }
+            (stay, resets)
+        } else {
+            (up, Vec::new())
+        };
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
         // so it never writes into unmapped or still-in-flight aliased tiles.
-        if !up.is_empty() && (batch.contains(CopyClass::Object) || batch.contains(CopyClass::Taken)) {
+        if !(up.is_empty() && resets.is_empty()) && (batch.contains(CopyClass::Object) || batch.contains(CopyClass::Taken)) {
             batch.flush(self, number);
         }
         crate::poolheap::send(self);
-        if !up.is_empty() {
-            fn copy(send: &crate::shadow::OwnedSend) -> CopyUp<&ID3D12Resource> {
-                CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: send.dst_at,
-                    len: send.len,
-                }
+        fn copy(send: &crate::shadow::OwnedSend) -> CopyUp<&ID3D12Resource> {
+            CopyUp {
+                class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                to: send.to(),
+                from: &send.upload,
+                offset: send.offset,
+                at: send.dst_at,
+                len: send.len,
             }
+        }
+        // The twins this list writes before it reads them.
+        let mut written: Vec<ID3D12Resource> = Vec::new();
+        for send in up.iter().filter(|send| send.role == crate::shadow::Role::Twin) {
+            if !written.contains(send.to()) {
+                written.push(send.to().clone());
+            }
+        }
+        if !up.is_empty() {
             // Which destinations a prelude list can take. A destination is
             // plain or not for good, so its uploads keep their order
             // whichever way the others go. Asked only where the answer is
@@ -14448,6 +14477,26 @@ impl Host {
                 if send.own_buffer() {
                     retire(send.upload);
                 }
+                retire(send.copy);
+            }
+        }
+        if !resets.is_empty() {
+            if !written.is_empty()
+                && let Some((_, list)) = &batch.open
+            {
+                let read: Vec<_> = written
+                    .iter()
+                    .map(|twin| transition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                    .collect();
+                // SAFETY: an open list; the twins live with their copies,
+                // retired below behind this submission. They were in the
+                // common state, which the copies above promoted, and go back
+                // to it when the list has run.
+                unsafe { list.ResourceBarrier(&read) };
+            }
+            let copies: Vec<_> = resets.iter().map(copy).collect();
+            batch.record(self, &copies, true);
+            for send in resets {
                 retire(send.copy);
             }
         }
@@ -23975,7 +24024,13 @@ impl Host {
                 copy.hold(Box::new(w.clone()));
             }
             if xefg {
-                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                if let Some(inputs) = crate::xefg::tag(
+                    list,
+                    texture,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    [width, height],
+                    selected.is_none() && crate::barriers::rests_in_common(shown),
+                ) {
                     copy.hold(Box::new(inputs));
                 }
             }

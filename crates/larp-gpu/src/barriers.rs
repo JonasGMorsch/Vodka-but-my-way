@@ -413,6 +413,11 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Whether all of `texture` is in the common layout behind the lists submitted.
+pub(crate) fn rests_in_common(texture: &crate::resource::HostTexture) -> bool {
+    texture.layouts().iter().all(|(_, layout)| *layout == LAYOUT_COMMON)
+}
+
 /// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
 /// Keep the experiment outside the pipeline manifest's LARP_/VKD3D_ inputs.
 pub(crate) fn scoped_barriers() -> bool {

@@ -5033,13 +5033,54 @@ pub(crate) struct OwnedSend {
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
+    pub(crate) role: Role,
+}
+
+/// What an [`OwnedSend`] is of a copy that may have a twin ([`changed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Title bytes, up to the copy.
+    Up,
+    /// Title bytes that changed, up to the copy's twin.
+    Twin,
+    /// The twin's bytes (`upload` is the twin), over the whole copy.
+    Reset,
 }
 
 impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
-        self.arena.is_none()
+        self.arena.is_none() && self.role != Role::Reset
     }
+
+    /// The buffer it goes into; `dst_at` counts from its start.
+    pub(crate) fn to(&self) -> &ID3D12Resource {
+        match self.role {
+            Role::Twin => self.copy.kept.twin().unwrap_or(&self.copy.buffer),
+            Role::Up | Role::Reset => &self.copy.buffer,
+        }
+    }
+}
+
+/// Of the sends of one submission, in their order (each a copy and its
+/// role): which count. A reset writes its whole copy with what the twin holds
+/// after all changes, so of a copy's sends the newest reset stands for every
+/// upload before it, and a whole upload after a reset for the reset.
+pub(crate) fn sends_that_count(sends: impl DoubleEndedIterator<Item = (usize, Role)> + ExactSizeIterator) -> Vec<bool> {
+    let mut count = vec![true; sends.len()];
+    // By copy: whether its newest send is a reset.
+    let mut newest: Vec<(usize, bool)> = Vec::new();
+    for (i, (copy, role)) in sends.enumerate().rev() {
+        if role == Role::Twin {
+            continue;
+        }
+        let reset = role == Role::Reset;
+        match newest.iter().find(|(of, _)| *of == copy) {
+            Some(&(_, by_reset)) => count[i] = !reset && !by_reset,
+            None => newest.push((copy, reset)),
+        }
+    }
+    count
 }
 
 /// The uploads waiting, and the upload memory they are cut from.
@@ -6014,9 +6055,29 @@ fn close_off_lock(shadow: &Arc<Shadow>, why: Upload) {
 /// A close that sends `runs` (offset, length) of the title's bytes
 /// ([`changed`]), out of one piece of upload memory; called and ordered as
 /// [`close_off_lock`], the copy's own lock held. False, with nothing
-/// queued: no upload memory, and the close goes on as a whole one.
+/// queued: no upload memory, and the close goes on as a whole one. The runs
+/// of a taken buffer go to its twin, and the twin's bytes over the copy.
 fn close_in_runs(shadow: &Arc<Shadow>, runs: &[(usize, usize)]) -> bool {
-    let Some(object) = &shadow.uploaded else { return false };
+    let twin = if shadow.uploaded.is_some() {
+        None
+    } else {
+        let Some(twin) = shadow.kept.twin() else { return false };
+        Some(twin)
+    };
+    let reset = |sends: &mut Sends| {
+        let Some(twin) = twin else { return };
+        sends.sends.push(OwnedSend {
+            copy: shadow.clone(),
+            upload: twin.clone(),
+            dst_at: shadow.base_offset(),
+            offset: 0,
+            len: shadow.len,
+            arena: None,
+            role: Role::Reset,
+        });
+        OWNED_WAITING.store(true, Ordering::Release);
+    };
+    let (role, base) = if twin.is_some() { (Role::Twin, 0) } else { (Role::Up, shadow.base_offset()) };
     let bytes: usize = runs.iter().map(|&(_, len)| len).sum();
     if bytes > 0 {
         let mut made: Option<crate::staging::Made> = None;
@@ -6030,13 +6091,15 @@ fn close_in_runs(shadow: &Arc<Shadow>, runs: &[(usize, usize)]) -> bool {
                         sends.sends.push(OwnedSend {
                             copy: shadow.clone(),
                             upload: piece.buffer.clone(),
-                            dst_at: shadow.base_offset() + at as u64,
+                            dst_at: base + at as u64,
                             offset,
                             len: len as u64,
                             arena: piece.arena,
+                            role,
                         });
                         offset += len as u64;
                     }
+                    reset(&mut sends);
                     OWNED_EARLY_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
                     OWNED_WAITING.store(true, Ordering::Release);
                     let writing = OWNED_WRITERS.enter(sends.generation);
@@ -6049,7 +6112,7 @@ fn close_in_runs(shadow: &Arc<Shadow>, runs: &[(usize, usize)]) -> bool {
                         // this close alone and read by nobody until `writing`
                         // is dropped (as in `close_off_lock`).
                         let into = unsafe { std::slice::from_raw_parts_mut(to, len) };
-                        if !crate::host::read_title((object.start + at) as *const u8, into) {
+                        if !crate::host::read_title((shadow.start as usize + at) as *const u8, into) {
                             // A page not readable reads as zeros.
                             into.fill(0);
                             read = false;
@@ -6058,7 +6121,7 @@ fn close_in_runs(shadow: &Arc<Shadow>, runs: &[(usize, usize)]) -> bool {
                         to = unsafe { to.add(len) };
                     }
                     drop(writing);
-                    if read && changed::copied(&shadow.kept, object, runs) {
+                    if read && changed::copied(shadow, runs) {
                         shadow.kept.sent(cut);
                     }
                     break;
@@ -6074,13 +6137,15 @@ fn close_in_runs(shadow: &Arc<Shadow>, runs: &[(usize, usize)]) -> bool {
             }
         }
     } else {
+        reset(&mut OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
         shadow.kept.sent(shadow.sent.newest());
     }
     // The object's last event has these bytes, whether they went up now or
     // were there (the check hashes them).
     #[cfg(feature = "diagnostics")]
-    crate::bufobj::check::now(object);
-    let _ = object;
+    if let Some(object) = &shadow.uploaded {
+        crate::bufobj::check::now(object);
+    }
     true
 }
 
@@ -6192,7 +6257,7 @@ fn queue(sends: &mut Sends, piece: crate::staging::Piece, shadow: Arc<Shadow>) -
     let (dst_at, len) = (shadow.base_offset(), shadow.len);
     let cut = shadow.sent.cut();
     objdirect::queued(&shadow);
-    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, len, arena, role: Role::Up });
     OWNED_EARLY_BYTES.fetch_add(len, Ordering::Relaxed);
     OWNED_WAITING.store(true, Ordering::Release);
     (data, cut)
