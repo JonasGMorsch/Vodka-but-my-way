@@ -2345,6 +2345,25 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     inflate_zlib(source, out).map_err(|_| INVALID_DATA)
 }
 
+/// `LARP_INFLATE_SAVE=<folder>`: one zlib stream in 97 is written there as
+/// `<number>-<unpacked bytes>.z`, 3000 at most, for timing decoders on the
+/// title's own data outside it.
+fn save_sample(source: &[u8], unpacked: usize) {
+    const EVERY: u64 = 97;
+    const MOST: u64 = 3000;
+    static TO: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let to = TO.get_or_init(|| std::env::var_os("LARP_INFLATE_SAVE").filter(|v| !v.is_empty()).map(Into::into));
+    let Some(to) = to else { return };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n % EVERY == 0
+        && n / EVERY < MOST
+        && let Err(e) = std::fs::write(to.join(format!("{:05}-{unpacked}.z", n / EVERY)), source)
+    {
+        tracing::debug!("dstorage: a sample was not saved: {e}");
+    }
+}
+
 thread_local! {
     static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
         std::cell::RefCell::new(larp_deflate::Decompressor::new());
@@ -2359,7 +2378,10 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         let mut scratch = [0u8; 1];
         let dest = if out_len == 0 { &mut scratch[..] } else { out };
         match d.zlib(source, dest) {
-            Ok(written) if written <= out_len => Ok(written),
+            Ok(written) if written <= out_len => {
+                save_sample(source, written);
+                Ok(written)
+            }
             other => {
                 tracing::debug!(?other, "dstorage: libdeflate zlib stream");
                 Err(INVALID_DATA)

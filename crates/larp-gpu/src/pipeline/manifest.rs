@@ -321,6 +321,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_XMA_CACHE_MB",
     "LARP_DSP_TAIL",
     "LARP_INFLATE_KEEP_CLOSED",
+    "LARP_INFLATE_SAVE",
     "LARP_AUTO_ENTER",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",

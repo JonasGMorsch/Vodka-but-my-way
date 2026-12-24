@@ -31,11 +31,13 @@ fn recomp_owns(_rva: usize) -> bool {
     false
 }
 
+mod filters;
 mod occluders;
 mod priority_scan;
 mod rt_collector;
 mod skin;
 mod small_cuts;
+mod triangles;
 
 const TITLE_IMAGE_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 

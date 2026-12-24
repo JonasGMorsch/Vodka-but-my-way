@@ -71,6 +71,8 @@ const SKIN: u32 = 0x1000;
 const TWICE: u32 = 0x2000;
 const WALK: u32 = 0x4000;
 const OCCLUDERS: u32 = 0x8000;
+const FILTERS: u32 = 0x1_0000;
+const FIND: u32 = 0x2_0000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_AS_WAS: AtomicUsize = AtomicUsize::new(0);
@@ -826,7 +828,7 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 16] {
+fn sites() -> [Site; 19] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
@@ -877,6 +879,18 @@ fn sites() -> [Site; 16] {
         s(OCCLUDERS, "occluders", 0x4de9760,
             &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
             New::Around(super::occluders::occluders as *const () as usize, &super::occluders::AS_WAS)),
+        // push rsi; push rdi; sub rsp, 0x68; vmovaps [rsp + 0x50], xmm11
+        s(FIND, "point in triangles", 0x4da09d0,
+            &[0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50],
+            New::Around(super::triangles::find as *const () as usize, &super::triangles::AS_WAS)),
+        // sub rsp, 0x68; vmovaps [rsp + 0x50], xmm11; vmovaps [rsp + 0x40], xmm10
+        s(FILTERS, "filter twice", 0x4dccdd0,
+            &[0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50, 0xc5, 0x78, 0x29, 0x54, 0x24, 0x40],
+            New::Instead(super::filters::twice as *const () as usize)),
+        // push rbp; push rsi; push rdi; push rbx; sub rsp, 0x5b8; lea rbp, [rsp + 0x80]
+        s(FILTERS, "filter once", 0x4dcd7d0,
+            &[0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xb8, 0x05, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00],
+            New::Instead(super::filters::once as *const () as usize)),
         // mov eax, r14d; cmp esi, r14d; je; inc esi
         s(WALK, "table walk", 0x2363235, &[0x44, 0x89, 0xf0, 0x44, 0x39, 0xf6, 0x74, 0x2f, 0xff, 0xc6],
             New::Loop(&raw const larp_cut_walk, &raw const larp_cut_walk_end, 0x236326c)),
@@ -1106,6 +1120,222 @@ larp_test_walk:
 
     /// The title's loop, asked again until what it finds has the number (what
     /// it does with others is nothing), and ours.
+    /// Coefficients of a real filter: low, high or band pass, notch, peak, shelf-like.
+    fn coefficients(rng: &mut Rng) -> [f32; 5] {
+        let mut unit = || (rng.next() >> 11) as f64 / (1u64 << 53) as f64;
+        let w = std::f64::consts::TAU * 20.0 * (900.0f64).powf(unit()) / 48000.0;
+        let (sin, cos) = w.sin_cos();
+        let alpha = sin / (2.0 * 0.3 * (40.0f64).powf(unit()));
+        let gain = 10.0f64.powf(unit() - 0.5);
+        let b = match (unit() * 5.0) as u32 {
+            0 => [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0],
+            1 => [(1.0 + cos) / 2.0, -1.0 - cos, (1.0 + cos) / 2.0],
+            2 => [alpha, 0.0, -alpha],
+            3 => [1.0, -2.0 * cos, 1.0],
+            _ => [1.0 + alpha * gain, -2.0 * cos, 1.0 - alpha * gain],
+        };
+        let a0 = 1.0 + alpha;
+        [b[0] / a0, b[1] / a0, b[2] / a0, -2.0 * cos / a0, (1.0 - alpha) / a0].map(|v| v as f32)
+    }
+
+    /// The exact answer, near enough: the filter in f64, once or two times.
+    fn exact(samples: &[f32], c: [f32; 5], state: [f32; 4], twice: bool) -> Vec<f64> {
+        let [b0, b1, b2, a1, a2] = c.map(f64::from);
+        let mut s = state.map(f64::from);
+        samples
+            .iter()
+            .map(|&x| {
+                let mut x = f64::from(x);
+                if twice {
+                    for s in s.chunks_mut(2) {
+                        let y = b0 * x + s[0];
+                        (s[0], s[1]) = (s[1] + b1 * x - a1 * y, b2 * x - a2 * y);
+                        x = y;
+                    }
+                    x
+                } else {
+                    let y = b0 * x + b1 * s[2] + b2 * s[3] - a1 * s[0] - a2 * s[1];
+                    s = [y, s[0], x, s[2]];
+                    y
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn filters_sound_the_same() {
+        use super::super::filters::{self, Filter};
+        let Some(base) = image() else { return };
+        #[repr(align(32))]
+        struct Sound([f32; 256]);
+        #[repr(align(32))]
+        struct State([f32; 4]);
+        let mut rng = Rng(0x5eed_f117);
+        for (rva, ours, two) in [(0x4dccdd0usize, filters::twice as Filter, true), (0x4dcd7d0, filters::once as Filter, false)] {
+            // SAFETY: the title's leaf function, on sounds made for it.
+            let theirs: Filter = unsafe { std::mem::transmute(base + rva) };
+            let (mut worst, mut sum) = ([0.0f64; 2], [0.0f64; 2]);
+            let mut most_worse = 0.0f64;
+            for _ in 0..3000 {
+                let c = coefficients(&mut rng);
+                // Ten blocks one after the other: each goes on from its own state.
+                let mut states = [State([0.0; 4]), State([0.0; 4])];
+                let (mut whole, mut out) = (Vec::new(), [Vec::new(), Vec::new()]);
+                let (kind, tone) = (rng.below(3), rng.below(1000) as f32 / 1000.0);
+                for block in 0..10 {
+                    let mut sound = Sound([0.0; 256]);
+                    for (n, v) in sound.0.iter_mut().enumerate() {
+                        let noise = (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                        *v = match kind {
+                            0 => noise,
+                            1 => ((block * 256 + n) as f32 * tone).sin(),
+                            _ => if block == 0 { noise * 0.1 } else { 0.0 },
+                        };
+                    }
+                    whole.extend_from_slice(&sound.0);
+                    for (i, f) in [theirs, ours].into_iter().enumerate() {
+                        let mut sound = Sound(sound.0);
+                        // SAFETY: as above.
+                        unsafe { f(sound.0.as_mut_ptr(), c[0], c[1], c[2], c[3], c[4], &mut states[i].0) };
+                        out[i].extend_from_slice(&sound.0);
+                    }
+                }
+                let exact = exact(&whole, c, [0.0; 4], two);
+                let loud = exact.iter().fold(1e-6f64, |m, v| m.max(v.abs()));
+                let off = [0, 1].map(|i| out[i].iter().zip(&exact).fold(0.0f64, |m, (a, b)| m.max((f64::from(*a) - b).abs())) / loud);
+                for i in 0..2 {
+                    worst[i] = worst[i].max(off[i]);
+                    sum[i] += off[i] / 3000.0;
+                }
+                most_worse = most_worse.max(off[1] / off[0].max(1e-7));
+            }
+            eprintln!("{rva:x}: furthest from exact, title {:.2e} ours {:.2e}; mean {:.2e} {:.2e}; ours at most {most_worse:.1} times the title's", worst[0], worst[1], sum[0], sum[1]);
+            assert!(worst[1] <= worst[0] * 2.0 && sum[1] <= sum[0] * 1.5, "ours is further off");
+
+            // A state put in is taken up as the title takes it, and what is left behind too.
+            for _ in 0..2000 {
+                let c = coefficients(&mut rng);
+                let mut some = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                let start: [f32; 4] = std::array::from_fn(|_| some());
+                let sound: [f32; 256] = std::array::from_fn(|_| some());
+                let [(a, sa), (b, sb)] = [theirs, ours].map(|f| {
+                    let (mut sound, mut state) = (Sound(sound), State(start));
+                    // SAFETY: as above.
+                    unsafe { f(sound.0.as_mut_ptr(), c[0], c[1], c[2], c[3], c[4], &mut state.0) };
+                    (sound.0, state.0)
+                });
+                let loud = a.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+                let right = exact(&sound, c, start, two);
+                assert!(right.iter().zip(&b).all(|(a, b)| (a - f64::from(*b)).abs() < f64::from(loud) * 2e-3), "{c:?} {start:?}");
+                // (Of the first time the sound is not seen: by its own numbers.)
+                for (sa, sb) in sa.chunks(2).zip(sb.chunks(2)) {
+                    let loud = sa.iter().fold(loud, |m, v| m.max(v.abs()));
+                    assert!(sa.iter().zip(sb).all(|(a, b)| (a - b).abs() < loud * 3e-2), "{c:?} {sa:?} {sb:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn filters_cost() {
+        use super::super::filters::{self, Filter};
+        let Some(base) = image() else { return };
+        #[repr(align(32))]
+        struct Both([f32; 256], [f32; 4]);
+        let mut rng = Rng(77);
+        for (rva, ours) in [(0x4dccdd0usize, filters::twice as Filter), (0x4dcd7d0, filters::once as Filter)] {
+            // SAFETY: as in `filters_sound_the_same`.
+            let theirs: Filter = unsafe { std::mem::transmute(base + rva) };
+            let sets: Vec<_> = (0..64).map(|_| coefficients(&mut rng)).collect();
+            let noise: [f32; 256] = std::array::from_fn(|_| (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0);
+            let mut b = Both([0.0; 256], [0.0; 4]);
+            let mut best = [f64::MAX; 2];
+            for _ in 0..200 {
+                for (i, f) in [theirs, ours].into_iter().enumerate() {
+                    b.1 = [0.0; 4];
+                    let t = std::time::Instant::now();
+                    for c in &sets {
+                        b.0.copy_from_slice(&noise);
+                        // SAFETY: as above.
+                        unsafe { f(b.0.as_mut_ptr(), c[0], c[1], c[2], c[3], c[4], &mut b.1) };
+                    }
+                    best[i] = best[i].min(t.elapsed().as_nanos() as f64 / 64.0);
+                }
+            }
+            eprintln!("{rva:x}: title {:.0} ns, ours {:.0} ns a call", best[0], best[1]);
+        }
+    }
+
+    #[test]
+    fn a_point_is_found_in_the_same_triangle() {
+        use super::super::triangles::{self, Find};
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with triangles made for it.
+        unsafe {
+            let theirs: Find = std::mem::transmute(base + 0x4da09d0);
+            triangles::AS_WAS.store(base + 0x4da09d0, Ordering::Release);
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
+            struct Row([[f32; 4]; 3]);
+            let mut rng = Rng(0xf17d);
+            let mut found = 0;
+            for round in 0..200_000 {
+                let count = rng.below(70) as usize;
+                let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                let mut rows: Vec<Row> = (0..count.max(1)).map(|_| {
+                    let (a, b) = ([unit() * 4.0, unit() * 4.0, unit()], [unit() * 4.0, unit() * 4.0, unit()]);
+                    Row([[a[0], a[1], a[2], unit()], [b[0], b[1], b[2], unit()], [-a[0] - b[0], -a[1] - b[1], 1.0 - a[2] - b[2], unit()]])
+                }).collect();
+                let mut point = Row([[unit(), unit(), 1.0, unit()]; 3]);
+                if round % 2 == 0 {
+                    let odd = [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, f32::MIN, 1e38];
+                    for _ in 0..rng.below(8) {
+                        rows[rng.below(count.max(1) as u64) as usize].0[rng.below(3) as usize][rng.below(3) as usize] = odd[rng.below(8) as usize];
+                    }
+                    if rng.below(12) == 0 {
+                        point.0[0][rng.below(3) as usize] = odd[rng.below(8) as usize];
+                    }
+                    let (i, j) = (rng.below(rows.len() as u64) as usize, rng.below(rows.len() as u64) as usize);
+                    rows[i] = rows[j];
+                }
+                let mut of = [0u64; 2];
+                of[0] = (count as u64) << 32;
+                of[1] = rows.as_ptr() as u64;
+                let kind = rng.below(2) as u32 * 2;
+                let [a, b] = [theirs, triangles::find as Find].map(|f| {
+                    let mut out = Row([[7.0; 4]; 3]);
+                    let which = f(kind, point.0.as_ptr(), of.as_ptr().cast(), out.0.as_mut_ptr());
+                    (which, out.0[0].map(|w| if w.is_nan() { 1 } else { w.to_bits() }))
+                });
+                assert_eq!(a, b, "{count} triangles, round {round}");
+                found += u32::from(a.0 != u32::MAX);
+            }
+            assert!(found > 150_000, "{found}");
+            for count in [2usize, 4, 6, 8, 12, 24, 64, 200] {
+                let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                let rows: Vec<Row> = (0..count).map(|_| {
+                    let (a, b) = ([unit() * 4.0, unit() * 4.0, unit()], [unit() * 4.0, unit() * 4.0, unit()]);
+                    Row([[a[0], a[1], a[2], 0.0], [b[0], b[1], b[2], 0.0], [-a[0] - b[0], -a[1] - b[1], 1.0 - a[2] - b[2], 0.0]])
+                }).collect();
+                let points: Vec<Row> = (0..256).map(|_| Row([[unit(), unit(), 1.0, 0.0]; 3])).collect();
+                let of = [(count as u64) << 32, rows.as_ptr() as u64];
+                let mut best = [f64::MAX; 2];
+                for _ in 0..100 {
+                    for (i, f) in [theirs, triangles::find as Find].into_iter().enumerate() {
+                        let mut out = Row([[0.0; 4]; 3]);
+                        let t = std::time::Instant::now();
+                        for p in &points {
+                            std::hint::black_box(f(0, p.0.as_ptr(), of.as_ptr().cast(), out.0.as_mut_ptr()));
+                        }
+                        best[i] = best[i].min(t.elapsed().as_nanos() as f64 / 256.0);
+                    }
+                }
+                println!("one point in {count} triangles: {:.0} -> {:.0} ns a point", best[0], best[1]);
+            }
+        }
+    }
+
     #[test]
     fn walks_find_the_same() {
         let Some(base) = image() else { return };
