@@ -307,6 +307,20 @@ const RUNTIME_ONLY: &[&str] = &[
     // The hosted ultrawide UI plane only changes the title's buffer layout.
     "LARP_UW_MAP",
     "LARP_XEFG_QUEUE", "LARP_XEFG_SMOOTH_MS", "LARP_XEFG_PRESENT_THREAD",
+    // How the processor does the same work, and when frames are shown.
+    "LARP_XEFG_SMOOTH_LEAD",
+    "LARP_DELAY_STATS",
+    "LARP_TICK_LATE_US",
+    "LARP_TITLE_CUTS",
+    "LARP_JOIN_WAKE",
+    "LARP_JOIN_WAKE_LEAN",
+    "LARP_JOIN_WAKE_MS",
+    "LARP_JOINWAKE_5DF640",
+    "LARP_MAIN_PRIO",
+    "LARP_BIND_CUTS",
+    "LARP_XMA_CACHE_MB",
+    "LARP_DSP_TAIL",
+    "LARP_INFLATE_KEEP_CLOSED",
     "LARP_AUTO_ENTER",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",

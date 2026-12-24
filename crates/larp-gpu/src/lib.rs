@@ -37,6 +37,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+pub(crate) mod delay;
 mod directslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.

@@ -428,6 +428,7 @@ pub(crate) fn order_after(graphics: &ID3D12CommandQueue) {
         tracing::warn!(%error, "XeFG: the compute queue could not be put behind the graphics queue");
         return;
     }
+    crate::delay::sent(value);
     smooth::hold(&path.queue, &path.fence, value);
 }
 
