@@ -443,9 +443,10 @@ static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
-/// Keep enough cleared draw states for the observed ~100-list gameplay load,
-/// without inheriting the much larger host-list retention ceiling.
-const SPARE_STATES_MOST: usize = 128;
+/// Keep enough cleared draw states for the frames in flight: 170 to 200 title
+/// lists a frame on the fast drive, whose states come back a submission at a
+/// time. At 128 some were dropped and made again, each with its caches' tables.
+const SPARE_STATES_MOST: usize = 512;
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a

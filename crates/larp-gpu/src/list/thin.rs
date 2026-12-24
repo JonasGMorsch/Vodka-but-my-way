@@ -95,6 +95,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod split;
 mod trace;
 use trace::RecordingTrace;
 
@@ -500,6 +501,15 @@ pub(super) struct Front {
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
+    /// The recordings of the list before [`Self::recording`], closed: a long
+    /// list is cut into several ([`split`]).
+    earlier: Vec<Arc<Recording>>,
+    /// What the title has set so far, while the list may be cut.
+    set: Option<Box<split::Set>>,
+    /// Chunks handed over since the recording began.
+    chunks: u32,
+    /// A call was made outside the stream: the list is cut no more.
+    external: bool,
 }
 
 impl Drop for Front {
@@ -541,7 +551,11 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            for recording in &self.earlier {
+                recording.abandoned.store(true, Release);
+            }
         }
+        self.earlier.clear();
         // Only this unfinished chunk is still ours. Handed-off chunks move
         // out of self.words and their uploads belong to the translator.
         for (op, args) in commands(&self.words) {
@@ -574,6 +588,11 @@ impl Front {
         self.handed_any = false;
         self.closed = false;
         self.submitted = false;
+        self.chunks = 0;
+        self.external = false;
+        if let Some(set) = &mut self.set {
+            set.clear();
+        }
         self.retain(pipeline);
         self.put([RESET, pipeline as u64]);
     }
@@ -623,6 +642,53 @@ impl Front {
     }
 
     fn hand_over(&mut self) {
+        let cut = self.cut_here();
+        if cut {
+            self.words.push(CLOSE);
+        }
+        self.hand_over_words();
+        if cut {
+            self.go_on();
+        }
+    }
+
+    /// Whether the recording ends with the words handed over now and another
+    /// goes on behind it ([`split`]).
+    fn cut_here(&mut self) -> bool {
+        let after = split::after_chunks();
+        if after == 0 || self.closed || self.external || self.deferred_rr || self.words.is_empty() {
+            return false;
+        }
+        self.chunks += 1;
+        let set = self.set.get_or_insert_default();
+        set.note(&self.words);
+        self.chunks >= after && set.may_cut() && deferring()
+    }
+
+    /// Begins the recording behind one just cut, with what the title has set.
+    fn go_on(&mut self) {
+        let (Some(recording), Some(set)) = (self.recording.take(), self.set.take()) else { return };
+        let kind = recording.kind;
+        self.earlier.push(recording);
+        self.recording = Some(Arc::new(Recording::new(kind)));
+        self.chunks = 0;
+        // Nothing of the new recording is with a thread yet.
+        self.handed_any = false;
+        self.has_work = false;
+        // The one before holds its objects until it is translated: this one
+        // holds what it names again.
+        self.clear_refs();
+        self.retain(set.pipeline());
+        for heap in set.heaps() {
+            self.retain(heap);
+        }
+        self.words.extend_from_slice(&[RESET | 1 << 16, set.pipeline() as u64]);
+        set.replay(&mut self.words);
+        self.set = Some(set);
+        split::SPLITS.fetch_add(1, Relaxed);
+    }
+
+    fn hand_over_words(&mut self) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() || self.deferred_rr {
             return;
@@ -1066,6 +1132,9 @@ fn scheduling_line(now: std::time::Instant) {
         tracing::debug!(boosts = tail.grants.swap(0, Relaxed), "deferred lists: timed-out submission boosts");
     }
     let per = |n: &AtomicU64| n.swap(0, Relaxed) as f64 / frames;
+    if split::after_chunks() != 0 {
+        tracing::info!("deferred lists, a frame: long lists cut {:.1} times", per(&split::SPLITS));
+    }
     tracing::debug!(
         "deferred lists, a frame: translators slept {:.1} times, priority raised {:.1} and dropped {:.1} times; \
          spins that paid {:.1}, that did not {:.1}",
@@ -3441,6 +3510,7 @@ pub(crate) fn for_external(this: This) -> This {
     }
     let recording = {
         let mut front = locked_front(this);
+        front.external = true;
         if front.deferred_rr {
             RR_EARLY.fetch_add(1, Relaxed);
             front.release_rr();
@@ -3486,6 +3556,7 @@ pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce
     }
     let Some(recording) = front.recording.clone() else { return false };
     recording.solo.store(true, Relaxed);
+    front.external = true;
     front.hand_over();
     front.deferred_rr = true;
     for &resource in resources {
@@ -3976,10 +4047,11 @@ impl Batch {
         // batch (including large recordings near the end of `lists`).
         if prioritize && lists.len() > 1 {
             for &l in lists {
-                if is_front(l)
-                    && let Some(r) = &locked_front(l).recording
-                    && !r.done()
-                {
+                if !is_front(l) {
+                    continue;
+                }
+                let front = locked_front(l);
+                for r in front.earlier.iter().chain(&front.recording).filter(|r| !r.done()) {
                     priority.get_or_insert_with(Submission::begin);
                     r.required.store(true, Release);
                 }
@@ -4002,12 +4074,23 @@ impl Batch {
             }
             let mut front = locked_front(l);
             // Workers may take work while this loop closes the rest of the batch.
-            if prioritize && let Some(r) = &front.recording && !r.done() {
-                priority.get_or_insert_with(Submission::begin);
-                r.required.store(true, Release);
+            if prioritize {
+                for r in front.earlier.iter().chain(&front.recording).filter(|r| !r.done()) {
+                    priority.get_or_insert_with(Submission::begin);
+                    r.required.store(true, Release);
+                }
             }
             front.close();
             front.submitted = true;
+            // The parts of a list that was cut, in its place ([`split`]).
+            for recording in &front.earlier {
+                call(recording);
+                if !recording.done() {
+                    pending.push(recording.clone());
+                }
+                out.push(std::ptr::null());
+                slots.push(Some(recording.clone()));
+            }
             if front.deferred_rr {
                 evaluates.push((slots.len(), l));
             }

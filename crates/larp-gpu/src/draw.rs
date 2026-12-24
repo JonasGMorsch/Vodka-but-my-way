@@ -4215,9 +4215,9 @@ impl SlotTable {
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
-const BUILT_KEEP_BYTES: usize = 4 << 10;
+const BUILT_KEEP_BYTES: usize = 16 << 10;
 /// Max recycled boxes kept per idle [`State`].
-const BUILT_POOL_MOST: usize = 16;
+const BUILT_POOL_MOST: usize = 32;
 /// Max aggregate heap bytes retained across all pooled [`Built`] boxes in one [`State`].
 const BUILT_POOL_BUDGET_BYTES: usize = 256 << 10;
 

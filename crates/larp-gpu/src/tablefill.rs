@@ -191,7 +191,8 @@ impl CachedLayout {
     fn lookup(layout: u64, header: Layout, extra: [u8; 3], words: &[[u8; 4]]) -> Rc<Self> {
         // Two ways per set, most recently used first. The address selects
         // a set only. Every byte affecting decoding or eligibility must match.
-        const SETS: usize = 64;
+        // (64 sets missed 6% of the lookups on the fast drive, 500 a frame.)
+        const SETS: usize = 512;
         thread_local! {
             static SHAPES: RefCell<[[Option<Rc<CachedLayout>>; 2]; SETS]> =
                 const { RefCell::new([const { [None, None] }; SETS]) };

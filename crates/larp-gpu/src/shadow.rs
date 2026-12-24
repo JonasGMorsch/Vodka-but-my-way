@@ -6672,15 +6672,21 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
         return width;
     }
     let map = buffers();
-    if holding(&map, base, end).is_some() {
-        return width;
-    }
+    // The buffers at `base` first: without one that the view pads, the answer
+    // is `width` whoever holds it, and the walk for a holder is saved.
     let Some((_, entry)) = map.range((base, 0)..=(base, usize::MAX)).max_by_key(|(_, e)| e.end) else {
         return width;
     };
     let len = entry.end - base;
     let padded = len.next_multiple_of(16) == width;
     let inside = read_end <= entry.end;
+    #[cfg(not(feature = "diagnostics"))]
+    if !(padded && inside) {
+        return width;
+    }
+    if holding(&map, base, end).is_some() {
+        return width;
+    }
     #[cfg(feature = "diagnostics")]
     {
         // Another buffer registered in the bytes the cut leaves out: they
