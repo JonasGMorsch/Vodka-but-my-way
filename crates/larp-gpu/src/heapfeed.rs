@@ -63,6 +63,8 @@ use crate::staging::{Made, Piece, Staging, Want};
 mod compact;
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
+/// `LARP_HEAP_UNCHANGED`: large write-backs against what they last sent.
+mod unchanged;
 
 // Most announcements cover a single range. Spill only when the card's
 // own ranges split a write into more than four pieces.
@@ -2222,31 +2224,55 @@ fn count_refused(bytes: usize) {
 
 /// `LARP_HEAP_EARLY_IDLE=1`: while no host submission is in the air, let an
 /// announcing thread send queued heap copies ahead of the next submission.
+/// `2`: also with submissions in the air, between two of them ([`early_in_flight`]).
 fn early_idle_feed_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_HEAP_EARLY_IDLE")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "2"))
+    })
+}
+
+/// `LARP_HEAP_EARLY_IDLE=2`: the copies go out with older submissions still
+/// running, as those of an ordinary submission do (the copy queue runs beside
+/// the graphics queue and waits for none of them).
+pub(crate) fn early_in_flight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_EARLY_IDLE").is_ok_and(|v| v.trim() == "2"))
+}
+
+/// `LARP_HEAP_EARLY_KB`: how much the title's threads announce together before
+/// one of them sends the queued copies early (1 MiB by default).
+fn early_idle_each() -> usize {
+    static EACH: OnceLock<usize> = OnceLock::new();
+    *EACH.get_or_init(|| {
+        std::env::var("LARP_HEAP_EARLY_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&kb| kb > 0)
+            .map_or(1 << 20, |kb| kb << 10)
     })
 }
 
 fn early_idle_announced(bytes: usize) {
+    // A thread adds its bytes to the shared sum in steps, so that the small
+    // announcements do not all write one cache line.
+    const STEP: usize = 64 << 10;
+    static TOGETHER: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static ANNOUNCED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    const EACH: usize = 256 << 10;
-    let due = ANNOUNCED.with(|since| {
-        let next = since.get().saturating_add(bytes);
-        if next >= EACH {
-            since.set(0);
-            true
-        } else {
-            since.set(next);
-            false
-        }
-    });
-    if due {
+    let mine = ANNOUNCED.with(|since| since.replace(0)).saturating_add(bytes);
+    if mine < STEP {
+        ANNOUNCED.with(|since| since.set(mine));
+        return;
+    }
+    let each = early_idle_each();
+    if TOGETHER.fetch_add(mine, Ordering::Relaxed).saturating_add(mine) < each {
+        return;
+    }
+    if TOGETHER.swap(0, Ordering::Relaxed) >= each {
         crate::host::try_early_heap_feed();
     }
 }
@@ -2972,6 +2998,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     let end = address.saturating_add(len);
+    if !unchanged::on() {
+        return written_all(address, end, event);
+    }
+    unchanged::announced((address, end), published_range(&RANGE), event == Event::WriteBack, |a, b| written_all(a, b, event));
+}
+
+/// [`written`], for bytes that go up whatever the card holds.
+fn written_all(address: usize, end: usize, event: Event) {
     let sharded = |start, stop| written_sharded(address, end, start, stop, event);
     let Some(held) = route(&RANGE, address, end, sharded, feed) else {
         return;
@@ -2994,7 +3028,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             drop(feed);
             drop(made);
             count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
+            count(DROPPED + 1, (end - address) as u64);
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
@@ -4086,6 +4120,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    unchanged::line(frames);
     direct::line(frames);
 }
 

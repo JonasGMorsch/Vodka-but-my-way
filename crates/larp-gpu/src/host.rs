@@ -14535,14 +14535,16 @@ impl Host {
     /// drain queued fed-heap copies to the copy queue ahead of the next
     /// submission. The next submission's copy-fence signal covers them and its
     /// graphics/compute wait orders behind them; no submission number is in
-    /// progress, so the next number tags retirement of upload buffers.
+    /// progress (the submission lock is held), so the next number tags
+    /// retirement of upload buffers. `=2`: with submissions in the air too.
     fn try_early_heap_feed(&self) {
-        if started() > finished() {
+        let beside = crate::heapfeed::early_in_flight();
+        if !beside && started() > finished() {
             return;
         }
         let host = self;
         let Ok(_submitted) = host.submitted.try_lock() else { return };
-        if started() > finished() || !crate::heapfeed::queued() {
+        if (!beside && started() > finished()) || !crate::heapfeed::queued() {
             return;
         }
         let number = started() + 1;

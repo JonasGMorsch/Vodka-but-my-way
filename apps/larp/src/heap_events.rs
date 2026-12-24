@@ -23,7 +23,7 @@ thread_local! {
 }
 
 /// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static ORIGINALS: [AtomicUsize; 22] = [const { AtomicUsize::new(0) }; 22];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -43,6 +43,10 @@ const VIEW_FINISH: usize = 15;
 const MATERIAL_COPY_PARAM: usize = 16;
 #[cfg(feature = "diagnostics")]
 const HIT_RECORD: usize = 17;
+const PAGE_NEW: usize = 18;
+const PAGE_NEW_COMPUTE: usize = 19;
+const PAGE_CLOSE: usize = 20;
+const PAGE_CLOSE_COMPUTE: usize = 21;
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -83,7 +87,9 @@ unsafe fn global<T: Copy>(address: usize) -> T {
 /// material's bind ended while a setter of material instances ran on
 /// another thread, and of those how often the setter was of the bound
 /// material, so that the bind waited for it ([`setters_done`]).
-static SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Last, the bytes of pages given back that no context had written
+/// ([`leaving_page`]), and those pages.
+static SEEN: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const WALK_STOPPED: usize = 0;
 const OUTSIDE: usize = 1;
 const STALE_MARK: usize = 2;
@@ -92,6 +98,8 @@ const END_PHASE_BELOW_TRIM: usize = 4;
 const ASYNC_KICK_ALLOCATED: usize = 5;
 const BIND_WHILE_SETTING: usize = 6;
 const BIND_WAITED: usize = 7;
+const UNUSED_BYTES: usize = 8;
+const UNUSED_PAGES: usize = 9;
 
 fn seen(what: usize, n: u64) {
     SEEN[what].fetch_add(n, Ordering::Relaxed);
@@ -118,6 +126,10 @@ struct Pool {
 #[derive(Default)]
 struct PageMark {
     cursor: AtomicUsize,
+    /// Where its context's cursor stood when it left the page (0: not
+    /// known): the context took its bytes from the top down, so nothing
+    /// below was written in this lifetime of the page ([`leaving_page`]).
+    low: AtomicUsize,
     // Serialize release with the final generation check and publication.
     // A cursor CAS alone cannot detect a release and kick at the same cursor.
     generation: Mutex<u64>,
@@ -127,7 +139,17 @@ impl PageMark {
     fn release(&self) -> usize {
         let mut generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
         *generation = generation.wrapping_add(1);
+        self.low.store(0, Ordering::Release);
         self.cursor.swap(0, Ordering::AcqRel)
+    }
+
+    /// The lowest byte of the page at `memory` its context wrote, not above
+    /// `top`: `memory` itself when that is not known.
+    fn lowest(&self, memory: usize, top: usize) -> usize {
+        match self.low.load(Ordering::Acquire) {
+            low if (memory..=top).contains(&low) => low,
+            _ => memory,
+        }
     }
 
     fn generation(&self) -> u64 {
@@ -157,7 +179,10 @@ impl Pool {
         }
         // Do not hold a page lock across the feed. A kick can advance the
         // cursor or a release can recycle the entire page during the write.
-        write(memory, cursor - memory, Event::TransientRetired);
+        let low = mark.lowest(memory, cursor);
+        if low < cursor {
+            write(low, cursor - low, Event::TransientRetired);
+        }
         if skip {
             let current = mark.generation.lock().unwrap_or_else(PoisonError::into_inner);
             if *current == generation {
@@ -420,7 +445,8 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}; pages given back with an unwritten \
+         lower part {}, its bytes {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -429,6 +455,8 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        n(UNUSED_PAGES),
+        n(UNUSED_BYTES),
     );
 }
 
@@ -558,7 +586,10 @@ fn retire_page(
     skip: bool,
     write: impl FnOnce(usize, usize, Event),
 ) {
-    write(memory, bytes, Event::TransientRetired);
+    let low = mark.map_or(memory, |m| m.lowest(memory, memory + bytes));
+    if low < memory + bytes {
+        write(low, memory + bytes - low, Event::TransientRetired);
+    }
     if skip && let Some(mark) = mark {
         mark.cursor.store(memory, Ordering::Release);
     }
@@ -603,7 +634,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
                 // An incomplete freed list cannot prove a taken page is still held.
-                let mark = if skip && complete { pool.and_then(|p| p.mark(memory)) } else { None };
+                let mark = if complete { pool.and_then(|p| p.mark(memory)) } else { None };
                 retire_page(mark, memory, page, skip, heapfeed::written);
             }
         });
@@ -619,9 +650,15 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         seen(OUTSIDE, 1);
         return;
     }
-    let bytes = release_bytes(pool, memory, page);
-    if bytes != 0 {
-        heapfeed::written(memory, bytes, Event::TransientRelease);
+    // Read before the release forgets it.
+    let low = pool.and_then(|p| p.mark(memory)).map_or(memory, |m| m.lowest(memory, memory + page));
+    let top = memory + release_bytes(pool, memory, page);
+    if top > low {
+        heapfeed::written(low, top - low, Event::TransientRelease);
+    }
+    if low > memory {
+        seen(UNUSED_BYTES, (low.min(top) - memory) as u64);
+        seen(UNUSED_PAGES, 1);
     }
 }
 
@@ -676,6 +713,72 @@ unsafe fn page_state(t: &HeapEvents, cmdbuf: usize) -> PageState {
 /// Where a cursor stands after the trim before a keep-enqueue.
 fn trimmed(t: &HeapEvents, state: PageState) -> usize {
     state.cursor - (state.cursor % t.transient.trim).min(state.left)
+}
+
+/// `LARP_TRANSIENT_USED=1`: of a page given back, only what its context
+/// wrote goes up ([`leaving_page`]).
+fn used_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TRANSIENT_USED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A context is about to leave its page, which its state still names: its
+/// cursor is the lowest byte it took of the page (it takes them from the top
+/// down, and nothing takes any below afterwards). Kept until the page is
+/// released. A page left on a path not hooked goes up whole.
+fn leaving_page(cmdbuf: usize) {
+    let Some((t, image)) = TABLE.get() else { return };
+    // SAFETY: the page state of the context the title passed, alive for the
+    // call this runs in.
+    let state = unsafe { page_state(t, cmdbuf) };
+    if state.record == 0 || state.memory == 0 {
+        return;
+    }
+    if let Some(pool) = MARKS.pool(t, *image)
+        && (state.memory..=state.memory + pool.page).contains(&state.cursor)
+        && let Some(mark) = pool.mark(state.memory)
+    {
+        mark.low.store(state.cursor, Ordering::Release);
+    }
+}
+
+/// In place of the function that gives a graphics context a new page.
+extern "system" fn page_taken(ctx: usize, memory: usize, left: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(PAGE_NEW) };
+    if let Some((t, _)) = TABLE.get() {
+        leaving_page(ctx + t.transient.context_cmdbuf_at);
+    }
+    original(ctx, memory, left)
+}
+
+/// As [`page_taken`], for a compute context.
+extern "system" fn page_taken_compute(ctx: usize, memory: usize, left: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(PAGE_NEW_COMPUTE) };
+    if let Some((t, _)) = TABLE.get() {
+        leaving_page(ctx + t.transient.compute_cmdbuf_at);
+    }
+    original(ctx, memory, left)
+}
+
+/// In place of the close of a graphics context's page state: without `keep`
+/// (its low byte) it leaves its page.
+extern "system" fn page_closed(cmdbuf: usize, keep: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(PAGE_CLOSE) };
+    if keep & 0xFF == 0 {
+        leaving_page(cmdbuf);
+    }
+    original(cmdbuf, keep)
+}
+
+/// As [`page_closed`], for a compute context, which always leaves it.
+extern "system" fn page_closed_compute(cmdbuf: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize) -> u64 = unsafe { original(PAGE_CLOSE_COMPUTE) };
+    leaving_page(cmdbuf);
+    original(cmdbuf)
 }
 
 /// The kept page of `cmdbuf` as it stands: from its cursor up to its mark,
@@ -1734,6 +1837,22 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    // Each one alone: a page left where a hook is missing goes up whole.
+    if used_only() {
+        let tp = &e.transient;
+        for (f, hook, row) in [
+            (&tp.page_new, page_taken as *const () as usize, PAGE_NEW),
+            (&tp.page_new_compute, page_taken_compute as *const () as usize, PAGE_NEW_COMPUTE),
+            (&tp.page_close, page_closed as *const () as usize, PAGE_CLOSE),
+            (&tp.page_close_compute, page_closed_compute as *const () as usize, PAGE_CLOSE_COMPUTE),
+        ] {
+            // SAFETY: as above.
+            match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
+                Ok(()) => tracing::info!("hook: a context leaves its transient page at title+{:#x} (LARP_TRANSIENT_USED)", f.rva),
+                Err(e) => tracing::warn!("hook: a context leaves its transient page at title+{:#x}: not placed: {e}", f.rva),
+            }
+        }
+    }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
     if skip_title_clwb() {
@@ -1823,6 +1942,26 @@ mod tests {
             assert_eq!(mark.cursor.load(Ordering::Acquire), 0);
             assert_eq!(mark.generation(), 1);
         }
+    }
+
+    #[test]
+    fn a_left_page_goes_up_from_its_lowest_byte_and_only_in_that_lifetime() {
+        let (memory, page) = (0x1000, 0x400);
+        let pool = Pool { base: memory, page, marks: Box::new([PageMark::default()]) };
+        let mark = pool.mark(memory).unwrap();
+        // Not left through a hook, or a cursor of elsewhere: the whole page.
+        assert_eq!(mark.lowest(memory, memory + page), memory);
+        mark.low.store(0x9000, Ordering::Release);
+        assert_eq!(mark.lowest(memory, memory + page), memory);
+        mark.low.store(0x1300, Ordering::Release);
+        let mut sent = None;
+        retire_page(Some(mark), memory, page, false, |at, len, _| sent = Some((at, len)));
+        assert_eq!(sent, Some((0x1300, 0x100)));
+        // Nothing used: nothing sent.
+        mark.low.store(memory + page, Ordering::Release);
+        retire_page(Some(mark), memory, page, false, |_, _, _| panic!("an unused page was sent"));
+        release_bytes(Some(&pool), memory, page);
+        assert_eq!(mark.lowest(memory, memory + page), memory);
     }
 
     #[test]
