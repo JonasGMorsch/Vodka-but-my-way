@@ -450,7 +450,7 @@ fn request_growth(device: &ID3D12Device) {
     }
 }
 
-/// `LARP_UPLOAD_READY_MB` (512 by default; 0 off, 2048 at most): upload heaps made once, from
+/// `LARP_UPLOAD_READY_MB` (1024 by default, less where little memory is free; 0 off, 2048 at most): upload heaps made once, from
 /// the first presents on (the title's own menu), and kept as long as memory is
 /// not short. Windows maps a new heap under one lock which every allocation of
 /// the process takes: one of 128 MiB made during a drive took 334 ms, and a
@@ -458,12 +458,20 @@ fn request_growth(device: &ID3D12Device) {
 /// to 300 of them, a frame of 348 ms.
 fn ready_heaps() -> usize {
     static HEAPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *HEAPS.get_or_init(|| ready_heaps_of(std::env::var("LARP_UPLOAD_READY_MB").ok().as_deref()))
+    *HEAPS.get_or_init(|| {
+        let free = crate::pipeline::avail_memory_headroom().map(|(commit, physical)| commit.min(physical));
+        ready_heaps_of(std::env::var("LARP_UPLOAD_READY_MB").ok().as_deref(), free)
+    })
 }
 
-fn ready_heaps_of(asked: Option<&str>) -> usize {
-    let mb = asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).min(2048);
-    (mb << 20).div_ceil(HEAP) as usize
+fn ready_heaps_of(asked: Option<&str>, free: Option<u64>) -> usize {
+    // Unasked, at most a sixteenth of what is free. With the play settings a
+    // drive needed a fifth heap, made in 21 to 575 ms.
+    let unasked = || free.map_or(256, |b| (b >> 20) / 16).min(1024) << 20;
+    match asked.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb) => (mb.min(2048) << 20).div_ceil(HEAP) as usize,
+        None => (unasked() / HEAP) as usize,
+    }
 }
 
 fn make_ready() {
@@ -890,6 +898,9 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
         pool.growth = Growth::Ready;
     }
+    if kind == Kind::Upload && !crate::pipeline::startup_active() {
+        tracing::info!(had = pool.heaps.iter().flatten().count(), ms = took.as_millis() as u64, ahead = len == 0, "an upload heap made");
+    }
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -1085,7 +1096,8 @@ mod tests {
 
     #[test]
     fn ready_upload_heaps_are_whole_ones_and_outlast_the_trim() {
-        assert_eq!([None, Some("0"), Some("x"), Some("1"), Some("512"), Some("99999")].map(ready_heaps_of), [4, 0, 4, 1, 4, 16]);
+        assert_eq!([None, Some("0"), Some("x"), Some("1"), Some("512"), Some("99999")].map(|v| ready_heaps_of(v, Some(44 << 30))), [8, 0, 8, 1, 4, 16]);
+        assert_eq!([None, Some(4 << 30), Some(8 << 30)].map(|free| ready_heaps_of(None, free)), [2, 2, 4]);
         assert_eq!([0, 1, 4].map(kept_warm), [2, 2, 4]);
     }
 
