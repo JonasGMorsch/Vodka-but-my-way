@@ -1927,9 +1927,18 @@ struct TableSnapshot {
     handles: Vec<u64>,
     indices: Vec<usize>,
     sparse: Vec<[u64; 4]>,
+    /// The table is one the title filled for this draw
+    /// (`crate::descriptor::read_records_filled`).
+    filled: bool,
 }
 
 impl TableSnapshot {
+    /// Says what table the next captures are of.
+    #[inline]
+    fn of(&mut self, described: Described) {
+        self.filled = matches!(described, Described::Transient(_)) && crate::descriptor::filled_reads_plain();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn capture(
         &mut self,
@@ -1947,7 +1956,22 @@ impl TableSnapshot {
         use crate::tablefill::INDEX;
         let len = built.entries.len();
         self.handles.clear();
-        if all && let Some(table) = full_table {
+        if all && self.filled {
+            match full_table {
+                Some(table) if table != 0 => crate::descriptor::read_records_filled(
+                    built.entries.iter().map(|&e| table.saturating_add(u64::from(e & INDEX) * 32)),
+                    &mut self.entries,
+                ),
+                Some(_) => {
+                    self.entries.clear();
+                    self.entries.resize(len, [0; 4]);
+                }
+                None => crate::descriptor::read_records_filled(
+                    built.entries.iter().map(|&e| handle(e & INDEX)),
+                    &mut self.entries,
+                ),
+            }
+        } else if all && let Some(table) = full_table {
             if len <= self.entries.len() {
                 self.entries.truncate(len);
                 read_records_table_batch(table, &built.entries, INDEX, &mut self.entries);
@@ -2019,7 +2043,9 @@ impl TableSnapshot {
                 if self.entries.len() < max_idx {
                     self.entries.resize(max_idx, [0; 4]);
                 }
-                if sparse_len <= self.sparse.len() {
+                if self.filled {
+                    crate::descriptor::read_records_filled(self.handles.iter().copied(), &mut self.sparse);
+                } else if sparse_len <= self.sparse.len() {
                     self.sparse.truncate(sparse_len);
                     read_records_handles(&self.handles, &mut self.sparse);
                 } else {
@@ -2045,7 +2071,9 @@ impl TableSnapshot {
         self.handles.clear();
         self.handles.extend(halves.iter().map(|&dword| handle(dword / 8)));
         let n = halves.len();
-        if n <= self.halves.len() {
+        if self.filled {
+            crate::descriptor::read_records_filled(self.handles.iter().copied(), &mut self.halves);
+        } else if n <= self.halves.len() {
             self.halves.truncate(n);
             crate::descriptor::read_records_handles(&self.handles, &mut self.halves);
         } else {
@@ -14415,6 +14443,7 @@ impl State {
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
+            snapshot.of(described);
             // The diagnostic check reads constant records as well. Use the
             // same guarded snapshot as the rest of a persistent bind.
             #[cfg(feature = "diagnostics")]
@@ -14503,7 +14532,9 @@ impl State {
                 snapshot.handles.clear();
                 snapshot.handles.extend(viewed.iter().map(|&(k, ..)| table_handle(table, in_heap, k)));
                 let n = viewed.len();
-                if n <= snapshot.sparse.len() {
+                if snapshot.filled {
+                    crate::descriptor::read_records_filled(snapshot.handles.iter().copied(), &mut snapshot.sparse);
+                } else if n <= snapshot.sparse.len() {
                     snapshot.sparse.truncate(n);
                     crate::descriptor::read_records_handles(&snapshot.handles, &mut snapshot.sparse);
                 } else {

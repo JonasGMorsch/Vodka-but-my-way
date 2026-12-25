@@ -2739,6 +2739,29 @@ pub(crate) fn read_records_handles_uninit(handles: &[u64], out: &mut [MaybeUnini
     read_records_batch(handles, out, |&handle| handle, read_words_4u64, MaybeUninit::new);
 }
 
+/// `LARP_TABLE_READS_PLAIN` (on; `=0`: as every other record): the records of
+/// a table the title filled for a draw ([`read_records_filled`]) are read
+/// without the counts of the layer's writes.
+pub(crate) fn filled_reads_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TABLE_READS_PLAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The records at `handles`, of a table the title's fill wrote for the draw
+/// being translated: into `out`, in order, zeros for no slot.
+///
+/// Only the title's fill writes such a table, whole and with stores of its
+/// own, which the stripes never counted ([`Stripe`]); it is done before the
+/// draw is recorded, and the reader has the draw from there. The next to write
+/// here is a fill after the card is through with the list. So the stripes tell
+/// a reader nothing, and they are 512 KB that all recording threads read and
+/// the title's threads write for other descriptors meanwhile.
+#[inline]
+pub(crate) fn read_records_filled(handles: impl Iterator<Item = u64>, out: &mut Vec<[u64; 4]>) {
+    out.clear();
+    out.extend(handles.map(|handle| if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { read_words_4u64(handle) }));
+}
+
 /// Validate each record in place, without a scratch array or a second
 /// traversal. On x86 the per-record acquire fence is a compiler barrier.
 /// Use the same aligned payload loads and retry/park protocol as a scalar
@@ -3639,6 +3662,80 @@ mod placed_view_tests {
             read_records_table_batch_uninit(table, &[0, 1, 2], u32::MAX, &mut out);
             // SAFETY: missing and overflowing handles initialize to zero.
             assert!(out.iter().all(|v| unsafe { v.assume_init() } == [0; 4]));
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn filled_table_reads_cost() {
+        // Tables of eight all over 64 MB, as a frame's are; two threads write
+        // other descriptors meanwhile, as the title's do.
+        #[repr(align(32))]
+        #[derive(Clone, Copy)]
+        struct Slot([u64; 4]);
+        let slots = vec![Slot([1, 2, 3, 4]); 64 << 15];
+        let others = vec![Slot([0; 4]); 1 << 16];
+        let (base, elsewhere) = (slots.as_ptr() as u64, others.as_ptr() as u64);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut at = 12345u64;
+        let tables: Vec<u64> = (0..8000)
+            .map(|_| {
+                at = at.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                base + (at >> 40) % (slots.len() as u64 / 8) * 256
+            })
+            .collect();
+        let entries: Vec<u32> = (0..8).collect();
+        std::thread::scope(|scope| {
+            for thread in 0..2u64 {
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut i = thread * 7919;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        i = i.wrapping_add(8);
+                        drop(writing(elsewhere + (i % (1 << 16)) * 32));
+                        // (A write each 100 ns or so, as in the game.)
+                        for _ in 0..12 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                });
+            }
+            let mut best = [f64::MAX; 2];
+            let mut out = vec![[0u64; 4]; 8];
+            for _ in 0..60 {
+                for (i, best) in best.iter_mut().enumerate() {
+                    let t = std::time::Instant::now();
+                    for &table in &tables {
+                        if i == 0 {
+                            out.resize(8, [0; 4]);
+                            read_records_single_pass(&entries, &mut out, |&e| table + u64::from(e) * 32, read_words_4u64, std::convert::identity);
+                        } else {
+                            read_records_filled(entries.iter().map(|&e| table + u64::from(e) * 32), &mut out);
+                        }
+                        std::hint::black_box(&out);
+                    }
+                    *best = best.min(t.elapsed().as_nanos() as f64 / tables.len() as f64);
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("a table of eight: {:.0} -> {:.0} ns", best[0], best[1]);
+        });
+    }
+
+    #[test]
+    fn records_of_a_filled_table_are_the_same() {
+        #[repr(align(32))]
+        struct Table([[u64; 4]; 65]);
+        let slots = Table(std::array::from_fn(|i| std::array::from_fn(|j| (4 * i + j) as u64)));
+        let table = slots.0.as_ptr() as u64;
+        let mut handles: Vec<u64> = [64u64, 0, 17, 1, 17, 12, 64].iter().map(|i| table + i * 32).collect();
+        handles.extend([0, u64::MAX - 30, u64::MAX]);
+        let mut expected = vec![[7u64; 4]; handles.len()];
+        read_records_handles(&handles, &mut expected);
+        for before in [0usize, 3, 40] {
+            let mut out = vec![[9u64; 4]; before];
+            read_records_filled(handles.iter().copied(), &mut out);
+            assert_eq!(out, expected);
         }
     }
 

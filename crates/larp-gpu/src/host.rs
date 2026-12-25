@@ -6763,6 +6763,14 @@ const SNAP_NEW: usize = 6;
 const SNAP_REPEATS: usize = 7;
 const SNAP_DESTS: usize = 8;
 
+/// Whether the snapshots are counted at all: their line is for `LARP_CARD_TIMES`
+/// and for a log at debug level. Every recording thread wrote the same line of
+/// memory for each snapshot, and took one lock for the keys seen.
+#[inline]
+fn fed_snap_counted() -> bool {
+    cfg!(feature = "diagnostics") || crate::cardzones::times() || tracing::enabled!(tracing::Level::DEBUG)
+}
+
 /// Counts keys first snapshotted by one list of a frame and asked again by
 /// another list of the same frame (diagnostics for cross-list sharing).
 fn fed_snap_probe_new(key: (usize, u64, u32, u32)) {
@@ -7022,7 +7030,7 @@ fn snapshot_spans(copies: &[FedSnapshot]) -> smallvec::SmallVec<[(u32, u64, u64)
 
 impl FedSnapshots {
     fn record(&self, list: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, allow_dispatch: bool) {
-        {
+        if fed_snap_counted() {
             use std::sync::atomic::Ordering::Relaxed;
             FED_SNAP_STATS[SNAP_BATCHES].fetch_add(1, Relaxed);
             FED_SNAP_STATS[SNAP_DESTS].fetch_add(self.destinations.len() as u64, Relaxed);
@@ -20745,7 +20753,9 @@ impl HostList {
                 // Epoch changes invalidate draw bindings, but cannot change
                 // the pre-list bytes. Check before allocating another slab.
                 if let Some(&gpu) = c.slots.get(&key) {
-                    FED_SNAP_STATS[SNAP_HITS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if fed_snap_counted() {
+                        FED_SNAP_STATS[SNAP_HITS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     return Ok(gpu);
                 }
                 if let Some((buffer, size, base)) = fresh.take() {
@@ -20792,8 +20802,10 @@ impl HostList {
                 let gpu = c.base + c.used;
                 c.used += room;
                 c.slots.insert(key, gpu);
-                FED_SNAP_STATS[SNAP_NEW].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                fed_snap_probe_new(key);
+                if fed_snap_counted() {
+                    FED_SNAP_STATS[SNAP_NEW].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    fed_snap_probe_new(key);
+                }
                 Ok(gpu)
             });
             match result {
