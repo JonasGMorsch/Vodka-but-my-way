@@ -1787,7 +1787,7 @@ fn carried_entry(r: &Record) -> Option<(u32, u32)> {
 
 /// The place a record carries for bytes of the fed heap in place of a
 /// slot: the words before it are their length and their address.
-const BYTES: u32 = 0xFFFF_FD00;
+pub(crate) const BYTES: u32 = 0xFFFF_FD00;
 
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].

@@ -2,7 +2,9 @@
 //! (`LARP_TABLE_REPEATS=1`, a count only: nothing is reused by it). It says
 //! what a table kept by its contents could save, within a frame and from
 //! one frame to the next, with and without the constant buffer views, whose
-//! addresses the title takes anew for most draws.
+//! addresses the title takes anew for most draws, and without the views of
+//! bytes of the fed heap too, the data of single draws: what is left is what
+//! belongs to the thing drawn, its textures and lasting buffers.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -19,10 +21,11 @@ const FRAMES: u64 = (1 << FRAME_BITS) - 1;
 const EVERY: u64 = 300;
 
 static FRAME: AtomicU64 = AtomicU64::new(1);
-/// By what is compared (whole tables, tables but for their constants) and
+/// By what is compared (whole tables, tables but for their constants, and
+/// also but for views of fed bytes; the entries are those compared) and
 /// how long ago the same was filled: this frame, the one before, up to 60
 /// before, longer or never. Fills, then their entries.
-static COUNT: [[[AtomicU64; 2]; 4]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 4] }; 2];
+static COUNT: [[[AtomicU64; 2]; 4]; 3] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 4] }; 3];
 
 thread_local! {
     static ENTRIES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
@@ -35,7 +38,7 @@ pub(super) fn on() -> bool {
 
 fn seen() -> &'static [AtomicU64] {
     static SEEN: OnceLock<Vec<AtomicU64>> = OnceLock::new();
-    SEEN.get_or_init(|| (0..2 * PLACES).map(|_| AtomicU64::new(0)).collect())
+    SEEN.get_or_init(|| (0..3 * PLACES).map(|_| AtomicU64::new(0)).collect())
 }
 
 fn mix(h: u64, word: u64) -> u64 {
@@ -68,25 +71,31 @@ pub(super) fn filled(table: u64, layout: u64) {
             return;
         }
         // The lower bits say the place, the upper ones what is there.
-        let mut all = [mix(0, layout); 2];
+        let mut all = [mix(0, layout); 3];
+        let mut of = [0u64; 3];
         for &e in entries.iter() {
             // SAFETY: an entry of the table the title's fill has just
             // written on this thread, 32 bytes at its index.
             let r = unsafe { ((table + u64::from(e & INDEX) * 32) as *const [u64; 4]).read_unaligned() };
-            for w in r {
-                all[0] = mix(all[0], w);
-            }
-            if e >> CLASS_SHIFT & 3 != CBV {
-                for w in r {
-                    all[1] = mix(all[1], w);
+            let constants = e >> CLASS_SHIFT & 3 == CBV;
+            let bytes = r[0] as u32 == crate::descriptor::VIEW_TAG && r[3] as u32 == crate::descriptor::stage::BYTES;
+            for (i, left_out) in [false, constants, constants || bytes].into_iter().enumerate() {
+                if !left_out {
+                    of[i] += 1;
+                    for w in r {
+                        all[i] = mix(all[i], w);
+                    }
                 }
             }
         }
         let (frame, seen) = (FRAME.load(Relaxed), seen());
         for (i, h) in all.into_iter().enumerate() {
+            if of[i] == 0 {
+                continue;
+            }
             let count = &COUNT[i][age(&seen[i * PLACES..][..PLACES], h.rotate_left(20), frame)];
             count[0].fetch_add(1, Relaxed);
-            count[1].fetch_add(entries.len() as u64, Relaxed);
+            count[1].fetch_add(of[i], Relaxed);
         }
     });
 }
@@ -103,7 +112,7 @@ pub(crate) fn frame() {
         let c: [f64; 2] = std::array::from_fn(|j| COUNT[i][k][j].swap(0, Relaxed) as f64 / EVERY as f64);
         format!("{:.0} ({:.0} entries)", c[0], c[1])
     };
-    for (i, what) in ["whole", "but for their constant buffers"].into_iter().enumerate() {
+    for (i, what) in ["whole", "but for their constant buffers", "but for constant buffers and fed bytes"].into_iter().enumerate() {
         tracing::info!(
             "table fills a frame that write what one before them wrote (LARP_TABLE_REPEATS), {what}: \
              in the same frame {}, last in the frame before {}, in the 60 before {}, new {}",
