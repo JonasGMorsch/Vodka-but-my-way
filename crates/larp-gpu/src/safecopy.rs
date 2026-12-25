@@ -432,11 +432,11 @@ pub(crate) fn marks_supported() -> bool {
     false
 }
 
-/// `LARP_MARKS_PAGES=1` (off by default): marks are made of four pages side by
+/// `LARP_MARKS_PAGES` (on; `=0`: one page after the other): marks are made of four pages side by
 /// side. 25 MB from memory with 12 other threads reading: 6.2 -> 4.3 ms.
 pub(crate) fn marks_by_pages() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_MARKS_PAGES").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("LARP_MARKS_PAGES").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// For each [`MARKED`] bytes from `src` on, 64 bits that tell those bytes

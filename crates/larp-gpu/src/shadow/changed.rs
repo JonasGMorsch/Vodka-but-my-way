@@ -36,7 +36,7 @@ const BLOCK: usize = crate::safecopy::MARKED;
 const CHUNK: usize = 64 << 10;
 
 /// Marked at a time: a page, or enough for four pages side by side
-/// (`LARP_MARKS_PAGES=1`, [`crate::safecopy::marks_by_pages`]).
+/// (`LARP_MARKS_PAGES`, [`crate::safecopy::marks_by_pages`]).
 fn chunk() -> usize {
     if crate::safecopy::marks_by_pages() { CHUNK } else { 4096 }
 }

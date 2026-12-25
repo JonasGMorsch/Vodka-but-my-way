@@ -1341,7 +1341,7 @@ fn shape_hash(shape: &Shape) -> u64 {
     h
 }
 
-/// `LARP_SHAPE_SLIM=1`: shapes are hashed by the processor's AES unit, and a
+/// `LARP_SHAPE_SLIM` (on; `=0`: whole shapes): shapes are hashed by the processor's AES unit, and a
 /// thread's own list ([`SHAPE_SLIM`]) keeps their marks ([`shape_mark`]), not whole shapes. Fixed
 /// for the run: the numbers in [`SHAPE_INDEX`] lie where the hash says.
 #[inline]
@@ -1350,7 +1350,7 @@ fn shape_slim() -> bool {
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var("LARP_SHAPE_SLIM").is_ok_and(|v| v.trim() == "1")
+            !std::env::var("LARP_SHAPE_SLIM").is_ok_and(|v| v.trim() == "0")
                 && std::arch::is_x86_feature_detected!("aes")
         })
     }

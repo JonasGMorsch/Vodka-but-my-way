@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 const BLOCK: usize = crate::safecopy::MARKED;
 /// Marked at a time; what is forgotten meanwhile is noticed for as many.
 const CHUNK: usize = 4096;
-/// Chunks marked at a time at most (`LARP_MARKS_PAGES=1`: [`crate::safecopy::marks_by_pages`]).
+/// Chunks marked at a time at most (`LARP_MARKS_PAGES`: [`crate::safecopy::marks_by_pages`]).
 const TOGETHER: usize = 16;
 /// Write-backs from here on are compared; smaller ones differ nearly always.
 const LEAST: usize = 256 << 10;
@@ -55,13 +55,13 @@ struct Sent {
 #[repr(align(128))]
 struct Comparing(AtomicU32);
 
-/// `LARP_FORGET_QUIET=1`: an announcement moves the counts on only while a
+/// `LARP_FORGET_QUIET` (on; `=0`: always): an announcement moves the counts on only while a
 /// write-back is being compared. The counts exist for that comparison alone,
 /// and the title's threads passed their lines of memory between them for each
 /// small announcement.
 fn quiet() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FORGET_QUIET").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("LARP_FORGET_QUIET").is_ok_and(|v| v.trim() == "0"))
 }
 
 static SENT: OnceLock<Sent> = OnceLock::new();
