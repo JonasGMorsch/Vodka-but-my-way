@@ -450,7 +450,7 @@ fn request_growth(device: &ID3D12Device) {
     }
 }
 
-/// `LARP_UPLOAD_READY_MB` (0, off; 2048 at most): upload heaps made once, from
+/// `LARP_UPLOAD_READY_MB` (512 by default; 0 off, 2048 at most): upload heaps made once, from
 /// the first presents on (the title's own menu), and kept as long as memory is
 /// not short. Windows maps a new heap under one lock which every allocation of
 /// the process takes: one of 128 MiB made during a drive took 334 ms, and a
@@ -462,7 +462,7 @@ fn ready_heaps() -> usize {
 }
 
 fn ready_heaps_of(asked: Option<&str>) -> usize {
-    let mb = asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(2048);
+    let mb = asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).min(2048);
     (mb << 20).div_ceil(HEAP) as usize
 }
 
@@ -1085,7 +1085,7 @@ mod tests {
 
     #[test]
     fn ready_upload_heaps_are_whole_ones_and_outlast_the_trim() {
-        assert_eq!([None, Some("0"), Some("x"), Some("1"), Some("512"), Some("99999")].map(ready_heaps_of), [0, 0, 0, 1, 4, 16]);
+        assert_eq!([None, Some("0"), Some("x"), Some("1"), Some("512"), Some("99999")].map(ready_heaps_of), [4, 0, 4, 1, 4, 16]);
         assert_eq!([0, 1, 4].map(kept_warm), [2, 2, 4]);
     }
 
