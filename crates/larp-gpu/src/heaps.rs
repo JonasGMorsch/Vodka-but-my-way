@@ -1226,9 +1226,11 @@ mod tests {
 
     #[test]
     fn upload_bursts_hold_spares_only_while_useful() {
-        assert!(!trim_upload(3, Some(20), UPLOAD_IDLE_MS + 19, UPLOAD_LIMIT, false));
-        assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
-        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        // Two spares, or those made ready at the menu.
+        let keep = kept_warm(ready_heaps());
+        assert!(!trim_upload(keep + 1, Some(20), UPLOAD_IDLE_MS + 19, UPLOAD_LIMIT, false));
+        assert!(trim_upload(keep + 1, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        assert!(!trim_upload(keep, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
         assert!(trim_upload(1, Some(20), 20, 0, true));
         assert!(trim_upload(2, Some(20), 20, 1, false));
         assert!(!trim_upload(2, Some(20), 20, 1, true));
