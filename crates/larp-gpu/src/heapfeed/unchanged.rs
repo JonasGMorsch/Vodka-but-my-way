@@ -13,7 +13,9 @@
 //! out; runs of others go through [`super::written`]'s ordinary path. Every
 //! other announcement forgets the blocks it touches, before its bytes are taken
 //! and again once they are queued, so a block counts as held only when nothing
-//! else went there since.
+//! else went there since. What the card's own programs write there forgets them
+//! too ([`card_wrote`]): the title may announce the very bytes again that it
+//! sent before them.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -243,6 +245,33 @@ pub(super) fn announced(
     sent.forget(from - start, to - start);
 }
 
+/// `ranges` (title addresses) are written on the card, behind all that was
+/// sent up to now.
+pub(super) fn card_wrote(ranges: &[(usize, usize)], (start, stop): (usize, usize)) {
+    let Some(sent) = SENT.get() else { return };
+    for &(from, to) in ranges {
+        let (from, to) = (from.max(start), to.min(stop));
+        if from >= to {
+            continue;
+        }
+        let (from, to) = (from - start, to - start);
+        let blocks = &sent.marks[from / BLOCK..to.div_ceil(BLOCK).min(sent.marks.len())];
+        let known = blocks.iter().filter(|m| m.load(Ordering::Relaxed) != 0).count();
+        if known != 0 && CARD_WROTE.fetch_add(known as u64, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                at = format_args!("{:#x}", start + from),
+                len = to - from,
+                blocks = known,
+                "fed heap: the card wrote over bytes kept as sent; they go up again (said once)"
+            );
+        }
+        sent.forget(from, to);
+    }
+}
+
+/// Blocks known when the card wrote over them.
+static CARD_WROTE: AtomicU64 = AtomicU64::new(0);
+
 pub(super) fn line(frames: f64) {
     if !on() {
         return;
@@ -250,9 +279,10 @@ pub(super) fn line(frames: f64) {
     let [compared, sent, runs] = COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "the title's large write-backs per frame (LARP_HEAP_UNCHANGED): {:.2} MB compared, {:.2} MB of them sent in {runs:.0} \
-         copies",
+         copies; {} blocks so far were written by the card since",
         compared / 1e6,
-        sent / 1e6
+        sent / 1e6,
+        CARD_WROTE.load(Ordering::Relaxed)
     );
 }
 
@@ -275,6 +305,21 @@ mod tests {
         let mut out = Vec::new();
         sent.changed(range, gap, |at, m| marks(&title[at..], m), |a, b| out.push((a, b)));
         out
+    }
+
+    /// The title sends the same start values each time, and a program of the
+    /// card's writes over some: they go up again.
+    #[test]
+    fn what_the_card_wrote_over_goes_up_again() {
+        let start = 1 << 20;
+        let title = vec![3u8; 64 * 1024];
+        let sent = SENT.get_or_init(|| Sent::new(title.len()));
+        assert_eq!(runs(sent, &title, (0, title.len()), 0), [(0, title.len())]);
+        assert_eq!(runs(sent, &title, (0, title.len()), 0), []);
+        let range = (start, start + title.len());
+        card_wrote(&[(0, 5), (start + 8200, start + 8300), (start + title.len() - 1, start + title.len() + 99)], range);
+        assert_eq!(runs(sent, &title, (0, title.len()), 0), [(8192, 8448), (title.len() - BLOCK, title.len())]);
+        assert_eq!(runs(sent, &title, (0, title.len()), 0), []);
     }
 
     #[test]
