@@ -13561,8 +13561,73 @@ impl State {
     /// `(table_slot, entry, encoded_shape)`, an SRV (Tier-3) or a
     /// UAV (`kind`), to the shape-verified host slot that shows it and the
     /// byte bias of a raw buffer view: `(slot, bias)`.
+    ///
+    /// Nearly every view was shown by this list before: that is answered
+    /// here, in the caller. The rest is a large function, which saves every
+    /// register and lays out its frame before its first look.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn promoted_table_view_slot(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
+        heap_key: usize,
+        staged_here: Option<(u32, u32)>,
+        compute: bool,
+        table_slot: u8,
+        entry: u32,
+        encoded_shape: u8,
+        kind: ResourceType,
+        in_bundle: bool,
+        pre_read: Option<ResolvedInput>,
+        seen_synced: &mut bool,
+        steady_out: &mut bool,
+    ) -> Option<(u32, u32)> {
+        // (Each step as in the large function, which takes it again where
+        // there is no answer.)
+        if cfg!(not(feature = "diagnostics"))
+            && let Some(input) = &pre_read
+            && let Some(crate::descriptor::DecodedRecord::Staged(r)) = &input.decoded
+        {
+            let uav = kind == ResourceType::Uav;
+            let is_raw_view = (encoded_shape & 0x3F) == 11;
+            if is_raw_view && !uav && let Some((at, len)) = input.bytes {
+                if len != 0 && at.is_multiple_of(4)
+                    && let Some(shown) = self.fed_table_srv_cache.get((heap_key, at, len), in_bundle)
+                {
+                    return Some(shown);
+                }
+            } else if let Some(region) = staged_here {
+                let base_shape = if uav {
+                    (encoded_shape & 0x3F) | crate::descriptor::host::UAV_SHAPE
+                } else {
+                    encoded_shape & 0x7F
+                };
+                let synced = *seen_synced;
+                if let Some((e, _)) = self.staged_memo.repeat(
+                    r, region, &mut self.seen, true, Some(base_shape),
+                    |seen, n, texture| {
+                        if synced { seen.ready_synced(n, kind, texture) } else { seen.ready(list, n, kind, texture) }
+                    },
+                ) {
+                    if uav {
+                        *steady_out = false;
+                    }
+                    return Some((e.slot, if is_raw_view { e.bias() } else { 0 }));
+                }
+            }
+        }
+        self.promoted_table_view_slot_new(
+            list, host, heap, heap_key, staged_here, compute, table_slot, entry, encoded_shape, kind, in_bundle, pre_read,
+            seen_synced, steady_out,
+        )
+    }
+
+    /// [`State::promoted_table_view_slot`], whatever the list showed before.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn promoted_table_view_slot_new(
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
@@ -15379,8 +15444,45 @@ impl State {
     /// Otherwise the view is taken
     /// (found, or made now; nothing is held for it, [`State::live`]) and
     /// made readable.
+    ///
+    /// The staged slot the list named and made ready already, which nearly
+    /// every entry is, is answered here, in the caller
+    /// (as [`State::promoted_table_view_slot`]).
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn list_entry(
+        &mut self,
+        list: &HostList,
+        title: Option<u32>,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: Option<(u32, u32)>,
+        kind: ResourceType,
+        read: bool,
+        kept: Option<(Own, u32)>,
+        decoded: Option<DecodedRecord>,
+    ) -> Option<Entry> {
+        if cfg!(not(feature = "diagnostics"))
+            && title.is_some()
+            && kept.is_none()
+            && let Some(region) = staged_here
+            && let Some(DecodedRecord::Staged(r)) = &decoded
+            && let Some((e, ready)) = self.staged_memo.repeat(
+                r, region, &mut self.seen, read, None,
+                |seen, n, texture| seen.ready(list, n, kind, texture),
+            )
+        {
+            count_view(Sight::Repeat);
+            let lasts = ready.unwrap_or(if e.texture() { Lasts::Textures } else { Lasts::Buffers });
+            return Some(Entry { shift: e.bias() as u8, word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
+        }
+        self.list_entry_new(list, title, host, heap_key, staged_here, kind, read, kept, decoded)
+    }
+
+    /// [`State::list_entry`], whatever the list named before.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn list_entry_new(
         &mut self,
         list: &HostList,
         title: Option<u32>,
