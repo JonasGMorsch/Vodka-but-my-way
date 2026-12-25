@@ -1893,7 +1893,12 @@ impl ResolveOnce<'_> {
         }
         if n != 0 {
             let mut records = [std::mem::MaybeUninit::uninit(); VIEW_INPUTS];
-            crate::descriptor::read_records_handles_uninit(&handles[..n], &mut records[..n]);
+            // (All of them of tables the title filled: `InputSource::Transient`.)
+            if crate::descriptor::filled_reads_plain() {
+                crate::descriptor::read_records_filled_uninit(&handles[..n], &mut records[..n]);
+            } else {
+                crate::descriptor::read_records_handles_uninit(&handles[..n], &mut records[..n]);
+            }
             for i in 0..n {
                 // SAFETY: the batch initialized the entire n-record prefix.
                 self.publish(ordinals[i], unsafe { records[i].assume_init() });

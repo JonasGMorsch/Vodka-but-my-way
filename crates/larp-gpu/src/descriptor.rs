@@ -2762,6 +2762,15 @@ pub(crate) fn read_records_filled(handles: impl Iterator<Item = u64>, out: &mut 
     out.extend(handles.map(|handle| if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { read_words_4u64(handle) }));
 }
 
+/// [`read_records_filled`], each of `out` written.
+#[inline]
+pub(crate) fn read_records_filled_uninit(handles: &[u64], out: &mut [MaybeUninit<[u64; 4]>]) {
+    assert_eq!(handles.len(), out.len());
+    for (&handle, out) in handles.iter().zip(out) {
+        out.write(if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { read_words_4u64(handle) });
+    }
+}
+
 /// Validate each record in place, without a scratch array or a second
 /// traversal. On x86 the per-record acquire fence is a compiler barrier.
 /// Use the same aligned payload loads and retry/park protocol as a scalar
@@ -3736,6 +3745,10 @@ mod placed_view_tests {
             let mut out = vec![[9u64; 4]; before];
             read_records_filled(handles.iter().copied(), &mut out);
             assert_eq!(out, expected);
+            let mut out = vec![MaybeUninit::uninit(); handles.len()];
+            read_records_filled_uninit(&handles, &mut out);
+            // SAFETY: each of them was written.
+            assert!(out.iter().zip(&expected).all(|(a, b)| unsafe { a.assume_init() } == *b));
         }
     }
 
