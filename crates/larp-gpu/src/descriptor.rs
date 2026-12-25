@@ -1328,12 +1328,65 @@ fn shape_hash(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     #[cfg(test)]
     HASH_CALLS.set(HASH_CALLS.get() + 1);
+    #[cfg(target_arch = "x86_64")]
+    if shape_slim() {
+        // SAFETY: `shape_slim` is on only where the processor has AES.
+        return unsafe { shape_mark(shape) }[0];
+    }
     for pair in shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2)) {
         let words = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
         h = (h ^ words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
+}
+
+/// `LARP_SHAPE_SLIM=1`: shapes are hashed by the processor's AES unit, and a
+/// thread's own list ([`SHAPE_SLIM`]) keeps their marks ([`shape_mark`]), not whole shapes. Fixed
+/// for the run: the numbers in [`SHAPE_INDEX`] lie where the hash says.
+#[inline]
+fn shape_slim() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_SHAPE_SLIM").is_ok_and(|v| v.trim() == "1")
+                && std::arch::is_x86_feature_detected!("aes")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// 128 bits that tell a shape from others by AES rounds, all parts side by
+/// side: each 16 bytes take two rounds of their own, so that a small
+/// difference has reached every byte before the parts meet. Different shapes
+/// have the same bits with a chance of about one in 2^128 (no defence against
+/// shapes made to collide).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+fn shape_mark(shape: &Shape) -> [u64; 2] {
+    use std::arch::x86_64::*;
+    // SAFETY: each load lies in its array of 56 bytes (the last two of an
+    // array overlap).
+    let at = |words: &[u32; 14], byte: usize| unsafe {
+        _mm_loadu_si128(words.as_ptr().cast::<u8>().add(byte).cast())
+    };
+    let key = |n: i64| _mm_set_epi64x((0x9E37_79B9_7F4A_7C15u64 as i64).wrapping_mul(2 * n + 1), 0xD6E8_FEB8_6659_FD93u64 as i64 ^ n);
+    let part = |b, n| _mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(b, key(n)), key(n + 8)), key(n + 16));
+    let pair = |a, b| _mm_aesenc_si128(a, b);
+    let (w, d) = (&shape.1, &shape.2);
+    let a = pair(part(at(w, 0), 0), part(at(w, 16), 1));
+    let b = pair(part(at(w, 32), 2), part(at(w, 40), 3));
+    let c = pair(part(at(d, 0), 4), part(at(d, 16), 5));
+    let e = pair(part(at(d, 32), 6), part(at(d, 40), 7));
+    let h = pair(pair(a, b), pair(c, e));
+    let h = _mm_aesenc_si128(h, _mm_xor_si128(key(24), _mm_set_epi64x(0, i64::from(shape.0))));
+    let h = _mm_aesenc_si128(_mm_aesenc_si128(h, key(25)), key(26));
+    let mut out = [0u64; 2];
+    // SAFETY: 16 bytes of `out`.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), h) };
+    out
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
@@ -1406,6 +1459,52 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A shape's mark, and its number and one (0: none). Two to a line of memory.
+#[derive(Clone, Copy, Default)]
+#[repr(align(32))]
+struct SlimShape {
+    mark: [u64; 2],
+    number: u32,
+}
+
+/// The two ways of a set, on one line.
+#[derive(Clone, Copy, Default)]
+#[repr(align(64))]
+struct SlimSet([SlimShape; 2]);
+
+thread_local! {
+    /// As [`SHAPE_NUMBERS`] with [`shape_slim`], a quarter of its size and one
+    /// line of memory a look-up.
+    static SHAPE_SLIM: std::cell::RefCell<Vec<SlimSet>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn slim_lookup(mark: [u64; 2]) -> Option<u32> {
+    let set = (mark[0] as usize) & (SHAPE_NUMBERS_SETS - 1);
+    SHAPE_SLIM.with_borrow(|kept| {
+        let SlimSet([a, b]) = kept.get(set)?;
+        if a.mark == mark {
+            a.number.checked_sub(1)
+        } else if b.mark == mark {
+            b.number.checked_sub(1)
+        } else {
+            None
+        }
+    })
+}
+
+fn slim_keep(mark: [u64; 2], n: u32) {
+    let set = (mark[0] as usize) & (SHAPE_NUMBERS_SETS - 1);
+    SHAPE_SLIM.with_borrow_mut(|kept| {
+        if kept.is_empty() {
+            kept.resize(SHAPE_NUMBERS_SETS, SlimSet::default());
+        }
+        let SlimSet(ways) = &mut kept[set];
+        ways[1] = ways[0];
+        ways[0] = SlimShape { mark, number: n + 1 };
+    });
+}
+
 #[cfg(test)]
 thread_local! {
     static HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1429,6 +1528,21 @@ fn shape_number(shape: Shape) -> Option<u32> {
 // Only append-only permanent numbers enter the cache. A hit also rules
 // out a ring name, without probing the global index.
 fn shape_lookup(shape: &Shape) -> ShapeFound {
+    #[cfg(target_arch = "x86_64")]
+    if shape_slim() {
+        #[cfg(test)]
+        HASH_CALLS.set(HASH_CALLS.get() + 1);
+        // SAFETY: `shape_slim` is on only where the processor has AES.
+        let mark = unsafe { shape_mark(shape) };
+        if let Some(n) = slim_lookup(mark) {
+            return ShapeFound::Number(n);
+        }
+        let Ok(n) = shape_indexed(shape, mark[0]) else {
+            return ShapeFound::Unnumbered(mark[0]);
+        };
+        slim_keep(mark, n);
+        return ShapeFound::Number(n);
+    }
     let h = shape_hash(shape);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1466,6 +1580,10 @@ fn number_new_shape(shape: Shape, h: u64) -> Option<u32> {
 }
 
 fn cache_shape(shape: Shape, h: u64, n: u32) {
+    if shape_slim() {
+        // The thread's own list takes it at its next look-up.
+        return;
+    }
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
@@ -4009,6 +4127,93 @@ mod placed_view_tests {
         VIEWS.lock().unwrap().shapes = SHAPES;
         assert_eq!(compare(placed_sample(false, false, BASE, 20), false), 0);
         assert_eq!(compare(placed_sample(true, true, 0x10000, 21), false), 0);
+    }
+
+    /// Every word and bit of a shape tells in the AES hash, and shapes that
+    /// differ little spread over the sets of a thread's list.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn aes_shape_hash_tells_shapes_apart() {
+        if !std::arch::is_x86_feature_detected!("aes") {
+            return;
+        }
+        // SAFETY: the processor has AES.
+        let hash = |s: &Shape| unsafe { shape_mark(s) }[0];
+        let mut seen = std::collections::HashSet::new();
+        for base in [(false, [0; 14], [0; 14]), (true, [7; 14], [0x1000; 14])] {
+            assert!(seen.insert(hash(&base)));
+            assert!(seen.insert(hash(&(!base.0, base.1, base.2))));
+            for word in 0..28 {
+                for bit in 0..32 {
+                    let mut s = base;
+                    if word < 14 { s.1[word] ^= 1 << bit } else { s.2[word - 14] ^= 1 << bit }
+                    assert!(seen.insert(hash(&s)), "word {word} bit {bit}");
+                }
+            }
+        }
+        // As the title's buffers: only a size and a count of elements move.
+        let mut sets = vec![0u32; SHAPE_NUMBERS_SETS];
+        for i in 1..=4 * SHAPE_NUMBERS_SETS as u32 {
+            let mut s: Shape = (false, [0; 14], [0; 14]);
+            (s.1[4], s.2[6]) = (i * 16, i);
+            assert!(seen.insert(hash(&s)));
+            sets[hash(&s) as usize & (SHAPE_NUMBERS_SETS - 1)] += 1;
+        }
+        assert!(*sets.iter().max().unwrap() < 20);
+    }
+
+    /// Time of a look-up in a thread's own list, 12 threads over 3000 shapes.
+    #[test]
+    #[ignore = "a measurement; run with LARP_SHAPE_SLIM=0 and 1"]
+    fn shape_lookup_time() {
+        let shapes: Vec<Shape> = (0..3000u32)
+            .map(|i| {
+                let mut s: Shape = (false, [3; 14], [9; 14]);
+                (s.1[4], s.2[6]) = (i * 64, i * 4);
+                s
+            })
+            .collect();
+        shapes.iter().for_each(|s| assert!(shape_number(*s).is_some()));
+        // Other work of the thread between two look-ups, as in a recording.
+        let ns = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..12u64)
+                .map(|t| {
+                    let shapes = &shapes;
+                    scope.spawn(move || {
+                        let mut other = vec![1u8; 256 << 10];
+                        let (mut x, mut spent, mut sum) = (t + 1, std::time::Duration::ZERO, 0u64);
+                        for _ in 0..4000 {
+                            for i in (0..other.len()).step_by(64) {
+                                other[i] = other[i].wrapping_add(1);
+                            }
+                            let at = std::time::Instant::now();
+                            for _ in 0..64 {
+                                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                sum += u64::from(shape_number(shapes[(x >> 33) as usize % 3000]).unwrap());
+                            }
+                            spent += at.elapsed();
+                        }
+                        std::hint::black_box((sum, &other));
+                        spent.as_nanos() as f64 / (4000.0 * 64.0)
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).sum::<f64>() / 12.0
+        });
+        println!("slim {}: {ns:.1} ns a look-up", shape_slim());
+    }
+
+    #[test]
+    fn slim_list_returns_only_the_shape_asked_for() {
+        let set = SHAPE_NUMBERS_SETS as u64;
+        slim_keep([42, 1], 5);
+        assert_eq!(slim_lookup([42, 1]), Some(5));
+        assert_eq!(slim_lookup([42, 2]), None);
+        assert_eq!(slim_lookup([42 + set, 1]), None);
+        slim_keep([42 + set, 1], 6);
+        assert_eq!((slim_lookup([42, 1]), slim_lookup([42 + set, 1])), (Some(5), Some(6)));
+        // An empty place is no shape's, even one whose mark is zero.
+        assert_eq!(slim_lookup([0, 0]), None);
     }
 
     #[test]

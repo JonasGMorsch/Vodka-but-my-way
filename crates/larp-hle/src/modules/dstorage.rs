@@ -2211,6 +2211,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             {
                 store.put(kept);
             }
+            inflate_cache::give_back(entry);
             return Ok(result);
         }
         return write_decoded(request, into, wanted, |out| {

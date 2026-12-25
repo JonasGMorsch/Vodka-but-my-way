@@ -46,6 +46,7 @@ mod passes;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
+pub mod later;
 pub mod mips;
 mod detile_gpu;
 mod bufobj;

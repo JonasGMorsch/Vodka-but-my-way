@@ -45,6 +45,21 @@ struct Sent {
     marks: Box<[AtomicU64]>,
     /// Per chunk: moved on by each announcement that forgets blocks of it.
     forgotten: Box<[AtomicU32]>,
+    /// Write-backs being compared now.
+    comparing: Comparing,
+}
+
+/// On lines of its own: every announcement reads it, few write it.
+#[repr(align(128))]
+struct Comparing(AtomicU32);
+
+/// `LARP_FORGET_QUIET=1`: an announcement moves the counts on only while a
+/// write-back is being compared. The counts exist for that comparison alone,
+/// and the title's threads passed their lines of memory between them for each
+/// small announcement.
+fn quiet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FORGET_QUIET").is_ok_and(|v| v.trim() == "1"))
 }
 
 static SENT: OnceLock<Sent> = OnceLock::new();
@@ -57,11 +72,31 @@ impl Sent {
         Self {
             marks: std::iter::repeat_with(|| AtomicU64::new(0)).take(len.div_ceil(BLOCK)).collect(),
             forgotten: std::iter::repeat_with(|| AtomicU32::new(0)).take(len.div_ceil(CHUNK)).collect(),
+            comparing: Comparing(AtomicU32::new(0)),
         }
     }
 
     /// The blocks `[from, to)` touches (offsets) are not known any more.
     fn forget(&self, from: usize, to: usize) {
+        self.forget_as(from, to, quiet());
+    }
+
+    fn forget_as(&self, from: usize, to: usize, quiet: bool) {
+        if quiet {
+            // The title's bytes, written before this, are seen by a
+            // comparison that begins after the count is read as none: it
+            // counts itself before it reads any (both in the one order of
+            // SeqCst). One that ended has its marks seen below.
+            fence(Ordering::SeqCst);
+            if self.comparing.0.load(Ordering::SeqCst) == 0 {
+                for mark in &self.marks[from / BLOCK..to.div_ceil(BLOCK).min(self.marks.len())] {
+                    if mark.load(Ordering::Relaxed) != 0 {
+                        mark.store(0, Ordering::Release);
+                    }
+                }
+                return;
+            }
+        }
         // The count first: a write-back that stores marks of these blocks
         // either sees it move, or stored them before the zeros below.
         for forgotten in &self.forgotten[from / CHUNK..to.div_ceil(CHUNK).min(self.forgotten.len())] {
@@ -82,6 +117,15 @@ impl Sent {
         mut read: impl FnMut(usize, &mut [u64]) -> bool,
         mut send: impl FnMut(usize, usize),
     ) {
+        struct Done<'a>(&'a AtomicU32);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.comparing.0.fetch_add(1, Ordering::SeqCst);
+        let _done = Done(&self.comparing.0);
+        fence(Ordering::SeqCst);
         let mut run: Option<(usize, usize)> = None;
         let mut out = |a: usize, b: usize| match &mut run {
             Some((_, stop)) if a - *stop <= gap => *stop = b,
@@ -256,6 +300,61 @@ mod tests {
         sent.forget(1000, 1100);
         assert_eq!(runs(&sent, &title, (0, title.len()), 0), [(768, 1280)]);
         assert_eq!(runs(&sent, &title, (0, title.len()), 0), []);
+    }
+
+    #[test]
+    fn forgetting_quietly_forgets_the_same() {
+        let title = vec![5u8; 16 * 1024];
+        let all = (0, title.len());
+        for quiet in [false, true] {
+            let sent = Sent::new(title.len());
+            // While it is compared: noticed by the count.
+            sent.changed(
+                all,
+                0,
+                |at, m| {
+                    if at == 4096 {
+                        sent.forget_as(5000, 5001, quiet);
+                    }
+                    marks(&title[at..], m)
+                },
+                |_, _| {},
+            );
+            assert_eq!(runs(&sent, &title, all, 0), [(4096, 8192)]);
+            // After it: the marks alone.
+            sent.forget_as(1000, 1100, quiet);
+            assert_eq!(runs(&sent, &title, all, 0), [(768, 1280)]);
+            assert_eq!(runs(&sent, &title, all, 0), []);
+            assert_eq!(sent.comparing.0.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// Time to forget a small announcement, 12 threads side by side.
+    #[test]
+    #[ignore = "a measurement"]
+    fn forget_time() {
+        for quiet in [false, true, false, true] {
+            let sent = Sent::new(64 << 20);
+            let ns = std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..12u64)
+                    .map(|t| {
+                        let sent = &sent;
+                        scope.spawn(move || {
+                            let mut x = t + 1;
+                            let at = std::time::Instant::now();
+                            for _ in 0..1_000_000 {
+                                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                let from = (x >> 33) as usize % (4 << 20);
+                                sent.forget_as(from, from + 256, quiet);
+                            }
+                            at.elapsed().as_nanos() as f64 / 1e6
+                        })
+                    })
+                    .collect();
+                runs.into_iter().map(|r| r.join().unwrap()).sum::<f64>() / 12.0
+            });
+            println!("quiet {quiet}: {ns:.1} ns a forget");
+        }
     }
 
     #[test]

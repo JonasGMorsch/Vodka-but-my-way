@@ -312,6 +312,18 @@ fn finish_send(push: usize, ready: Vec<u64>, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
+    // A frame's worth comes due at one free, on whichever thread it is.
+    if ready.len() >= LATER && crate::later::on() {
+        crate::later::run(move || give_back(push, ready));
+    } else {
+        give_back(push, ready);
+    }
+}
+
+/// From so many slots on they are given back on [`crate::later`]'s thread.
+const LATER: usize = 4;
+
+fn give_back(push: usize, ready: Vec<u64>) {
     if track_holds() {
         WAITING.release(&ready);
     }
