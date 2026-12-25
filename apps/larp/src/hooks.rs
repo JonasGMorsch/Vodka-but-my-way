@@ -1470,7 +1470,7 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 #[repr(align(64))]
-struct BlockGate(std::sync::atomic::AtomicU64);
+struct BlockGate(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32);
 
 pub(crate) struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
@@ -1493,7 +1493,7 @@ impl GlobalTableGate {
     pub(crate) const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
-            blocks: [const { BlockGate(std::sync::atomic::AtomicU64::new(0)) }; 64],
+            blocks: [const { BlockGate(std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0)) }; 64],
         }
     }
 
@@ -1510,6 +1510,87 @@ impl GlobalTableGate {
         self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Waits a little for the rewrite under way at `epoch`'s value `now` (odd):
+    /// spins, then sleeps until it ends (1 ms at most).
+    fn wait_rewrite(gate: &BlockGate, now: u64) {
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
+        for _ in 0..1024 {
+            if gate.0.load(Acquire) != now {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        // In one order with the end of the rewrite and its look at the count.
+        gate.1.fetch_add(1, SeqCst);
+        if gate.0.load(SeqCst) == now {
+            // SAFETY: both values are live, aligned and of one width.
+            unsafe {
+                larp_gpu::fence::wait_on_address(gate.0.as_ptr().cast(), std::ptr::from_ref(&now).cast(), size_of::<u64>(), 1);
+            }
+        }
+        gate.1.fetch_sub(1, SeqCst);
+    }
+
+    /// [`GlobalTableGate::bind`] with a claim per block and no lock over all
+    /// (`larp_gpu::list::global_tables_apart`). A rewrite inside another waits
+    /// `most` at the longest for one of its block elsewhere, which may wait
+    /// for ours: then it binds as the title does without the hook.
+    fn bind_apart<D, R>(
+        &self,
+        index: usize,
+        most: std::time::Duration,
+        written: impl Fn() -> bool,
+        drain: impl FnOnce() -> D,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        let stripe = index % self.blocks.len();
+        let gate = &self.blocks[stripe];
+        let bit = 1u64 << stripe;
+        let inside = GLOBAL_TABLE_INSIDE.get();
+        if inside & bit != 0 {
+            return bind();
+        }
+        let mut since = None;
+        loop {
+            let now = gate.0.load(Acquire);
+            if now & 1 != 0 {
+                if inside != 0 && since.get_or_insert_with(std::time::Instant::now).elapsed() > most {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::warn!(index, "global tables: two rewrites wait for each other; bound without waiting (said once)"));
+                    return bind();
+                }
+                Self::wait_rewrite(gate, now);
+                continue;
+            }
+            // Complete, and no rewrite began while the byte was read.
+            if written() {
+                if gate.0.load(Acquire) == now {
+                    return bind();
+                }
+                continue;
+            }
+            // Claimed only from the very epoch the byte was read under.
+            if gate.0.compare_exchange(now, now + 1, AcqRel, Acquire).is_ok() {
+                break;
+            }
+        }
+        let drained = (inside == 0).then(drain);
+        let (watched, sets) = GLOBAL_TABLE_SETS.get();
+        if watched == index {
+            GLOBAL_TABLE_SETS.set((watched, sets + 1));
+        }
+        GLOBAL_TABLE_INSIDE.set(inside | bit);
+        let result = bind();
+        GLOBAL_TABLE_INSIDE.set(inside);
+        drop(drained);
+        gate.0.fetch_add(1, SeqCst);
+        if gate.1.load(SeqCst) != 0 {
+            larp_gpu::fence::wake_address(gate.0.as_ptr().cast());
+        }
+        result
+    }
+
     #[inline]
     pub(crate) fn bind<D, R>(
         &self,
@@ -1518,6 +1599,9 @@ impl GlobalTableGate {
         drain: impl FnOnce() -> D,
         bind: impl FnOnce() -> R,
     ) -> R {
+        if larp_gpu::list::global_tables_apart() {
+            return self.bind_apart(index, std::time::Duration::from_millis(20), written, drain, bind);
+        }
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let stripe = index % self.blocks.len();
         let epoch = &self.blocks[stripe].0;
@@ -1658,6 +1742,82 @@ mod global_table_tests {
         });
         assert_eq!(failures.load(Ordering::Relaxed), 0);
         assert_eq!(drains.load(Ordering::Relaxed), 128);
+    }
+
+    /// Six threads, blocks in different orders: each table is written once a
+    /// frame, read whole, and rewrites of different blocks do overlap.
+    #[test]
+    fn rewrites_apart_publish_once_and_overlap() {
+        const BLOCKS: usize = 9;
+        let gate = GlobalTableGate::new();
+        let barrier = Barrier::new(6);
+        let written = [const { AtomicBool::new(false) }; BLOCKS];
+        let payload = [const { [const { AtomicUsize::new(0) }; 8] }; BLOCKS];
+        let (rewrites, torn, under, most) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let run = |worker: usize| {
+            for frame in 1..=400 {
+                if barrier.wait().is_leader() {
+                    written.iter().for_each(|w| w.store(false, Ordering::Relaxed));
+                }
+                barrier.wait();
+                for step in 0..BLOCKS * 3 {
+                    let b = (worker * 2 + step * (1 + worker % 2)) % BLOCKS;
+                    let whole = gate.bind_apart(
+                        b,
+                        std::time::Duration::from_secs(9),
+                        || written[b].load(Ordering::Relaxed),
+                        || (),
+                        || {
+                            if !written[b].load(Ordering::Relaxed) {
+                                rewrites.fetch_add(1, Ordering::Relaxed);
+                                most.fetch_max(under.fetch_add(1, Ordering::SeqCst) + 1, Ordering::Relaxed);
+                                written[b].store(true, Ordering::Relaxed);
+                                for word in &payload[b] {
+                                    std::thread::yield_now();
+                                    word.store(frame, Ordering::Relaxed);
+                                }
+                                under.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            payload[b].iter().all(|w| w.load(Ordering::Relaxed) == frame)
+                        },
+                    );
+                    torn.fetch_add(usize::from(!whole), Ordering::Relaxed);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for worker in 0..6 {
+                scope.spawn(move || run(worker));
+            }
+        });
+        assert_eq!(torn.load(Ordering::Relaxed), 0, "a table read half written");
+        assert_eq!(rewrites.load(Ordering::Relaxed), 400 * BLOCKS);
+        assert!(most.load(Ordering::Relaxed) > 1, "never two at once");
+        assert!(gate.blocks.iter().all(|b| b.0.load(Ordering::Relaxed) & 1 == 0 && b.1.load(Ordering::Relaxed) == 0));
+    }
+
+    /// Two rewrites that each need the other's block come to an end.
+    #[test]
+    fn rewrites_apart_that_cross_do_not_hang() {
+        let gate = GlobalTableGate::new();
+        let both = Barrier::new(2);
+        let ran = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for (a, b) in [(1, 2), (2, 1)] {
+                let (gate, both, ran) = (&gate, &both, &ran);
+                scope.spawn(move || {
+                    let most = std::time::Duration::from_millis(5);
+                    gate.bind_apart(a, most, || false, || (), || {
+                        both.wait();
+                        gate.bind_apart(b, most, || false, || panic!("drained twice"), || {
+                            ran.fetch_add(1, Ordering::Relaxed);
+                        });
+                    });
+                });
+            }
+        });
+        assert_eq!(ran.load(Ordering::Relaxed), 2);
+        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
     }
 
     #[test]

@@ -212,7 +212,7 @@ fn address_wait() -> &'static AddressWait {
     })
 }
 
-pub(crate) fn wake_address(addr: *const c_void) {
+pub fn wake_address(addr: *const c_void) {
     if let Some(wake) = address_wait().wake {
         // SAFETY: the live address is a key for waking blocked threads.
         unsafe { wake(addr) };

@@ -4512,7 +4512,8 @@ impl Batch {
 /// Before the title rewrites a global block's table (once a frame): while the
 /// returned guard lives, each persistent table this thread writes is kept from
 /// the draws being translated, from its first write on ([`table_writing`]).
-/// The caller lets one rewrite run at a time (the front end's lock): a rewrite
+/// The caller lets one rewrite run at a time (the front end's lock), or those
+/// of other blocks beside it ([`super::global_tables_apart`]): a rewrite
 /// takes tables' locks in the order it writes them. (Waiting first for
 /// everything handed over to be translated cost the title's threads ~119 ms a
 /// frame at a heavy spot.)
@@ -4631,6 +4632,17 @@ pub(crate) fn table_writing(i: u32) {
     if LOCKED.get() == 0 && priority_mode().peak_priority() > 0 {
         elevate_writer();
     }
+    if LOCKED.get() != 0 && super::global_tables_apart() {
+        // A second table of one rewrite, while other rewrites run: one of
+        // them may hold it and wait for the first. Never for long.
+        if !lock_within(table, NESTED_WAIT) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(table, "deferred lists: two rewrites of tables wait for each other; this one goes on (said once)"));
+            return;
+        }
+        LOCKED.set(LOCKED.get() | 1 << table);
+        return;
+    }
     HELD.with_borrow_mut(|held| {
         let shards = &LOCKS[table][..lanes()];
         // Grow before taking the first lane so allocation never stalls
@@ -4640,6 +4652,34 @@ pub(crate) fn table_writing(i: u32) {
     });
     LOCKED.set(LOCKED.get() | 1 << table);
 }
+
+/// Every lane of `table` for this rewrite, or none of them after `most`.
+fn lock_within(table: usize, most: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + most;
+    HELD.with_borrow_mut(|held| {
+        let had = held.len();
+        let shards = &LOCKS[table][..lanes()];
+        held.reserve(shards.len());
+        for shard in shards {
+            loop {
+                match shard.0.try_write() {
+                    Ok(guard) => break held.push(guard),
+                    Err(std::sync::TryLockError::Poisoned(e)) => break held.push(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::yield_now(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        held.truncate(had);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    })
+}
+
+/// The longest a rewrite of a global table waits for another while it holds
+/// one itself ([`super::global_tables_apart`]).
+pub(crate) const NESTED_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Protect a draw's snapshot of table `i` and its write count. Descriptor
 /// construction can proceed from those words after releasing this guard.
@@ -9667,6 +9707,19 @@ mod table_lock_tests {
         assert!(!free(6) && !free(9));
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
+    }
+
+    #[test]
+    fn a_table_held_elsewhere_is_waited_for_a_while_and_taken_whole_or_not() {
+        const TABLE: usize = 41;
+        let reader = LOCKS[TABLE][lanes() - 1].0.read().unwrap();
+        let rewrite = Rewriting::begin();
+        assert!(!lock_within(TABLE, std::time::Duration::from_millis(5)));
+        assert!(HELD.with_borrow(Vec::is_empty));
+        drop(reader);
+        assert!(lock_within(TABLE, NESTED_WAIT) && !free(TABLE));
+        drop(rewrite);
+        assert!(free(TABLE));
     }
 }
 

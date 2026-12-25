@@ -3639,8 +3639,17 @@ pub(crate) fn thin_order() -> thin::Order {
     thin::order()
 }
 
+/// `LARP_GLOBAL_TABLES_APART=1` (off by default): rewrites of different global
+/// blocks' tables run beside each other, as the title makes them. One at a
+/// time, its recording threads slept 2.8 ms a frame in 16 waits for rewrites
+/// of other blocks (traced at 2.3 GHz), and spun some 1.5 ms more.
+pub fn global_tables_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GLOBAL_TABLES_APART").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
-/// rewrite run at a time): while the returned guard lives, the persistent
+/// rewrite run at a time, or one of each block): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless
 /// lists are written down).
 pub fn thin_drain() -> Option<impl Sized> {
