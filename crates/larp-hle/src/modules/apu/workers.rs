@@ -3,7 +3,7 @@
 //! changing the normal job layout or reading clocks on the normal path.
 
 use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::modules::placement;

@@ -36,7 +36,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
 

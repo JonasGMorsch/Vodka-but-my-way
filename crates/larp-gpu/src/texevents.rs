@@ -95,7 +95,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use larp_core::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -6357,7 +6357,7 @@ pub(crate) fn report(frames: f64) {
 #[cfg(feature = "diagnostics")]
 pub mod mips {
     use std::collections::{BTreeMap, HashMap, VecDeque};
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     /// A load then a drop of a slot, or the reverse, this many frames apart

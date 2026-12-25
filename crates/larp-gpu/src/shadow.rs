@@ -45,7 +45,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use larp_core::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -5299,7 +5299,7 @@ mod changed;
 /// two passes in 65 closes.
 mod unchanged {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use std::sync::{Mutex, MutexGuard};
+    use larp_core::sync::{Mutex, MutexGuard};
 
     use super::Shadow;
 
@@ -6862,7 +6862,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 mod padded {
     use std::collections::{HashMap, HashSet};
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use crate::writers::DEPTH;
@@ -9693,7 +9693,7 @@ mod wide_pool_tests {
 #[cfg(test)]
 mod wide_chunk_tests {
     use super::{Job, wide};
-    use std::sync::{Arc, Mutex};
+    use larp_core::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]

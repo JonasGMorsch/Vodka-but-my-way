@@ -75,7 +75,7 @@ use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};

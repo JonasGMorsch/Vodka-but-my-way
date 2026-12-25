@@ -7,7 +7,7 @@ use larp_shader::{
     Container, FourCC, HwStage, RootType,
     emit::{self, HostShader, UserData},
 };
-use std::sync::{
+use larp_core::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
 };

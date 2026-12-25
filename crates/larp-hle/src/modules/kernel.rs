@@ -413,7 +413,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
 
 /// Logs a DLL name the title is refused, once.
 fn refuse(file: &str) {
-    static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static REFUSED: larp_core::sync::Mutex<Vec<String>> = larp_core::sync::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if !refused.contains(&file) {

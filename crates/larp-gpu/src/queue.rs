@@ -37,10 +37,10 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<VecDeque<Held>>,
+    held: larp_core::sync::Mutex<VecDeque<Held>>,
     // Serializes guest queue calls across an early send and its tail.
     // Workers and the held-queue drainer never acquire this mutex.
-    order: std::sync::Mutex<()>,
+    order: larp_core::sync::Mutex<()>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -63,14 +63,14 @@ enum Held<T = crate::list::Detached> {
 /// The queues that hold something (their addresses). A queue is taken off
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
-static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static WAITING: larp_core::sync::Mutex<Vec<usize>> = larp_core::sync::Mutex::new(Vec::new());
 /// Lock-free mirror of `WAITING.len()` so `release_held()` skips the mutex
 /// completely when no queue is waiting.
 static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // A second queue could mask a missing first-wait registration in these tests.
 #[cfg(test)]
-pub(crate) static QUEUE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static QUEUE_TEST: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -87,7 +87,7 @@ pub(crate) static QUEUE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// narrower lock would free no one to send. It also keeps a queue from
 /// being freed while a pass reads it from its copy of [`WAITING`]
 /// ([`release`]).
-static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RELEASING: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
 /// Who waits to take [`RELEASING`] ([`RELEASE_WAITED`]'s places).
 #[derive(Clone, Copy)]
@@ -129,8 +129,8 @@ pub(crate) fn release_waited() -> [u64; 5] {
 /// Whether a queue stands at a wait for a memory value that is not met
 /// ([`release_held`] says so each time it has looked), and the word for the
 /// thread that watches such memory ([`watch_values`]).
-static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
-    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+static STANDS_AT_VALUE: (larp_core::sync::Mutex<bool>, std::sync::Condvar) =
+    (larp_core::sync::Mutex::new(false), std::sync::Condvar::new());
 
 /// How often the memory of a value wait a queue stands at is read.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
@@ -203,7 +203,7 @@ fn stands_at_value(stands: bool) {
     }
 }
 
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(mutex: &larp_core::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -449,8 +449,8 @@ struct Line {
     taken: u64,
 }
 
-static LINE: (std::sync::Mutex<Line>, std::sync::Condvar) =
-    (std::sync::Mutex::new(Line { given: 0, taken: 0 }), std::sync::Condvar::new());
+static LINE: (larp_core::sync::Mutex<Line>, std::sync::Condvar) =
+    (larp_core::sync::Mutex::new(Line { given: 0, taken: 0 }), std::sync::Condvar::new());
 
 /// One of them, until its host lists are taken (or it is let go of).
 struct Untaken(());
@@ -1538,7 +1538,7 @@ extern "system" fn present(
 /// not, with what was presented and how many draws ran since.
 #[cfg(feature = "diagnostics")]
 fn blinks(frame: u64, resource: This, shown: Option<bool>, drawn: u64) {
-    static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
+    static LAST: larp_core::sync::Mutex<(bool, u64, u64)> = larp_core::sync::Mutex::new((false, 0, 0));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let black = shown.unwrap_or(false);
     let draws = crate::draw::take_frame();
@@ -1873,7 +1873,7 @@ mod tests {
     /// list belongs to the first, still being translated.
     #[test]
     fn ahead_mixed_submission_leaves_an_earlier_one_its_lists() {
-        use std::sync::{Arc, Mutex, mpsc};
+        use larp_core::sync::{Arc, Mutex, mpsc};
         let _test = lock(&QUEUE_TEST);
         let host_list = Arc::new(Mutex::new(Some(7)));
         let (begun, begins) = mpsc::channel();

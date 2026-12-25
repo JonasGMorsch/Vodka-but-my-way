@@ -95,7 +95,7 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
 mod imp {
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::sync::{LazyLock, Mutex};
+    use larp_core::sync::{LazyLock, Mutex};
 
     use larp_pe::ImportSymbol;
     use windows_sys::Win32::System::LibraryLoader::{

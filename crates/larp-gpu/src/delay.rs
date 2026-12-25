@@ -8,7 +8,7 @@
 //! `auto` the ticks are late by as much as leaves a short wait ([`Late`]), up to [`Late::MOST`].
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use larp_core::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Frames to a line of the log.

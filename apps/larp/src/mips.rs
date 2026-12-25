@@ -66,7 +66,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use larp_core::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
 use larp_hle::mips::{self as layer, Kind, Range};
@@ -2242,7 +2242,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
 
 /// The colour ramp's plain images, by handle, from the first sample of a
 /// texture to its release ([`release`]).
-static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+static RAMP_IMAGES: LazyLock<larp_core::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.

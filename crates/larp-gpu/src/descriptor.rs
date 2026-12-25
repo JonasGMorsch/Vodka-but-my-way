@@ -10,7 +10,7 @@
 use std::mem::MaybeUninit;
 use std::time::{Duration, Instant};
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex, Weak};
+use larp_core::sync::{Arc, Mutex, Weak};
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
@@ -232,7 +232,7 @@ pub(crate) fn test_sampler_heap(start: u64) -> Box<Heap> {
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
 static SHADER_HEAPS: ShaderHeaps = ShaderHeaps {
-    ranges: std::sync::RwLock::new(Vec::new()),
+    ranges: larp_core::sync::RwLock::new(Vec::new()),
     generation: std::sync::atomic::AtomicU64::new(0),
 };
 
@@ -240,7 +240,7 @@ type HeapRanges = Vec<(u64, u64, usize)>;
 
 #[derive(Default)]
 struct ShaderHeaps {
-    ranges: std::sync::RwLock<HeapRanges>,
+    ranges: larp_core::sync::RwLock<HeapRanges>,
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -578,7 +578,7 @@ struct RemakeJob {
 }
 
 struct RemakeOffload {
-    state: std::sync::Mutex<RemakeOffloadState>,
+    state: larp_core::sync::Mutex<RemakeOffloadState>,
     work: std::sync::Condvar,
     done: std::sync::Condvar,
 }
@@ -615,7 +615,7 @@ fn remake_offload() -> Option<&'static RemakeOffload> {
     OFFLOAD
         .get_or_init(|| {
             let offload = std::sync::Arc::new(RemakeOffload {
-                state: std::sync::Mutex::new(RemakeOffloadState::default()),
+                state: larp_core::sync::Mutex::new(RemakeOffloadState::default()),
                 work: std::sync::Condvar::new(),
                 done: std::sync::Condvar::new(),
             });
@@ -1260,7 +1260,7 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: larp_core::sync::Mutex<Views> = larp_core::sync::Mutex::new(Views {
     live: Some(&LIVE_VIEWS),
     mirror: Some(&VIEW_MIRROR),
     list: Vec::new(),
@@ -1969,16 +1969,16 @@ impl View {
 /// view's write if the statement stands (`host::HostHeap::mirror_by`), at
 /// the statement if slots wait (`crate::texevents` `feed`). With no
 /// statement its slots stay null, which read the zeros its copy would hold.
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static WAITING: larp_core::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Textures given their host copy since [`make_waiting`] last ran.
-static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static MADE_LATE: larp_core::sync::Mutex<Vec<usize>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
 /// ([`stated_late`]): the next submission makes their copies.
-static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static STATED_LATE: larp_core::sync::Mutex<Vec<usize>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// A slot made inside a submission's drain holds a view of `resource`, a
 /// texture the title fills and has stated written, which has no host copy.
@@ -2431,8 +2431,8 @@ pub(crate) fn records_line(frames: f64) {
 /// slot's view reads without a draw naming the slot (`crate::draw`'s pass
 /// over the buffer views shaders pick by index): it hears of a release
 /// here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static ENDED: larp_core::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
+    larp_core::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.

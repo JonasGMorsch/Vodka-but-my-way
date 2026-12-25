@@ -5,7 +5,7 @@ use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use larp_core::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 const SHARDS: usize = 16;
 const _: () = assert!(SHARDS == u16::BITS as usize);

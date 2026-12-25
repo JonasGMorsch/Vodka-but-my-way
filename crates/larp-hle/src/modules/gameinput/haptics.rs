@@ -32,7 +32,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cadence;

@@ -73,7 +73,7 @@ mod off {
 #[cfg(feature = "diagnostics")]
 mod on {
     use std::cell::Cell;
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 

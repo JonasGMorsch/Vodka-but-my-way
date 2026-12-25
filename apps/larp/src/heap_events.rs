@@ -8,7 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use larp_core::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
 use larp_hle::heapfeed::{self, Event};

@@ -12,7 +12,7 @@
 //!   two views of that size have water.
 //! - The title prepares water at most once a frame, and only with water in view.
 
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;

@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 use windows::Win32::Graphics::Direct3D12::{

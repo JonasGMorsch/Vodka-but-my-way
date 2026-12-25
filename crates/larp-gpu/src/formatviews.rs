@@ -10,7 +10,7 @@
 //! the written one (`crate::texture::alias`).
 
 #[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Device10;

@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
+use larp_core::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
 

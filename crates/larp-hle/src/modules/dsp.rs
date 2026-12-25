@@ -27,7 +27,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Condvar, Mutex, OnceLock};
+use larp_core::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::apu::workers::{Pool, Workers};

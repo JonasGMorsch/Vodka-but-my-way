@@ -75,7 +75,7 @@
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use larp_core::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -3295,7 +3295,7 @@ mod tests {
     #[test]
     fn stopped_lists_drain_once_before_nonblocking_pool_trim() {
         use super::{completion, next_signal, retire_completed, trim_copies, Relaxed};
-        use std::sync::Mutex;
+        use larp_core::sync::Mutex;
         let retry = AtomicBool::new(true);
         let pair = Arc::new(7);
         let pool = Mutex::new(vec![pair.clone()]);
@@ -3344,7 +3344,7 @@ mod tests {
     #[test]
     fn stale_success_or_miss_cannot_overwrite_a_new_pose() {
         use super::{AtomicU64, Publication, Release, current_inputs, publish_current};
-        use std::sync::Mutex;
+        use larp_core::sync::Mutex;
         let epoch = AtomicU64::new(7);
         let pending = Mutex::new((None, None));
         let pool = Mutex::new(Vec::<u8>::new());
@@ -3769,7 +3769,7 @@ mod tests {
     }
 
     // Serialize the two tests that write the shared observation and reserve.
-    static STREAMLINE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static STREAMLINE_TEST: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
     #[test]
     fn streamline_reserve_survives_a_pause() {

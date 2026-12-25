@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, MutexGuard};
+use larp_core::sync::{Arc, Mutex, MutexGuard};
 
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
@@ -426,7 +426,7 @@ impl IdlePool {
     }
 }
 
-static IDLE: std::sync::Mutex<IdlePool> = std::sync::Mutex::new(IdlePool::new());
+static IDLE: larp_core::sync::Mutex<IdlePool> = larp_core::sync::Mutex::new(IdlePool::new());
 // Skip releasing a list for the pool when its list count is already full.
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -452,7 +452,7 @@ const SPARE_STATES_MOST: usize = 512;
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`SPARE_STATES_MOST`] of them.
-static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: larp_core::sync::Mutex<Vec<Box<crate::draw::State>>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> Box<crate::draw::State> {
@@ -572,7 +572,7 @@ impl std::ops::Deref for HostLease {
 }
 
 fn idle_for_return(
-    idle: &std::sync::Mutex<IdlePool>,
+    idle: &larp_core::sync::Mutex<IdlePool>,
     pool: usize,
     bytes: u64,
     cap: u64,
@@ -593,11 +593,11 @@ fn idle_for_return(
 
 #[test]
 fn idle_list_sheds_oversized_indirect_off_lock_and_retains_64kib_hot() {
-    struct Probe<'a>(&'a std::sync::Mutex<IdlePool>);
+    struct Probe<'a>(&'a larp_core::sync::Mutex<IdlePool>);
     impl Drop for Probe<'_> {
         fn drop(&mut self) { assert!(self.0.try_lock().is_ok()); }
     }
-    let pool = std::sync::Mutex::new(IdlePool::new());
+    let pool = larp_core::sync::Mutex::new(IdlePool::new());
     let cap = 16 << 20;
     pool.lock().unwrap().indirect[0] = cap;
     let (guard, excess) = idle_for_return(&pool, 0, 4 << 20, cap, || drop(Probe(&pool)));
@@ -732,7 +732,7 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: larp_core::sync::Mutex<Option<std::collections::HashSet<u64>>> = larp_core::sync::Mutex::new(None);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -2418,7 +2418,7 @@ pub(crate) fn recording_shard() -> usize {
 struct DispatchCounts {
     common: [std::sync::atomic::AtomicU64; 4],
     ran: [std::sync::atomic::AtomicU64; 2],
-    other: std::sync::Mutex<std::collections::BTreeMap<u32, u64>>,
+    other: larp_core::sync::Mutex<std::collections::BTreeMap<u32, u64>>,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2426,7 +2426,7 @@ static DISPATCH_X: [DispatchCounts; RECORDING_SHARDS] = [const {
     DispatchCounts {
         common: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
         ran: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
-        other: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        other: larp_core::sync::Mutex::new(std::collections::BTreeMap::new()),
     }
 }; RECORDING_SHARDS];
 
@@ -3120,7 +3120,7 @@ fn indirect_dropped(
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
-    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
+    static SEEN: larp_core::sync::Mutex<Option<crate::host::FastSet<usize>>> = larp_core::sync::Mutex::new(None);
     let key = signature as usize;
     let first = RECENT.with(|recent| {
         let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;

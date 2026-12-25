@@ -47,7 +47,7 @@
 //! thread.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 // Two-phase retirement adapted from recompdev/tequila 49973e7 (W5A, GPL-3.0).

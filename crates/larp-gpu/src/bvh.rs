@@ -18,7 +18,7 @@
 #[cfg(feature = "diagnostics")]
 use crate::copystat::CommandTiming;
 #[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).

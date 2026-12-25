@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{LazyLock, Mutex};
+use larp_core::sync::{LazyLock, Mutex};
 
 pub(super) const XMA: usize = 0;
 pub(super) const OPUS: usize = 1;

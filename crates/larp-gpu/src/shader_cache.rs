@@ -9,7 +9,7 @@ use larp_shader::emit::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use larp_core::sync::{Arc, Mutex, RwLock};
 use std::sync::{Once, OnceLock};
 
 use larp_pipeline::{Cache, CacheKey};

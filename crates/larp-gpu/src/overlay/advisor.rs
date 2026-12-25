@@ -38,7 +38,7 @@
 //! top bar ([`hotkey`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use larp_overlay::{KeyHint, Limiter, Notice};

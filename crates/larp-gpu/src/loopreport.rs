@@ -11,7 +11,7 @@
 //! entry two loops share shows both in turn.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 

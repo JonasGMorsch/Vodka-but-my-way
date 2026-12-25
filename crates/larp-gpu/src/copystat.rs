@@ -3,7 +3,7 @@
 //! with the frame-rate line.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Counters since the last line.

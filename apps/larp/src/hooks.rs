@@ -1475,7 +1475,7 @@ struct BlockGate(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32);
 pub(crate) struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
-    writer: std::sync::Mutex<()>,
+    writer: larp_core::sync::Mutex<()>,
     // Per block: even while no rewrite of it is under way, odd from before a
     // rewrite's original bind until its table and byte are published.
     blocks: [BlockGate; 64],
@@ -1492,7 +1492,7 @@ thread_local! {
 impl GlobalTableGate {
     pub(crate) const fn new() -> Self {
         Self {
-            writer: std::sync::Mutex::new(()),
+            writer: larp_core::sync::Mutex::new(()),
             blocks: [const { BlockGate(std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0)) }; 64],
         }
     }
@@ -3901,7 +3901,7 @@ extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
 /// The last result each speech owner's prepare gave, by function.
 #[cfg(feature = "diagnostics")]
 fn speech_prepared(which: &'static str, owner: usize, slot: usize, result: u32) {
-    static LAST: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, usize), u32>>> = std::sync::Mutex::new(None);
+    static LAST: larp_core::sync::Mutex<Option<std::collections::HashMap<(&'static str, usize), u32>>> = larp_core::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let before = last.get_or_insert_with(Default::default).insert((which, owner), result);
     if before != Some(result) {
@@ -4063,7 +4063,7 @@ mod range_allocator_tests {
             Ensure(usize, u32, usize),
             Unlock(usize),
         }
-        static EVENTS: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+        static EVENTS: larp_core::sync::Mutex<Vec<Event>> = larp_core::sync::Mutex::new(Vec::new());
         extern "system" fn lock(object: usize) {
             EVENTS.lock().unwrap().push(Event::Lock(object));
         }

@@ -424,7 +424,7 @@ pub fn run(
         title_dir: title_dir.to_owned(),
         cache_dir: images,
         policy,
-        mapped: std::sync::Mutex::new(dlls.clone()),
+        mapped: larp_core::sync::Mutex::new(dlls.clone()),
         lock: LoaderLock::default(),
     };
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
@@ -630,7 +630,7 @@ struct LateDlls {
     cache_dir: std::path::PathBuf,
     policy: larp_loader::UnimplementedPolicy,
     /// Every title DLL mapped so far, to bind new ones against.
-    mapped: std::sync::Mutex<Vec<(String, larp_loader::LoadedImage)>>,
+    mapped: larp_core::sync::Mutex<Vec<(String, larp_loader::LoadedImage)>>,
     lock: LoaderLock,
 }
 
@@ -716,7 +716,7 @@ impl LateDlls {
 /// the thread that holds it.
 #[derive(Default)]
 struct LoaderLock {
-    owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
+    owner: larp_core::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
     free: std::sync::Condvar,
 }
 

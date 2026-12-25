@@ -52,7 +52,7 @@
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -969,7 +969,7 @@ fn trim_unlocked<P, B>(pool: &Mutex<P>, trim: impl FnOnce(&mut P) -> Vec<B>) -> 
 #[cfg(test)]
 mod trim_tests {
     use super::trim_unlocked;
-    use std::sync::{Arc, Mutex, Weak};
+    use larp_core::sync::{Arc, Mutex, Weak};
 
     /// An arena that fails its test if it is let go while its pool is locked.
     struct Arena(Weak<Mutex<Vec<Arena>>>);
@@ -2183,7 +2183,7 @@ fn my_shard(shards: &'static Shards) -> (usize, &'static Mutex<Shard>) {
 }
 
 /// The card's own ranges as last told ([`cards_own`]), read without the feed's lock.
-static CARDS_OWN: std::sync::RwLock<Option<Arc<Vec<(usize, usize)>>>> = std::sync::RwLock::new(None);
+static CARDS_OWN: larp_core::sync::RwLock<Option<Arc<Vec<(usize, usize)>>>> = larp_core::sync::RwLock::new(None);
 
 /// Moved each time [`CARDS_OWN`] changes (after it and [`CARDS_OWN_ANY`] are written).
 static CARDS_OWN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

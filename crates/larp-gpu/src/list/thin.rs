@@ -49,7 +49,7 @@ use crate::host::{STREAM_TOPOLOGY, WorkerCpus};
 use crate::perf_flags::default_on_flag;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use larp_core::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
@@ -4533,9 +4533,9 @@ const TABLES: usize = 128;
 /// the time a submission waited for them. A draw holds one table's lock at a
 /// time and waits for no other, so a rewrite may take them in any order.
 #[repr(align(64))]
-struct Shard(std::sync::RwLock<()>);
+struct Shard(larp_core::sync::RwLock<()>);
 const SHARDS: usize = MOST_THREADS + 1;
-static LOCKS: [[Shard; SHARDS]; TABLES] = [const { [const { Shard(std::sync::RwLock::new(())) }; SHARDS] }; TABLES];
+static LOCKS: [[Shard; SHARDS]; TABLES] = [const { [const { Shard(larp_core::sync::RwLock::new(())) }; SHARDS] }; TABLES];
 
 /// The locks a table has in use: one for each translating thread and one for
 /// the others.

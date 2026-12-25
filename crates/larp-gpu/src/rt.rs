@@ -100,7 +100,7 @@ mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1997,7 +1997,7 @@ mod generation_tests {
 /// title allocates, a title address of streamed memory for a prebuilt one (the two never meet:
 /// [`structure_buffer`]). A range of streamed memory taken back finds the prebuilt structures
 /// named in it ([`released`]); a block released, the structures in it ([`freed`]).
-static MAP: std::sync::RwLock<Option<Structures>> = std::sync::RwLock::new(None);
+static MAP: larp_core::sync::RwLock<Option<Structures>> = larp_core::sync::RwLock::new(None);
 
 /// Exact submitted membership under MAP. Pending writes and active claims
 /// temporarily block copies without changing membership. Never sample the
@@ -2518,14 +2518,14 @@ impl<T> LiveCache<T> {
 }
 
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
-static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
+static LIVE: larp_core::sync::RwLock<LiveCache<Live>> = larp_core::sync::RwLock::new(LiveCache::new());
 
 /// A change of bottom levels can be followed by a long gap with no top-level
 /// builds. No list can reuse the old tables then, but the cache still holds
 /// their position ranges, slab leases and sparse spans. Retire them only if
 /// already obsolete at the previous sweep, letting normal rebuilds evict them.
 fn take_stale_tables<T>(
-    cache: &std::sync::RwLock<LiveCache<T>>,
+    cache: &larp_core::sync::RwLock<LiveCache<T>>,
     current: u64,
     previous: &AtomicU64,
 ) -> Option<LiveCache<T>> {
@@ -2625,7 +2625,7 @@ impl Outside {
 
 fn live_with(
     list: u64,
-    cache: &std::sync::RwLock<LiveCache<Live>>,
+    cache: &larp_core::sync::RwLock<LiveCache<Live>>,
     upload: impl FnOnce(&[u64], &[u32]) -> Option<LiveGpu>,
 ) -> Arc<Live> {
     let current = BOTTOMS.load(Ordering::Acquire);
@@ -9484,7 +9484,7 @@ mod triangles_shader_tests {
 mod prebuilt_tests {
     use super::*;
     use super::cpu_overhaul_tests::{structure, warp_buffer_of, warp_device};
-    use std::sync::{Barrier, RwLock};
+    use larp_core::sync::{Barrier, RwLock};
 
     const NAME: u64 = 0x7A5E_CA00_0000;
     static SLAB_TEST: Mutex<()> = Mutex::new(());
@@ -10405,7 +10405,7 @@ mod cpu_overhaul_tests {
 
     #[test]
     fn stale_tables_retire_together_without_releasing_recorded_owners() {
-        let cache = std::sync::RwLock::new(LiveCache::new());
+        let cache = larp_core::sync::RwLock::new(LiveCache::new());
         let previous = std::sync::atomic::AtomicU64::new(0);
         let sweep = |current| super::take_stale_tables(&cache, current, &previous);
         let tables: Vec<_> = (0..super::LIVE_SCOPED as u64)
@@ -10446,7 +10446,7 @@ mod cpu_overhaul_tests {
 
     #[test]
     fn rebuild_between_sweeps_keeps_the_new_table() {
-        let cache = std::sync::RwLock::new(LiveCache::new());
+        let cache = larp_core::sync::RwLock::new(LiveCache::new());
         let previous = std::sync::atomic::AtomicU64::new(0);
         let sweep = |current| super::take_stale_tables(&cache, current, &previous);
         cache.write().unwrap().put(5, None, Arc::new(50));

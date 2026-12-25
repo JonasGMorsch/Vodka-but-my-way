@@ -41,7 +41,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use larp_core::sync::{Mutex, Once, OnceLock};
 
 use larp_shader::emit::Strips;
 

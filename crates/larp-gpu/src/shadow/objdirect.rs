@@ -29,7 +29,7 @@
 //! architectures keep the `SeqCst` fence.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use larp_core::sync::{Arc, Mutex, MutexGuard};
 
 use super::{OWNED_SENDS, Shadow};
 
@@ -153,7 +153,7 @@ impl Drop for Write<'_> {
 #[cfg(feature = "diagnostics")]
 pub(crate) mod check {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use std::sync::{Arc, Mutex, Weak};
+    use larp_core::sync::{Arc, Mutex, Weak};
 
     use super::Shadow;
 

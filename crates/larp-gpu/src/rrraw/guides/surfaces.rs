@@ -1,6 +1,6 @@
 // Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
-use std::sync::{Arc, Mutex, MutexGuard};
+use larp_core::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;

@@ -1,7 +1,7 @@
 //! One-shot photo mode capture. The presenter only supplies a completed
 //! readback. Mapping, pixel conversion and PNG compression run on the caller.
 
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;

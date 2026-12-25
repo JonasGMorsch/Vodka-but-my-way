@@ -73,7 +73,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 
 use crate::finals::{Class, Ended};
 
@@ -1533,7 +1533,7 @@ pub(crate) mod check {
         CHANGED.fetch_add(1, Relaxed);
         let Some((len, bind, chain)) = registry().get(&memory).map(|b| (b.len, b.bind, b.chain)) else { return };
         now(memory);
-        static SAID: std::sync::Mutex<Vec<[u64; crate::writers::DEPTH]>> = std::sync::Mutex::new(Vec::new());
+        static SAID: larp_core::sync::Mutex<Vec<[u64; crate::writers::DEPTH]>> = larp_core::sync::Mutex::new(Vec::new());
         let first = {
             let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
             let first = !said.contains(&chain);

@@ -2,7 +2,7 @@
 //! Keep the existing arena coordinator separate: making an arena can enter this one.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex};
+use larp_core::sync::{Condvar, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 

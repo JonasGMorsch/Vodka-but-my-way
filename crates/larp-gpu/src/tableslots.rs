@@ -17,7 +17,7 @@
 //! whose slot names no texture is said once, then kept with the frames it
 //! was seen in ([`line`]).
 
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::descriptor::{Named, View};

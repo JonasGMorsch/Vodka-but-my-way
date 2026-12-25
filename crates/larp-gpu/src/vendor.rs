@@ -433,7 +433,7 @@ pub(crate) fn driver_labels(vendor: u32, version: Option<u64>) -> (String, Optio
 
 static HOST: OnceLock<HostPolicy> = OnceLock::new();
 static STAND_IN: OnceLock<TranslationProfile> = OnceLock::new();
-static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PUBLICATION: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
 pub(crate) fn selected() -> bool {
     HOST.get().is_some()

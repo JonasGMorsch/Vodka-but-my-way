@@ -2193,7 +2193,7 @@ pub(crate) mod tally {
     use super::{Global, Texture};
 
     type Key = ([u32; 2], [u32; 2], bool);
-    static CALLS: std::sync::Mutex<Option<std::collections::HashMap<Key, (u64, u64)>>> = std::sync::Mutex::new(None);
+    static CALLS: larp_core::sync::Mutex<Option<std::collections::HashMap<Key, (u64, u64)>>> = larp_core::sync::Mutex::new(None);
 
     pub(super) fn add(globals: &[Global], textures: &[Texture]) {
         let (mut sync, mut access) = ([0; 2], [0; 2]);
@@ -2876,7 +2876,7 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::Global;

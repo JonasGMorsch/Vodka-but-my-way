@@ -148,7 +148,7 @@ pub(crate) use on::*;
 mod on {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
-    use std::sync::{Mutex, OnceLock};
+    use larp_core::sync::{Mutex, OnceLock};
 
     use super::{Ask, WHO_WORDS, WHOS, Who};
 

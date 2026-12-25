@@ -19,7 +19,7 @@
 //!   draw that read the new texture before its copy.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// How a bound texture view stands. Registry textures: every viewed level's

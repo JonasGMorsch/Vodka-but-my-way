@@ -3,7 +3,7 @@
 use larp_formats::texture::{Dimension, Layout, Swizzle};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 use windows::core::{Interface, s};
 use windows::Win32::Graphics::Direct3D12::*;
 

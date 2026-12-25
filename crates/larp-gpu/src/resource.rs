@@ -9,7 +9,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use larp_core::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use larp_formats::texture;
 
@@ -1348,7 +1348,7 @@ pub(crate) struct HostTexture {
     /// `HostList::layouts_submitted`, under the submission lock). What the
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
-    layouts: std::sync::Mutex<Layouts>,
+    layouts: larp_core::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// The bytes the host gives it.
@@ -1542,7 +1542,7 @@ struct Hosted {
     /// Taken out again only when the title releases the resource.
     made: std::sync::OnceLock<Made>,
     /// Serializes one-time creation of `made` (never acquired on hot steady-state reads).
-    make_lock: std::sync::Mutex<()>,
+    make_lock: larp_core::sync::Mutex<()>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1715,8 +1715,8 @@ fn textures() -> std::sync::MutexGuard<'static, Textures> {
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: larp_core::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A placed target may still be registered while a fence or staged view
 /// holds it. Only the current mapping can answer a new alias or cast query.
@@ -2311,7 +2311,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: larp_core::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -3058,7 +3058,7 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
-            make_lock: std::sync::Mutex::new(()),
+            make_lock: larp_core::sync::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3443,8 +3443,8 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ADDRESSED: larp_core::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A title texture whose memory starts at an address ([`with_textures_at`]).
 pub(crate) struct AtAddress {
@@ -3886,8 +3886,8 @@ impl Drop for PlacedEvicted {
 /// The placed textures asked for with filler words set, as asked
 /// (address and description), counted only in diagnostics builds.
 #[cfg(feature = "diagnostics")]
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static PLACED_RAW: larp_core::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the

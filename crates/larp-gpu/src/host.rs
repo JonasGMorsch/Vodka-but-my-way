@@ -7,7 +7,7 @@
 //! overlap there.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -6767,8 +6767,8 @@ const SNAP_DESTS: usize = 8;
 /// another list of the same frame (diagnostics for cross-list sharing).
 fn fed_snap_probe_new(key: (usize, u64, u32, u32)) {
     use std::collections::HashSet;
-    static SEEN: std::sync::Mutex<Option<(u64, HashSet<(usize, u64, u32, u32)>)>> =
-        std::sync::Mutex::new(None);
+    static SEEN: larp_core::sync::Mutex<Option<(u64, HashSet<(usize, u64, u32, u32)>)>> =
+        larp_core::sync::Mutex::new(None);
     let frame = crate::frame::current();
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let (at, set) = seen.get_or_insert_with(|| (frame, HashSet::new()));
@@ -11688,8 +11688,8 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 /// ([`in_air_changed`]): the recording threads ask at every constant view,
 /// and do not wait for the line or for each other.
 #[allow(clippy::type_complexity)]
-static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
-    std::sync::RwLock::new((Vec::new(), Vec::new()));
+static IN_AIR: larp_core::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
+    larp_core::sync::RwLock::new((Vec::new(), Vec::new()));
 
 /// Lock-free seqlock bounding box over `IN_AIR` (`[min, max)` covering every
 /// range in `written` and `by_copy`; `min >= max` when empty). Recording
@@ -27814,7 +27814,7 @@ pub(crate) mod wait_test_support;
 #[cfg(test)]
 mod in_air_seqlock_tests {
     use super::{flights_write, in_air_changed, in_air_disjoint};
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
 
     /// Serializes tests that mutate the global `IN_AIR` state.
     static TEST_LOCK: Mutex<()> = Mutex::new(());

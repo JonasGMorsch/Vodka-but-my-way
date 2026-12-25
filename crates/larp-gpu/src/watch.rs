@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use larp_core::sync::{Mutex, OnceLock, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -3735,7 +3735,7 @@ fn writable(at: usize) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) mod calls {
     use std::collections::{BTreeSet, HashMap};
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
 
     use super::PAGE;
 
@@ -3836,7 +3836,7 @@ pub(crate) mod calls {
 #[cfg(test)]
 mod watch_tests {
     use super::*;
-    use std::sync::{Arc, Barrier, Mutex};
+    use larp_core::sync::{Arc, Barrier, Mutex};
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,

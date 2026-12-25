@@ -71,7 +71,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use larp_core::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::core::Interface;

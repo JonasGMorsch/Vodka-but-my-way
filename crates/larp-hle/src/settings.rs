@@ -32,7 +32,7 @@ pub(crate) use menu::cycle_overlay;
 mod panels;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
@@ -1415,7 +1415,7 @@ struct RunOutput {
     ui_plane: Option<(u32, u32)>,
 }
 
-static RUN_OUTPUT: std::sync::Mutex<RunOutput> = std::sync::Mutex::new(RunOutput {
+static RUN_OUTPUT: larp_core::sync::Mutex<RunOutput> = larp_core::sync::Mutex::new(RunOutput {
     size: (0, 0),
     fell_back: false,
     ui_plane: None,

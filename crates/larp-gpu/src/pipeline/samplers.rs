@@ -21,7 +21,7 @@
 //! Opted-in NVIDIA hosts keep one compute pipeline per sampler alive in the
 //! host, separate from MADE so Wine never adds places to blob names.
 
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;

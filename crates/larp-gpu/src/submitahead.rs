@@ -43,7 +43,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex, OnceLock};
+use larp_core::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Maximum queued calls before the title thread waits for room (counted).
@@ -327,7 +327,7 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Drain, Work, opted_value, push, wait_all};
-    use std::sync::{Arc, Mutex};
+    use larp_core::sync::{Arc, Mutex};
 
     #[test]
     fn opt_in_parsing_accepts_expected_values() {

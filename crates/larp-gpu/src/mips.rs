@@ -239,7 +239,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
+use larp_core::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -796,7 +796,7 @@ fn spin_us() -> u64 {
 /// `lock` for writing, looked for `us` microseconds before sleeping. A look
 /// at a held lock only reads it.
 fn write_soon<T>(lock: &RwLock<T>, us: u64) -> std::sync::RwLockWriteGuard<'_, T> {
-    if us != 0 {
+    if us != 0 && larp_core::sync::spin().is_zero() {
         let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
         loop {
             for _ in 0..32 {
@@ -5757,7 +5757,7 @@ mod read_pool_tests {
 
     #[test]
     fn pressure_keeps_checked_out_and_recently_reused_blocks() {
-        let pool = std::sync::Mutex::new(Pool::new());
+        let pool = larp_core::sync::Mutex::new(Pool::new());
         let (class, cap) = class_of(8192).unwrap();
         for at in 1..=4 {
             assert!(pool.lock().unwrap().give(class, cap, at));
@@ -5788,7 +5788,7 @@ mod read_pool_tests {
 
     #[test]
     fn pressure_keeps_a_burst_that_recurs_every_third_tick() {
-        let pool = std::sync::Mutex::new(Pool::new());
+        let pool = larp_core::sync::Mutex::new(Pool::new());
         assert!(pool.lock().unwrap().give(0, 4096, 1));
         for tick in 1..=12 {
             if tick % 3 == 0 {
@@ -5802,7 +5802,7 @@ mod read_pool_tests {
 
     #[test]
     fn pressure_bounds_frees_and_reopens_space_for_other_classes() {
-        let pool = std::sync::Mutex::new(Pool::new());
+        let pool = larp_core::sync::Mutex::new(Pool::new());
         let mut p = pool.lock().unwrap();
         for at in 1..=128 {
             assert!(p.give(0, 4096, at));

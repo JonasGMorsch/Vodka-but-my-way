@@ -21,7 +21,7 @@ use crate::resource::HostTexture;
 use guides::surfaces;
 use state::{BootFrame, Fault, HostPass, PerToken, Producer, Role, Sight, Taint, Token};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use larp_core::sync::{Arc, Mutex, MutexGuard};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
@@ -342,7 +342,7 @@ fn texture(view: View) -> Option<Bound> {
 /// tiled members: unless `LARP_ALIAS_OWN` has its format, others may write over its memory.
 fn note_shared(copy: &HostTexture) {
     use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
-    static SAID: std::sync::Mutex<Vec<(i32, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+    static SAID: larp_core::sync::Mutex<Vec<(i32, u64, u32)>> = larp_core::sync::Mutex::new(Vec::new());
     // SAFETY: a live texture; its description never changes.
     let desc = unsafe { copy.texture.GetDesc() };
     if desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {

@@ -207,7 +207,7 @@ fn quad_value_seen(mask: u64) {
         static RECENT: [std::cell::Cell<Option<u64>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
     static FULL: AtomicBool = AtomicBool::new(false);
-    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<u64>>> = std::sync::Mutex::new(None);
+    static SEEN: larp_core::sync::Mutex<Option<crate::host::FastSet<u64>>> = larp_core::sync::Mutex::new(None);
     if FULL.load(Ordering::Relaxed) {
         return;
     }
@@ -321,7 +321,7 @@ static SRV_COUNTS: [AtomicU64; SRV_SITES + 3] = [const { AtomicU64::new(0) }; SR
 /// [`HostViewKey`], the frame a view of it was last made in and whether one
 /// was made in the frame before that. In parts, so the recording threads
 /// seldom meet. Only with the card's time asked for.
-type SrvSeen = std::sync::Mutex<crate::host::FastMap<HostViewKey, (u64, bool)>>;
+type SrvSeen = larp_core::sync::Mutex<crate::host::FastMap<HostViewKey, (u64, bool)>>;
 static SRV_SEEN: std::sync::LazyLock<[SrvSeen; 16]> = std::sync::LazyLock::new(Default::default);
 
 /// A part of [`SRV_SEEN`] forgets what was not shown in this frame or the
@@ -567,7 +567,7 @@ fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
         }
     }
     if actual != 0 {
-        static LOGGED: std::sync::Mutex<Vec<(bool, u8, u8)>> = std::sync::Mutex::new(Vec::new());
+        static LOGGED: larp_core::sync::Mutex<Vec<(bool, u8, u8)>> = larp_core::sync::Mutex::new(Vec::new());
         let key = (uav, expected, actual);
         let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
         if seen.len() < 16 && !seen.contains(&key) {
@@ -5717,7 +5717,7 @@ fn table_constants(
             static RECENT: [std::cell::Cell<Option<u64>>; 32] = const { [const { std::cell::Cell::new(None) }; 32] };
         }
         static NAMED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        static NAMED: larp_core::sync::Mutex<Vec<u64>> = larp_core::sync::Mutex::new(Vec::new());
         let key = address >> 16;
         if !NAMED_FULL.load(Ordering::Relaxed)
             && RECENT.with(|recent| {
@@ -5924,7 +5924,7 @@ pub fn world_drawn_for() -> Option<std::time::Duration> {
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
-static FRAME: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static FRAME: larp_core::sync::Mutex<Vec<String>> = larp_core::sync::Mutex::new(Vec::new());
 #[cfg(feature = "diagnostics")]
 static FRAME_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(feature = "diagnostics")]
@@ -6027,7 +6027,7 @@ pub(crate) struct HeapPassGate {
     /// `WaitOnAddress` so `PassRun::finish` wakes all of them in parallel
     /// without a serial mutex convoy.
     in_flight: AtomicU64,
-    running: std::sync::Mutex<()>,
+    running: larp_core::sync::Mutex<()>,
 }
 
 pub(crate) enum PassTurn<'a> {
@@ -6048,7 +6048,7 @@ impl HeapPassGate {
         Self {
             completed: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
-            running: std::sync::Mutex::new(()),
+            running: larp_core::sync::Mutex::new(()),
         }
     }
 
@@ -6524,8 +6524,8 @@ struct Span<T = crate::shadow::Shadow> {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
-    std::sync::Mutex::new(None);
+static HEAP_PICKS: larp_core::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+    larp_core::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
@@ -16873,7 +16873,7 @@ fn first_clamp_signature(seen: &mut Vec<(usize, [u32; 3])>, signature: (usize, [
 
 #[cold]
 fn warn_clamped_dispatch(pipeline: usize, requested: [u32; 3], clamped: [u32; 3]) {
-    static SEEN: std::sync::Mutex<Vec<(usize, [u32; 3])>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: larp_core::sync::Mutex<Vec<(usize, [u32; 3])>> = larp_core::sync::Mutex::new(Vec::new());
     if first_clamp_signature(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()), (pipeline, requested)) {
         tracing::warn!(
             pipeline = format_args!("{pipeline:#x}"),
@@ -16906,10 +16906,10 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
 static BASED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[cfg(feature = "diagnostics")]
 #[repr(align(64))]
-struct SplitCounts(std::sync::Mutex<Option<crate::host::FastMap<usize, (Arc<crate::pipeline::Shader>, u64)>>>);
+struct SplitCounts(larp_core::sync::Mutex<Option<crate::host::FastMap<usize, (Arc<crate::pipeline::Shader>, u64)>>>);
 #[cfg(feature = "diagnostics")]
 static SPLIT_BY: [SplitCounts; crate::list::RECORDING_SHARDS] =
-    [const { SplitCounts(std::sync::Mutex::new(None)) }; crate::list::RECORDING_SHARDS];
+    [const { SplitCounts(larp_core::sync::Mutex::new(None)) }; crate::list::RECORDING_SHARDS];
 
 /// Diagnostics: an indirect dispatch of a program with a group base,
 /// executed as made by its count's bound (`exempt`), or split (`split`,
@@ -16998,8 +16998,8 @@ fn host_signature_cloned(kind: u32, stride: u32) -> Option<ID3D12CommandSignatur
 
 /// [`host_signature`], from the signatures every thread shares.
 fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
+    static MADE: larp_core::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+        larp_core::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
         return Some(s.clone());

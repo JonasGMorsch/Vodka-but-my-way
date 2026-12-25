@@ -85,7 +85,7 @@ use std::sync::atomic::{
     AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
     Ordering::SeqCst,
 };
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0.
@@ -918,7 +918,7 @@ mod tests {
 mod sharded_tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use larp_core::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use super::super::{Event, Shard, wait_for_writers};

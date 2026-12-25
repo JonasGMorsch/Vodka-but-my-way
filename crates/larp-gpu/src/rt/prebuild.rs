@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::*;

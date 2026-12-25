@@ -8,7 +8,7 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -5899,7 +5899,7 @@ impl NullTemplates {
 
 fn null_templates() -> Option<&'static NullTemplates> {
     static TEMPLATES: std::sync::OnceLock<NullTemplates> = std::sync::OnceLock::new();
-    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static INIT_LOCK: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
     if let Some(tpl) = TEMPLATES.get() {
         return Some(tpl);
     }
