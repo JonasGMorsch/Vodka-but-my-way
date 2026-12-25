@@ -1,4 +1,4 @@
-//! `LARP_SUBMIT_EARLY` (`0`: off): the first lists of a title submission go to
+//! `LARP_SUBMIT_EARLY=1` (off): the first lists of a title submission go to
 //! a card with nothing left to run while the last ones are still translated.
 //!
 //! The title gives some thirty lists to one `ExecuteCommandLists`. The layer
@@ -21,6 +21,9 @@
 //! the card, as between any two submissions. It is counted ([`blocked`]), and
 //! where it happens to more than one part in four this turns itself off.
 //!
+//! Off: at 720p and 2.3 GHz the card ran dry within a call so seldom that parts
+//! went out half a time a frame, 0.02 ms before the rest.
+//!
 //! The idea, the rules and the count are VIctory Bogdy 3.1.1's
 //! `BOGDY_SUBMIT_EARLY` (GPL-3.0, ByBogdy), written anew for our submit-ahead
 //! thread, which waits for the translation itself.
@@ -34,7 +37,7 @@ pub(crate) const MOST_PARTS: u32 = 3;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !cfg!(feature = "diagnostics") && !std::env::var("LARP_SUBMIT_EARLY").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| !cfg!(feature = "diagnostics") && std::env::var("LARP_SUBMIT_EARLY").is_ok_and(|v| v.trim() == "1"))
         && !GIVEN_UP.load(Relaxed)
 }
 
@@ -76,7 +79,7 @@ impl Call {
 
     /// Whether another part may go before the rest is translated.
     pub(crate) fn may(&self) -> bool {
-        BEFORE.get() < MOST_PARTS && on()
+        BEFORE.get() < MOST_PARTS && !GIVEN_UP.load(Relaxed)
     }
 
     pub(crate) fn sent(&mut self, lists: usize) {

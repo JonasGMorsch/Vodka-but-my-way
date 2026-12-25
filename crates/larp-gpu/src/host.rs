@@ -10124,6 +10124,9 @@ struct Deferred {
     /// Sorted union of mirrored and fed GPU writes. Promoted
     /// bindings can check these without scanning every refresh and fill.
     gpu_writes: Vec<(usize, usize)>,
+    /// Of the fed heap, the ranges the list's shaders write as far as known:
+    /// of a view too large to say only its beginning (`Shadow::gpu_writes`).
+    card_writes: Vec<(usize, usize)>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -10301,7 +10304,11 @@ impl Deferred {
         if address >= end {
             return;
         }
-        let ranges = &mut self.gpu_writes;
+        Self::join(&mut self.gpu_writes, address, end);
+    }
+
+    /// Adds `[address, end)` to `ranges`, which are in order and apart.
+    fn join(ranges: &mut Vec<(usize, usize)>, address: usize, end: usize) {
         let first = ranges.partition_point(|&(_, b)| b < address);
         let after = first + ranges[first..].partition_point(|&(a, _)| a <= end);
         if first == after {
@@ -10319,6 +10326,7 @@ impl Deferred {
         let Deferred {
             copies,
             gpu_writes,
+            card_writes,
             uploads,
             upload_bytes: _,
             upload_held: _,
@@ -10349,6 +10357,7 @@ impl Deferred {
         after_signal.clear();
         copies.reuse();
         gpu_writes.reuse();
+        card_writes.reuse();
         uploads.reuse();
         kept.reuse();
         kept_ids.reuse();
@@ -18589,7 +18598,7 @@ impl Host {
         // against the marks before it goes up ahead of these writes, what is
         // compared later behind them.
         for list in runs.iter().filter(|list| list.has_dirty(DIRTY_GPU_WRITES)) {
-            crate::heapfeed::card_wrote(&list.deferred().gpu_writes);
+            crate::heapfeed::card_wrote(&list.deferred().card_writes);
         }
         if let Some(laps) = &mut laps {
             laps.mark(hitch_detail::SendPart::Buffers);
@@ -21097,6 +21106,14 @@ impl HostList {
         self.deferred().note_gpu_write(address, len);
         self.gpu_write_epoch.fetch_add(1, Ordering::Relaxed);
         self.mark_dirty(DIRTY_GPU_WRITES);
+    }
+
+    /// The list's shaders write `[address, address + len)` of the fed heap
+    /// (after [`Self::note_gpu_write`], which marks the list).
+    pub(crate) fn note_card_write(&self, address: usize, len: usize) {
+        if len != 0 {
+            Deferred::join(&mut self.deferred().card_writes, address, address.saturating_add(len));
+        }
     }
 
     /// A submission-time fill precedes these GPU writes. Ordinary Step::Copy

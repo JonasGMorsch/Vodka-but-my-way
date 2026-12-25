@@ -278,14 +278,16 @@ pub(super) fn card_wrote(ranges: &[(usize, usize)], (start, stop): (usize, usize
         if from >= to {
             continue;
         }
+        let whole = to - from;
         sent.compared((from - start, to - start), |from, to| {
             let blocks = &sent.marks[from / BLOCK..to.div_ceil(BLOCK).min(sent.marks.len())];
             let known = blocks.iter().filter(|m| m.load(Ordering::Relaxed) != 0).count();
-            if known != 0 && CARD_WROTE.fetch_add(known as u64, Ordering::Relaxed) == 0 {
+            if known != 0 && CARD_WROTE[usize::from(whole > 64 << 10)].fetch_add(known as u64, Ordering::Relaxed) == 0 {
                 tracing::info!(
                     at = format_args!("{:#x}", start + from),
                     len = to - from,
                     blocks = known,
+                    whole,
                     "fed heap: the card wrote over bytes kept as sent; they go up again (said once)"
                 );
             }
@@ -294,8 +296,9 @@ pub(super) fn card_wrote(ranges: &[(usize, usize)], (start, stop): (usize, usize
     }
 }
 
-/// Blocks known when the card wrote over them.
-static CARD_WROTE: AtomicU64 = AtomicU64::new(0);
+/// Blocks known when the card wrote over them, by views of 64 KB at most and
+/// by larger ones, whose shaders may write only some of it.
+static CARD_WROTE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub(super) fn line(frames: f64) {
     if !on() {
@@ -304,10 +307,11 @@ pub(super) fn line(frames: f64) {
     let [compared, sent, runs] = COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "the title's large write-backs per frame (LARP_HEAP_UNCHANGED): {:.2} MB compared, {:.2} MB of them sent in {runs:.0} \
-         copies; {} blocks so far were written by the card since",
+         copies; written by the card since, blocks so far: {} by views of 64 KB at most, {} by larger ones",
         compared / 1e6,
         sent / 1e6,
-        CARD_WROTE.load(Ordering::Relaxed)
+        CARD_WROTE[0].load(Ordering::Relaxed),
+        CARD_WROTE[1].load(Ordering::Relaxed)
     );
 }
 

@@ -2613,6 +2613,16 @@ fn direct_slab_uploads_preserve_adjacent_objects_and_descriptor_bounds() {
     });
 }
 
+/// Of a view of the fed heap `len` bytes long that shaders write through, how
+/// many from its start on are taken for written (`crate::heapfeed::card_wrote`).
+/// Views of all that is left of the heap, and root views, which have no size,
+/// say nothing of what is written: with them taken whole every block of the
+/// title's frame heaps went up again each frame, 17 MB in place of 4 (one drive:
+/// 160 million blocks by such views, 562 by those of 64 KB at most).
+fn written_for_sure(len: u64) -> u64 {
+    if len <= 1 << 20 { len } else { 64 << 10 }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3252,6 +3262,7 @@ impl Shadow {
         if self.fed {
             list.hold_copy(self);
             list.note_gpu_write(address as usize, len as usize);
+            list.note_card_write(address as usize, written_for_sure(len) as usize);
             return;
         }
         // A buffer object's copy: shaders writing it is a fault of the
