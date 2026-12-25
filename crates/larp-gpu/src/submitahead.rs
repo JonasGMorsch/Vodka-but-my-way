@@ -157,11 +157,19 @@ fn add(i: usize, n: u64) {
 /// Spawns `larp-submit-ahead` once; returns false if spawning failed (calls run inline).
 fn started() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
-    *STARTED.get_or_init(|| match std::thread::Builder::new().name("larp-submit-ahead".into()).spawn(worker) {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(error = %e, "submit ahead (LARP_SUBMIT_AHEAD): failed to spawn worker thread; running inline");
-            false
+    *STARTED.get_or_init(|| {
+        // A list translated here can make the pipeline it needs.
+        let thread = if crate::list::thin_submit_helps() {
+            crate::pipeline::worker_builder()
+        } else {
+            std::thread::Builder::new()
+        };
+        match thread.name("larp-submit-ahead".into()).spawn(worker) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "submit ahead (LARP_SUBMIT_AHEAD): failed to spawn worker thread; running inline");
+                false
+            }
         }
     })
 }

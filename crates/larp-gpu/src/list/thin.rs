@@ -3804,8 +3804,19 @@ fn deferrable(lists: &[This]) -> bool {
 
 impl crate::queue::Translation for Batch {
     fn finish(&mut self, send: Option<&mut dyn FnMut(&[This])>) -> Vec<This> {
-        Batch::finish(self, send, false)
+        // (On the title's own threads and in tests the stack may be too small.)
+        Batch::finish(self, send, submit_helps() && crate::submitahead::on_worker())
     }
+}
+
+/// `LARP_THIN_SUBMIT_HELP=1` (off by default): `larp-submit-ahead` translates
+/// queued lists of the submission it waits for, in place of sleeping. A
+/// submission of 32 lists came with 28 of them unfinished (p50), most still
+/// queued behind busy workers, and it slept about 6 ms. It takes the smallest,
+/// and only while every worker is busy. Its stack is a list worker's then.
+pub(crate) fn submit_helps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_THIN_SUBMIT_HELP").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The lists of ours for the title lists of a submission, in order, each

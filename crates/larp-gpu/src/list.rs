@@ -3627,6 +3627,11 @@ pub(crate) fn thin_submitted(lists: &[This]) -> (Vec<This>, thin::Placing) {
     thin::submitted_held(lists)
 }
 
+/// Whether the submitting thread of the layer translates lists itself.
+pub(crate) fn thin_submit_helps() -> bool {
+    thin::submit_helps()
+}
+
 /// A submission's turn among the others, taken before its lists are given
 /// to `crate::queue::ThinBatch::defer` and kept until it is in the line of
 /// submissions that are finished one after the other (`thin::Order`).

@@ -32,8 +32,14 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 /// What is compared, and left out, as one.
 const BLOCK: usize = crate::safecopy::MARKED;
-/// Marked at a time.
-const CHUNK: usize = 4096;
+/// Marked at a time at most.
+const CHUNK: usize = 64 << 10;
+
+/// Marked at a time: a page, or enough for four pages side by side
+/// (`LARP_MARKS_PAGES=1`, [`crate::safecopy::marks_by_pages`]).
+fn chunk() -> usize {
+    if crate::safecopy::marks_by_pages() { CHUNK } else { 4096 }
+}
 /// Equal bytes between two runs up to which they go up as one copy.
 const GAP: usize = 4096;
 /// Smaller objects go up whole.
@@ -155,11 +161,14 @@ impl Kept {
         let mut now = [0u64; CHUNK / BLOCK];
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut sent = 0;
-        for (n, kept) in s.marks.chunks_mut(CHUNK / BLOCK).enumerate() {
-            let at = n * CHUNK;
+        for (n, kept) in s.marks.chunks_mut(chunk() / BLOCK).enumerate() {
+            let at = n * chunk();
             let now = &mut now[..kept.len()];
             if !read(at, now) {
                 return Close::Whole;
+            }
+            if *now == *kept {
+                continue;
             }
             for (i, (now, kept)) in now.iter().zip(kept).enumerate() {
                 if now == kept {
@@ -205,9 +214,9 @@ impl Kept {
         let mut now = [0u64; CHUNK / BLOCK];
         runs.iter().all(|&(at, len)| {
             let first = at / BLOCK;
-            s.marks[first..(at + len).div_ceil(BLOCK)].chunks(CHUNK / BLOCK).enumerate().all(|(n, kept)| {
+            s.marks[first..(at + len).div_ceil(BLOCK)].chunks(chunk() / BLOCK).enumerate().all(|(n, kept)| {
                 let now = &mut now[..kept.len()];
-                read(first * BLOCK + n * CHUNK, now) && now == kept
+                read(first * BLOCK + n * chunk(), now) && now == kept
             })
         })
     }

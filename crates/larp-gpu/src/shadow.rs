@@ -3182,14 +3182,16 @@ impl Shadow {
             Self::direct_copy(start, len, slice)
         } else {
             let size = len.next_multiple_of(1 << 16);
-            let direct = if in_place {
+            let blocks = in_place.then(|| crate::ownedslab::mapped_buffer(size, len)).flatten();
+            let direct = if in_place && blocks.is_none() {
                 host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
             } else {
                 None
             };
-            let (buffer, object_direct, slab) = match direct {
-                Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-                None => match crate::ownedslab::shadow_buffer(size, false) {
+            let (buffer, object_direct, slab) = match (blocks, direct) {
+                (Some((buffer, map, placed)), _) => (buffer, Some(Box::new(objdirect::Direct::new(map))), Some(placed)),
+                (None, Some((buffer, map))) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+                (None, None) => match crate::ownedslab::shadow_buffer(size, false) {
                     Some((buffer, placed)) => (buffer, None, Some(placed)),
                     None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
                 },
