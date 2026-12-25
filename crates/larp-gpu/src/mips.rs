@@ -498,13 +498,13 @@ impl Memory {
     }
 }
 
-/// `LARP_MIPS_LAND_APART=1` (off by default): a request that leaves bytes of
+/// `LARP_MIPS_LAND_APART` (on; `=0`: under the handles' lock): a request that leaves bytes of
 /// its buffer missing is counted under the buffer's own lock. Under the
 /// handles', the 16 storage threads slept 4.4 ms a frame in 101 waits for
 /// each other (traced on a fast drive at 2.3 GHz).
 fn land_apart() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_MIPS_LAND_APART").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("LARP_MIPS_LAND_APART").is_ok_and(|v| v.trim() == "0"))
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -784,13 +784,13 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     with_mips_held(MIPS.write().unwrap_or_else(|e| e.into_inner()), f)
 }
 
-/// `LARP_MIPS_SPIN_US` (0, off, by default; 100 at most): how long the end of
+/// `LARP_MIPS_SPIN_US` (30 by default, 0 off, 100 at most): how long the end of
 /// a storage request looks for the handles' lock before it sleeps for it. It
 /// is held for a few microseconds at a time, and a sleeper came back after 24
 /// (p50) to 103 (p90) with two or three others asleep there.
 fn spin_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| std::env::var("LARP_MIPS_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(100))
+    *US.get_or_init(|| std::env::var("LARP_MIPS_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30).min(100))
 }
 
 /// `lock` for writing, looked for `us` microseconds before sleeping. A look
