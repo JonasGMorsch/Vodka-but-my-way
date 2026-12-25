@@ -2376,7 +2376,7 @@ fn put_outside<W, M>(
 /// `LARP_HEAP_DIRECT`: the announced `range` but for the card's own ranges,
 /// whose bytes in it are returned. Each range between those goes into the card
 /// buffer in place, or as one copy through this thread's shard where a stripe
-/// of it may not be written now ([`direct`]). The stripes' locks are never held
+/// of it may not be written now ([`direct`]). No blocks are held
 /// while upload memory is made, nor while a large copy's bytes are taken:
 /// those may be newer than its number says, never older.
 ///
