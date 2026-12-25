@@ -53,9 +53,11 @@ fn assert_half_pending(handle: u64, at: usize) {
     with_mips(|m| {
         let b = &m.buffers[&at];
         assert_eq!(b.handle, handle);
-        assert!(b.failed);
-        assert_eq!(b.covered, HALF);
-        assert_eq!(b.landed, BTreeMap::from([(HALF, 2 * HALF)]));
+        let l = b.memory.landed.lock().unwrap();
+        assert!(l.failed);
+        assert_eq!(l.covered, HALF);
+        assert_eq!(l.ranges, BTreeMap::from([(HALF, 2 * HALF)]));
+        drop(l);
         let r = mip_record(m, handle).unwrap();
         assert_eq!(r.changes.len(), 1);
         let c = &r.changes[0];

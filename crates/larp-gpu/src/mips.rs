@@ -431,12 +431,6 @@ struct Buffer {
     /// Its bytes: the map's reference, given up when every byte has landed
     /// (module comment, "Release").
     memory: Arc<Memory>,
-    /// The pieces said landed ([`landed`]): disjoint ranges from its start,
-    /// start to end, those that meet or touch joined; the bytes they cover;
-    /// whether a request into it failed.
-    landed: BTreeMap<usize, usize>,
-    covered: usize,
-    failed: bool,
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
@@ -463,6 +457,54 @@ struct Memory {
     /// `len`.
     cap: usize,
     pooled: bool,
+    /// What of them has landed. Apart from the handles, so that a request
+    /// that does not end the buffer asks for no lock but this one.
+    landed: Mutex<Landed>,
+}
+
+/// The pieces of a buffer said landed ([`landed`]): disjoint ranges from its
+/// start, start to end, those that meet or touch joined; the bytes they
+/// cover; whether a request into it failed.
+#[derive(Default)]
+struct Landed {
+    ranges: BTreeMap<usize, usize>,
+    covered: usize,
+    failed: bool,
+}
+
+/// What a request's end did to its buffer ([`Memory::land`]).
+#[derive(Debug, PartialEq)]
+enum Land {
+    /// Bytes are missing yet.
+    Part,
+    /// Every byte has landed, with this request; whether one failed.
+    Whole { failed: bool },
+    /// Every byte had landed before.
+    After,
+}
+
+impl Memory {
+    /// `[from, to)` landed, `ok` or not; and whether bytes of it had before.
+    fn land(&self, from: usize, to: usize, ok: bool) -> (Land, bool) {
+        let mut l = self.landed.lock().unwrap_or_else(|e| e.into_inner());
+        if l.covered >= self.len {
+            return (Land::After, false);
+        }
+        let covered = l.covered;
+        let (added, twice) = cover_read(&mut l.ranges, covered, self.len, from, to);
+        l.covered += added;
+        l.failed |= !ok;
+        (if l.covered < self.len { Land::Part } else { Land::Whole { failed: l.failed } }, twice)
+    }
+}
+
+/// `LARP_MIPS_LAND_APART=1` (off by default): a request that leaves bytes of
+/// its buffer missing is counted under the buffer's own lock. Under the
+/// handles', the 16 storage threads slept 4.4 ms a frame in 101 waits for
+/// each other (traced on a fast drive at 2.3 GHz).
+fn land_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MIPS_LAND_APART").is_ok_and(|v| v.trim() == "1"))
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -647,7 +689,7 @@ impl Memory {
                     "mips: read buffers from the pool"
                 );
             }
-            return Arc::new(Memory { at, len, cap, pooled: true });
+            return Arc::new(Memory { at, len, cap, pooled: true, landed: Mutex::default() });
         }
         Memory::zeroed(len)
     }
@@ -660,7 +702,7 @@ impl Memory {
         if at.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        Arc::new(Memory { at, len, cap: len.max(1), pooled: false })
+        Arc::new(Memory { at, len, cap: len.max(1), pooled: false, landed: Mutex::default() })
     }
 
     /// The bytes, to read.
@@ -1192,7 +1234,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer { handle, change, offset, memory, check },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
@@ -1388,8 +1430,7 @@ fn destination_in(buffers: &BTreeMap<usize, Buffer>, at: usize, len: usize) -> O
 #[test]
 fn destination_checks_both_edges_and_holds_only_the_containing_allocation() {
     let buffer = || Buffer {
-        handle: 0, change: None, offset: 0, memory: Memory::zeroed(32),
-        landed: BTreeMap::new(), covered: 0, failed: false, check: None,
+        handle: 0, change: None, offset: 0, memory: Memory::zeroed(32), check: None,
     };
     let buffers = BTreeMap::from([(32, buffer()), (96, buffer())]);
     for (at, len) in [(0, 32), (64, 32), (128, 1), (usize::MAX, 4)] {
@@ -1424,6 +1465,34 @@ fn read_coverage_counts_whole_sequential_and_overlapping_requests_once() {
     assert_eq!(ranges, BTreeMap::from([(64, 128)]));
     assert_eq!(cover_read(&mut ranges, 64, 256, 32, 96), (32, true));
     assert_eq!(cover_read(&mut ranges, 96, 256, 0, 256), (160, true));
+}
+
+#[test]
+fn a_buffer_ends_once_whatever_threads_land_its_pieces() {
+    const PIECE: usize = 64;
+    for round in 0..200 {
+        let memory = Memory::zeroed(PIECE * 48);
+        let (whole, after) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for t in 0..6 {
+                let (memory, whole, after) = (&memory, &whole, &after);
+                s.spawn(move || {
+                    for i in (t..48).step_by(6) {
+                        match memory.land(i * PIECE, (i + 1) * PIECE, i != round % 96) {
+                            (Land::Part, false) => {}
+                            (Land::Whole { failed }, false) => {
+                                assert_eq!(failed, round % 96 < 48);
+                                whole.fetch_add(1, Relaxed);
+                            }
+                            _ => _ = after.fetch_add(1, Relaxed),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!((whole.load(Relaxed), after.load(Relaxed)), (1, 0));
+        assert_eq!(memory.land(0, PIECE, true), (Land::After, false));
+    }
 }
 
 /// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
@@ -1470,54 +1539,49 @@ pub fn landed(into: Destination, ok: bool) {
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
     let mut pending = None;
-    let complete = with_mips(|m| {
-        // The hold keeps the memory, so no other buffer starts at its
-        // address: the entry there, if any, is the hold's buffer. None: every
-        // byte of it had landed before, all this request's among them.
-        let start = hold.memory.at as usize;
-        let (from, len) = (hold.from, hold.len);
-        let std::collections::btree_map::Entry::Occupied(mut entry) = m.buffers.entry(start) else {
-            premise(OUTSIDE, || {
-                format!("a request of {len:#x} bytes at {from:#x} of a buffer at {start:#x} landed after all its bytes had")
-            });
-            return None;
-        };
-        let b = entry.get_mut();
-        let size = b.memory.len;
-        if from + len > size {
-            // (Not by `destination`, which refuses it: its bytes are not
-            // counted.)
-            let handle = b.handle;
-            premise(OUTSIDE, || {
-                format!("a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} runs past it")
-            });
-            return None;
-        }
-        let (added, twice) = cover_read(&mut b.landed, b.covered, size, from, from + len);
-        b.covered += added;
-        b.failed |= !ok;
+    let (start, from, len) = (hold.memory.at as usize, hold.from, hold.len);
+    let size = hold.memory.len;
+    if from + len > size {
+        // (Not by `destination`, which refuses it: its bytes are not counted.)
+        premise(OUTSIDE, || format!("a request of {len:#x} bytes at {from:#x} of a buffer of {size:#x} at {start:#x} runs past it"));
+        return;
+    }
+    // Whether the request ends its buffer, and whether one into it failed.
+    let ends = || {
+        let (land, twice) = hold.memory.land(from, from + len, ok);
         if twice {
-            let handle = b.handle;
             premise(OUTSIDE, || {
                 format!(
-                    "a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} brings bytes \
-                     that had landed (requests that overlap): counted once"
+                    "a request of {len:#x} bytes at {from:#x} of a buffer of {size:#x} at {start:#x} brings bytes that \
+                     had landed (requests that overlap): counted once"
                 )
             });
         }
-        if b.covered < size {
-            return None;
+        match land {
+            Land::Part => None,
+            Land::Whole { failed } => Some(failed),
+            Land::After => {
+                premise(OUTSIDE, || {
+                    format!("a request of {len:#x} bytes at {from:#x} of a buffer at {start:#x} landed after all its bytes had")
+                });
+                None
+            }
         }
-        let mut b = entry.remove();
+    };
+    let mut complete = |m: &mut Mips, failed: bool| {
+        // The hold keeps the memory, so no other buffer starts at its
+        // address: the entry there is the hold's buffer.
+        let mut b = m.buffers.remove(&start)?;
+        debug_assert!(Arc::ptr_eq(&b.memory, &hold.memory));
         BUFFERS.fetch_sub(1, Relaxed);
         let handle = b.handle;
-        if b.failed {
+        if failed {
             premise(UNLANDED, || format!("a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"));
         }
         // A read for the check alone: compared whether the handle lives or
         // not, with no change to wait for it.
         if let Some(check) = b.check.take() {
-            if b.failed {
+            if failed {
                 return None;
             }
             let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
@@ -1529,7 +1593,7 @@ pub fn landed(into: Destination, ok: bool) {
         let origin = (r.range.kind, r.range.shifted);
         let pos = r.changes.iter().position(|c| c.id == id)?;
         let c = &r.changes[pos];
-        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
+        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
             let new = read_levels(r, c, &shape, b.offset, b.memory.len);
             return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
@@ -1538,7 +1602,12 @@ pub fn landed(into: Destination, ok: bool) {
         r.changes[pos].open -= 1;
         pending = advance_ready(&mut m.store, handle, r);
         None
-    });
+    };
+    let complete = if land_apart() {
+        ends().and_then(|failed| with_mips(|m| complete(m, failed)))
+    } else {
+        with_mips(|m| ends().and_then(|failed| complete(m, failed)))
+    };
     confirm_allocations(pending);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
