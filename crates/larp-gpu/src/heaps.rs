@@ -450,11 +450,57 @@ fn request_growth(device: &ID3D12Device) {
     }
 }
 
+/// `LARP_UPLOAD_READY_MB` (0, off; 2048 at most): upload heaps made once, from
+/// the first presents on (the title's own menu), and kept as long as memory is
+/// not short. Windows maps a new heap under one lock which every allocation of
+/// the process takes: one of 128 MiB made during a drive took 334 ms, and a
+/// title thread, a list worker and the submitting thread stood there for 290
+/// to 300 of them, a frame of 348 ms.
+fn ready_heaps() -> usize {
+    static HEAPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HEAPS.get_or_init(|| ready_heaps_of(std::env::var("LARP_UPLOAD_READY_MB").ok().as_deref()))
+}
+
+fn ready_heaps_of(asked: Option<&str>) -> usize {
+    let mb = asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(2048);
+    (mb << 20).div_ceil(HEAP) as usize
+}
+
+fn make_ready() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let heaps = ready_heaps();
+    if heaps == 0 || ONCE.is_completed() || !upload_growth_allowed() {
+        return;
+    }
+    let Some(device) = crate::host::host().map(|h| h.device.clone()) else { return };
+    ONCE.call_once(|| {
+        let work = move || {
+            let from = std::time::Instant::now();
+            let mut made = 0;
+            for _ in 0..heaps {
+                // One at a time, the gate open between them for who needs one now.
+                let Some(_growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { break };
+                if !upload_growth_allowed() || grow(&device, Kind::Upload, 0).is_none() {
+                    break;
+                }
+                made += 1;
+            }
+            tracing::info!(made, ms = from.elapsed().as_millis() as u64, "upload heaps made ready (LARP_UPLOAD_READY_MB)");
+        };
+        let _ = std::thread::Builder::new().name("larp-upload-ready".into()).spawn(work);
+    });
+}
+
+/// Empty upload heaps which stay however long nothing asks for them.
+fn kept_warm(ready: usize) -> usize {
+    ready.max(2)
+}
+
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest: bool) -> bool {
     match limit {
         0 => true,
         1 => !newest || since.is_none_or(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
-        _ => empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
+        _ => empty > kept_warm(ready_heaps()) && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
     }
 }
 
@@ -483,6 +529,7 @@ pub(crate) fn second() {
     let limit = upload_spares(give, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     CARD_SHORT.store(card_short(video), Ordering::Relaxed);
+    make_ready();
     crate::detile_gpu::trim_idle();
     let pressure = limit < UPLOAD_LIMIT;
     if pressure || crate::perf_flags::upload_heap_retain() {
@@ -795,7 +842,12 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
+    let from = std::time::Instant::now();
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let took = from.elapsed();
+    if took.as_millis() >= 8 && !crate::pipeline::startup_active() {
+        tracing::info!(kind = kind as usize, mb = size >> 20, ms = took.as_millis() as u64, "a heap took long to make");
+    }
     let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
         if len == 0 {
@@ -1030,6 +1082,12 @@ mod tests {
     const ALL_KINDS: [Kind; KINDS] = [
         Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::CardGeometryTiles,
     ];
+
+    #[test]
+    fn ready_upload_heaps_are_whole_ones_and_outlast_the_trim() {
+        assert_eq!([None, Some("0"), Some("x"), Some("1"), Some("512"), Some("99999")].map(ready_heaps_of), [0, 0, 0, 1, 4, 16]);
+        assert_eq!([0, 1, 4].map(kept_warm), [2, 2, 4]);
+    }
 
     #[test]
     fn free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps() {
