@@ -781,7 +781,55 @@ fn sync_kept_bytes(m: &Mips) {
 }
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    with_mips_held(MIPS.write().unwrap_or_else(|e| e.into_inner()), f)
+}
+
+/// `LARP_MIPS_SPIN_US` (0, off, by default; 100 at most): how long the end of
+/// a storage request looks for the handles' lock before it sleeps for it. It
+/// is held for a few microseconds at a time, and a sleeper came back after 24
+/// (p50) to 103 (p90) with two or three others asleep there.
+fn spin_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| std::env::var("LARP_MIPS_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(100))
+}
+
+/// `lock` for writing, looked for `us` microseconds before sleeping. A look
+/// at a held lock only reads it.
+fn write_soon<T>(lock: &RwLock<T>, us: u64) -> std::sync::RwLockWriteGuard<'_, T> {
+    if us != 0 {
+        let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
+        loop {
+            for _ in 0..32 {
+                match lock.try_write() {
+                    Ok(guard) => return guard,
+                    Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                }
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
+        }
+    }
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn a_lock_looked_for_is_taken_when_free_and_slept_for_when_not() {
+    let lock = RwLock::new(0);
+    std::thread::scope(|s| {
+        let held = lock.read().unwrap();
+        for _ in 0..4 {
+            s.spawn(|| (0..500).for_each(|i| *write_soon(&lock, i % 3 * 10) += 1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(*held, 0);
+        drop(held);
+    });
+    assert_eq!(*write_soon(&lock, 5), 2000);
+}
+
+fn with_mips_held<R>(mut g: std::sync::RwLockWriteGuard<'_, Option<Mips>>, f: impl FnOnce(&mut Mips) -> R) -> R {
     let m = g.get_or_insert_with(Mips::default);
     drain_sent(m);
     let r = f(m);
@@ -1604,9 +1652,9 @@ pub fn landed(into: Destination, ok: bool) {
         None
     };
     let complete = if land_apart() {
-        ends().and_then(|failed| with_mips(|m| complete(m, failed)))
+        ends().and_then(|failed| with_mips_held(write_soon(&MIPS, spin_us()), |m| complete(m, failed)))
     } else {
-        with_mips(|m| ends().and_then(|failed| complete(m, failed)))
+        with_mips_held(write_soon(&MIPS, spin_us()), |m| ends().and_then(|failed| complete(m, failed)))
     };
     confirm_allocations(pending);
     let Some((b, work)) = complete else { return };
