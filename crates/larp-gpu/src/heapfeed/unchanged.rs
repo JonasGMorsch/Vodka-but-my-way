@@ -18,10 +18,13 @@
 //! sent before them.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 /// What is compared, and left out, as one.
 const BLOCK: usize = crate::safecopy::MARKED;
+/// Whether anything was ever compared is kept for so many bytes as one: the
+/// card's programs write megabytes a frame where nothing ever is.
+const REGION: usize = 1 << 20;
 /// Marked at a time; what is forgotten meanwhile is noticed for as many.
 const CHUNK: usize = 4096;
 /// Chunks marked at a time at most (`LARP_MARKS_PAGES`: [`crate::safecopy::marks_by_pages`]).
@@ -49,6 +52,9 @@ struct Sent {
     marks: Box<[AtomicU64]>,
     /// Per chunk: moved on by each announcement that forgets blocks of it.
     forgotten: Box<[AtomicU32]>,
+    /// Per region: whether a write-back there was ever compared. Without, no
+    /// mark in it is known.
+    regions: Box<[AtomicBool]>,
     /// Write-backs being compared now.
     comparing: Comparing,
 }
@@ -76,6 +82,7 @@ impl Sent {
         Self {
             marks: std::iter::repeat_with(|| AtomicU64::new(0)).take(len.div_ceil(BLOCK)).collect(),
             forgotten: std::iter::repeat_with(|| AtomicU32::new(0)).take(len.div_ceil(CHUNK)).collect(),
+            regions: std::iter::repeat_with(|| AtomicBool::new(false)).take(len.div_ceil(REGION)).collect(),
             comparing: Comparing(AtomicU32::new(0)),
         }
     }
@@ -111,6 +118,15 @@ impl Sent {
         }
     }
 
+    /// The parts of `[from, to)` (offsets) in regions that were ever compared.
+    fn compared(&self, (from, to): (usize, usize), mut part: impl FnMut(usize, usize)) {
+        for r in from / REGION..to.div_ceil(REGION).min(self.regions.len()) {
+            if self.regions[r].load(Ordering::SeqCst) {
+                part(from.max(r * REGION), to.min((r + 1) * REGION));
+            }
+        }
+    }
+
     /// Holds `[from, to)` (offsets) against what went up last, `read` giving
     /// the marks of the title's bytes from an offset on (false: a page is not
     /// there), and hands the runs to send to `send`.
@@ -141,6 +157,13 @@ impl Sent {
         }
         self.comparing.0.fetch_add(1, Ordering::SeqCst);
         let _done = Done(&self.comparing.0);
+        // Before any byte is read: who finds a region without it wrote there
+        // before what this sends.
+        for region in &self.regions[from / REGION..to.div_ceil(REGION).min(self.regions.len())] {
+            if !region.load(Ordering::Relaxed) {
+                region.store(true, Ordering::SeqCst);
+            }
+        }
         fence(Ordering::SeqCst);
         let mut run: Option<(usize, usize)> = None;
         let mut out = |a: usize, b: usize| match &mut run {
@@ -249,23 +272,25 @@ pub(super) fn announced(
 /// sent up to now.
 pub(super) fn card_wrote(ranges: &[(usize, usize)], (start, stop): (usize, usize)) {
     let Some(sent) = SENT.get() else { return };
+    fence(Ordering::SeqCst);
     for &(from, to) in ranges {
         let (from, to) = (from.max(start), to.min(stop));
         if from >= to {
             continue;
         }
-        let (from, to) = (from - start, to - start);
-        let blocks = &sent.marks[from / BLOCK..to.div_ceil(BLOCK).min(sent.marks.len())];
-        let known = blocks.iter().filter(|m| m.load(Ordering::Relaxed) != 0).count();
-        if known != 0 && CARD_WROTE.fetch_add(known as u64, Ordering::Relaxed) == 0 {
-            tracing::info!(
-                at = format_args!("{:#x}", start + from),
-                len = to - from,
-                blocks = known,
-                "fed heap: the card wrote over bytes kept as sent; they go up again (said once)"
-            );
-        }
-        sent.forget(from, to);
+        sent.compared((from - start, to - start), |from, to| {
+            let blocks = &sent.marks[from / BLOCK..to.div_ceil(BLOCK).min(sent.marks.len())];
+            let known = blocks.iter().filter(|m| m.load(Ordering::Relaxed) != 0).count();
+            if known != 0 && CARD_WROTE.fetch_add(known as u64, Ordering::Relaxed) == 0 {
+                tracing::info!(
+                    at = format_args!("{:#x}", start + from),
+                    len = to - from,
+                    blocks = known,
+                    "fed heap: the card wrote over bytes kept as sent; they go up again (said once)"
+                );
+            }
+            sent.forget(from, to);
+        });
     }
 }
 
@@ -464,6 +489,23 @@ mod tests {
             });
             println!("quiet {quiet}: {ns:.1} ns a forget");
         }
+    }
+
+    /// Only where write-backs were compared are marks looked at, and there all.
+    #[test]
+    fn only_regions_ever_compared_are_looked_at() {
+        let title = vec![3u8; 3 * REGION];
+        let sent = Sent::new(title.len());
+        let parts = |a, b| {
+            let mut out = Vec::new();
+            sent.compared((a, b), |a, b| out.push((a, b)));
+            out
+        };
+        assert_eq!(parts(0, title.len()), []);
+        runs(&sent, &title, (2 * REGION - 4096, 2 * REGION + 4096), 0);
+        assert_eq!(parts(100, title.len()), [(REGION, 2 * REGION), (2 * REGION, 3 * REGION)]);
+        assert_eq!(parts(2 * REGION + 10, 2 * REGION + 20), [(2 * REGION + 10, 2 * REGION + 20)]);
+        assert_eq!(parts(100, REGION), []);
     }
 
     #[test]

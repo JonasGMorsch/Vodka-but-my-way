@@ -7136,14 +7136,15 @@ impl<T> Picks<T> {
     }
 }
 
-/// `LARP_HEAP_HELD_SET` (on unless `0`): the heap pass's copies that have
+/// `LARP_HEAP_HELD_SET=1` (off): the heap pass's copies that have
 /// nothing to bring up to date go to its list as one object, kept from pass
 /// to pass ([`crate::host::HeldCopies`]). A diagnostics build has uses to note
-/// of each.
+/// of each. Off: traced at 2.3 GHz it saved some 15 ms a second at the lists
+/// and cost 100, as a copy comes or goes in most passes and the set is made anew.
 fn heap_held_set() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !cfg!(feature = "diagnostics")
-        && *ON.get_or_init(|| !std::env::var("LARP_HEAP_HELD_SET").is_ok_and(|v| v.trim() == "0"))
+        && *ON.get_or_init(|| std::env::var("LARP_HEAP_HELD_SET").is_ok_and(|v| v.trim() == "1"))
 }
 
 type PassSpans = std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>;
