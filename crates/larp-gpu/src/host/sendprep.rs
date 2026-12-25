@@ -587,6 +587,28 @@ impl Drop for Clear {
 /// From `crate::queue`'s `submit_cut`, for the lists of a call that run at
 /// once, sent ahead ([`super::late`]): `false` with the switch off (the
 /// caller sends them as before), else they are sent here.
+/// Whether a submission of `lists` takes a copy of a texture the title reads
+/// back without waiting.
+pub(crate) fn reads_back(lists: &[This]) -> bool {
+    let mut textures = TextureWrites::new();
+    for list in lists {
+        for h in crate::list::host_lists_of(*list).iter() {
+            textures.extend(h.deferred().wrote.keys().copied());
+        }
+    }
+    crate::copyback::buffers::will_copy(&textures)
+}
+
+impl super::Host {
+    /// Whether the card has run all that was sent to host queue `queue`, as
+    /// far as its fence says. A look: it decides only whether to send sooner.
+    pub(crate) fn dry(&self, queue: usize) -> bool {
+        let sent = self.signalled[queue].load(Acquire);
+        // SAFETY: a plain query of our live fence.
+        unsafe { self.fences[queue].GetCompletedValue() >= sent }
+    }
+}
+
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
     let m = mode();
     if m == OFF {
@@ -737,6 +759,7 @@ pub(super) fn prepared() {
 /// results low). Counted for the later groups of a split call: the cost the
 /// checks did not foresee.
 pub(super) fn blocked() {
+    crate::submitearly::blocked();
     if mode() != LIVE {
         return;
     }

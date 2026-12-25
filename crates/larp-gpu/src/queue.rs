@@ -248,24 +248,90 @@ pub(crate) struct ThinBatch<'a> {
     host: &'a crate::host::Host,
     queue: &'a Queue,
     order: Option<std::sync::MutexGuard<'a, ()>>,
+    /// Lists of the call sent so far, from the first on.
     sent: usize,
+    /// What was sent ends at a memory wait.
+    at_wait: bool,
+    early: Option<crate::submitearly::Call>,
+}
+
+/// Who takes the first lists of a submission while others are translated.
+pub(crate) trait Sends {
+    /// The lists from the last sent on up to the first that waits for a
+    /// memory value. Asked once at most, and last.
+    fn before_wait(&mut self, lists: &[This]);
+
+    /// Whether the card has nothing to run and would take a part now
+    /// (`crate::submitearly`). Cheap: asked at every wake.
+    fn wanted(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::wanted`] may yet be true for this call.
+    fn may(&self) -> bool {
+        false
+    }
+
+    /// The next lists in order, all translated. Whether they were sent: if
+    /// not, they come again with those behind them, or in what is left.
+    fn part(&mut self, _lists: &[This]) -> bool {
+        false
+    }
+}
+
+impl<F: FnMut(&[This])> Sends for F {
+    fn before_wait(&mut self, lists: &[This]) {
+        self(lists);
+    }
+}
+
+impl Sends for ThinBatch<'_> {
+    fn before_wait(&mut self, lists: &[This]) {
+        if ThinBatch::prefix_enabled() {
+            self.at_wait = self.send_prefix(lists);
+        }
+    }
+
+    fn may(&self) -> bool {
+        self.early.as_ref().is_some_and(crate::submitearly::Call::may)
+    }
+
+    fn wanted(&self) -> bool {
+        self.may() && self.host.dry(crate::queues::GRAPHICS)
+    }
+
+    fn part(&mut self, lists: &[This]) -> bool {
+        if crate::host::sendprep::reads_back(lists) {
+            crate::submitearly::kept_read();
+            self.early = None;
+            return false;
+        }
+        let sent = self.send_prefix(lists);
+        if sent && let Some(early) = &mut self.early {
+            early.sent(lists.len());
+        }
+        sent
+    }
 }
 
 impl ThinBatch<'_> {
-    pub(crate) fn send_prefix(&mut self, lists: &[This]) {
+    /// Whether they were sent.
+    fn send_prefix(&mut self, lists: &[This]) -> bool {
         // One nonempty native list is enough: this is the exact immediate
         // group submit_cut would send, with no extra native submissions.
         if !lists.iter().any(|&l| crate::list::host_lists_of(l).iter().any(|h| h.has_gpu_work())) {
-            return;
+            return false;
         }
-        let order = lock(&self.queue.order);
+        // (Kept from the first part of the call on.)
+        let order = self.order.is_none().then(|| lock(&self.queue.order));
         let held = lock(&self.queue.held);
         if !held.is_empty() {
-            return;
+            return false;
         }
-        self.order = Some(order);
+        self.order = self.order.take().or(order);
         send_late(self.host, lists, self.queue.kind, held);
-        self.sent = lists.len();
+        self.sent += lists.len();
+        true
     }
 }
 
@@ -309,7 +375,7 @@ pub(crate) trait Translation: Send {
     /// Waits for all of them: the lists to run, in the submission's order,
     /// which live as long as `self`. `send` is given the part before the first
     /// memory wait once that part is done, at most once.
-    fn finish(&mut self, send: Option<&mut dyn FnMut(&[This])>) -> Vec<This>;
+    fn finish(&mut self, send: Option<&mut dyn Sends>) -> Vec<This>;
 }
 
 /// A submission to a queue whose lists are cut at their waits.
@@ -338,27 +404,27 @@ fn submit_cut(this: This, lists: &[This], sent: usize, placed: impl Sized) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
-    submit_now(this, host, lists, sent);
+    // (Without submit ahead only the part before a wait is sent apart.)
+    submit_now(this, host, lists, sent, sent != 0);
     drop(placed);
 }
 
 /// [`submit_cut`] on the thread that sends: the title's, or the layer thread
 /// in the order of the title's calls.
-fn submit_now(this: This, host: &crate::host::Host, lists: &[This], sent: usize) {
+///
+/// `sent`: lists already sent from the first on, up to a memory wait
+/// (`at_wait`) or only as far as they were translated (`crate::submitearly`).
+/// They are detached and never looked at again.
+fn submit_now(this: This, host: &crate::host::Host, lists: &[This], sent: usize, at_wait: bool) {
     // A pipelined prefix still owns the queue order guard. Its tail
     // needs held only when appending the detached parts below.
-    let held = (sent == 0).then(|| lock(&queue(this).held));
-    let first = if sent != 0 {
-        // The immediate group was already detached, and the suffix
-        // starts at the confirmed memory wait. Never rescan or replay it.
-        sent
-    } else if held.as_ref().is_some_and(|q| q.is_empty()) {
-        lists
-            .iter()
-            .position(|&l| crate::list::cut_list(l))
-            .unwrap_or(lists.len())
+    let held = (!at_wait).then(|| lock(&queue(this).held));
+    let first = if held.as_ref().is_some_and(|q| q.is_empty()) {
+        lists[sent..].iter().position(|&l| crate::list::cut_list(l)).map_or(lists.len(), |cut| sent + cut)
     } else {
-        0
+        // The suffix starts at the confirmed memory wait, or goes behind
+        // what the queue holds.
+        sent
     };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
@@ -375,18 +441,18 @@ fn submit_now(this: This, host: &crate::host::Host, lists: &[This], sent: usize)
             first < lists.len()
         )
     });
-    if let Some(held) = held.filter(|_| first > 0) {
+    if let Some(held) = held.filter(|_| first > sent) {
         if crate::host::late() {
-            send_late(host, &lists[..first], queue(this).kind, held);
+            send_late(host, &lists[sent..first], queue(this).kind, held);
         } else {
             drop(held);
-            execute_borrowed(host, &lists[..first]);
+            execute_borrowed(host, &lists[sent..first]);
             // They have run: their descriptor tables' slots are free again, as
             // on the path without cuts ([`execute`]). This path replaced that
             // one without the call, so the lists that run at once kept their
             // slots until the title's reset and the ring ran out as before
             // (one run: 3,143 of 15,942 tables refused in one frame).
-            crate::list::tables_done(&lists[..first]);
+            crate::list::tables_done(&lists[sent..first]);
         }
     }
     // An upscaler dispatch among them is the one the next present's frame
@@ -548,12 +614,20 @@ impl Ahead {
             AheadWork::Detached { to, head, tail } => (to, head, tail),
             AheadWork::Translating(mut translation, _untaken) => {
                 // The path of a submission without the switch, on this thread.
-                let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0 };
-                let mut prefix = |ready: &[This]| call.send_prefix(ready);
-                let send: Option<&mut dyn FnMut(&[This])> =
-                    if ThinBatch::prefix_enabled() { Some(&mut prefix) } else { None };
+                let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0, at_wait: false, early: None };
+                // (Not on the compute queue, nor where a submission is waited for.)
+                if crate::submitearly::on() && crate::host::late()
+                    && crate::queues::for_kind(call.queue.kind) == crate::queues::GRAPHICS
+                {
+                    call.early = Some(crate::submitearly::Call::begin());
+                }
+                let send: Option<&mut dyn Sends> =
+                    if ThinBatch::prefix_enabled() || call.early.is_some() { Some(&mut call) } else { None };
                 let lists = translation.finish(send);
-                submit_now(this, host, &lists, call.sent);
+                if let Some(early) = &mut call.early {
+                    early.translated();
+                }
+                submit_now(this, host, &lists, call.sent, call.at_wait);
                 // `translation` kept the lists of ours until they were taken,
                 // and their recordings its own: no other submission placed
                 // them or went on in a list of theirs before this point.
@@ -1086,7 +1160,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let mut placed = None;
         let lists = if crate::list::thin_on() {
             let (translated, held) = if !this.is_null() && lists.len() > 1 && pipeline_enabled() {
-                let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0 };
+                let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0, at_wait: false, early: None };
                 let translated = call.translate(lists);
                 batch = Some(call);
                 translated
@@ -1834,7 +1908,7 @@ mod tests {
             fence: usize,
         }
         impl Translation for Slow {
-            fn finish(&mut self, _: Option<&mut dyn FnMut(&[This])>) -> Vec<This> {
+            fn finish(&mut self, _: Option<&mut dyn Sends>) -> Vec<This> {
                 self.begun.send(()).unwrap();
                 let _ = self.go.recv_timeout(BOUND);
                 assert_eq!(crate::fence::value(self.fence as This), 0, "the fence moved before the lists were ready");

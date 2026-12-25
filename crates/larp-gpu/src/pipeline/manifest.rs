@@ -279,6 +279,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
     "LARP_SUBMIT_AHEAD",
+    "LARP_SUBMIT_EARLY",
     // Which thread waits for a submission's lists.
     "LARP_SUBMIT_AHEAD_TRANSLATE",
     "LARP_HIDE_PIPELINE_BANNER",
