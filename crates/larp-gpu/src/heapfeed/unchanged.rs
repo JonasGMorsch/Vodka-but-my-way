@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 const BLOCK: usize = crate::safecopy::MARKED;
 /// Marked at a time; what is forgotten meanwhile is noticed for as many.
 const CHUNK: usize = 4096;
+/// Chunks marked at a time at most (`LARP_MARKS_PAGES=1`: [`crate::safecopy::marks_by_pages`]).
+const TOGETHER: usize = 16;
 /// Write-backs from here on are compared; smaller ones differ nearly always.
 const LEAST: usize = 256 << 10;
 
@@ -114,6 +116,18 @@ impl Sent {
         &self,
         (from, to): (usize, usize),
         gap: usize,
+        read: impl FnMut(usize, &mut [u64]) -> bool,
+        send: impl FnMut(usize, usize),
+    ) {
+        self.changed_by((from, to), gap, if crate::safecopy::marks_by_pages() { TOGETHER } else { 1 }, read, send);
+    }
+
+    /// [`Self::changed`] with so many chunks marked at a time ([`TOGETHER`] at most).
+    fn changed_by(
+        &self,
+        (from, to): (usize, usize),
+        gap: usize,
+        together: usize,
         mut read: impl FnMut(usize, &mut [u64]) -> bool,
         mut send: impl FnMut(usize, usize),
     ) {
@@ -145,33 +159,44 @@ impl Sent {
             self.forget(from, first);
             out(from, first);
         }
-        let mut at = first;
-        while at < last {
-            let end = (at / CHUNK * CHUNK + CHUNK).min(last);
-            let forgotten = &self.forgotten[at / CHUNK];
-            let before = forgotten.load(Ordering::SeqCst);
-            let marks = &self.marks[at / BLOCK..end / BLOCK];
-            let mut now = [0u64; CHUNK / BLOCK];
-            let now = &mut now[..marks.len()];
-            if !read(at, now) {
-                now.fill(0);
+        let mut group = first;
+        let mut now = [0u64; TOGETHER * CHUNK / BLOCK];
+        while group < last {
+            let start = group / CHUNK;
+            let stop = ((start + together) * CHUNK).min(last);
+            // The counts of the whole group before any of its bytes are read.
+            let mut before = [0u32; TOGETHER];
+            for (before, count) in before.iter_mut().zip(&self.forgotten[start..stop.div_ceil(CHUNK)]) {
+                *before = count.load(Ordering::SeqCst);
             }
-            for (i, (mark, &now)) in marks.iter().zip(now.iter()).enumerate() {
-                if now != 0 && mark.load(Ordering::Relaxed) == now {
-                    continue;
+            let whole = read(group, &mut now[..(stop - group) / BLOCK]);
+            let mut at = group;
+            while at < stop {
+                let end = (at / CHUNK * CHUNK + CHUNK).min(stop);
+                let marks = &self.marks[at / BLOCK..end / BLOCK];
+                let now = &mut now[(at - group) / BLOCK..(end - group) / BLOCK];
+                // (A page of the group is not there: only its own blocks are unknown.)
+                if !whole && (together == 1 || !read(at, now)) {
+                    now.fill(0);
                 }
-                mark.store(now, Ordering::Release);
-                out(at + i * BLOCK, at + (i + 1) * BLOCK);
-            }
-            // Marks stored over blocks another announcement forgot since: not
-            // known after all.
-            fence(Ordering::SeqCst);
-            if forgotten.load(Ordering::SeqCst) != before {
-                for mark in marks {
-                    mark.store(0, Ordering::Release);
+                for (i, (mark, &now)) in marks.iter().zip(now.iter()).enumerate() {
+                    if now != 0 && mark.load(Ordering::Relaxed) == now {
+                        continue;
+                    }
+                    mark.store(now, Ordering::Release);
+                    out(at + i * BLOCK, at + (i + 1) * BLOCK);
                 }
+                // Marks stored over blocks another announcement forgot since:
+                // not known after all.
+                fence(Ordering::SeqCst);
+                if self.forgotten[at / CHUNK].load(Ordering::SeqCst) != before[at / CHUNK - start] {
+                    for mark in marks {
+                        mark.store(0, Ordering::Release);
+                    }
+                }
+                at = end;
             }
-            at = end;
+            group = stop;
         }
         if last < to {
             self.forget(last, to);
@@ -255,23 +280,62 @@ mod tests {
     #[test]
     fn what_is_forgotten_while_it_is_compared_stays_forgotten() {
         let title = vec![5u8; 16 * 1024];
-        let sent = Sent::new(title.len());
-        sent.changed(
-            (0, title.len()),
-            0,
-            |at, m| {
-                if at == 4096 {
-                    sent.forget(5000, 5001);
-                }
-                marks(&title[at..], m)
-            },
-            |_, _| {},
-        );
-        assert_eq!(runs(&sent, &title, (0, title.len()), 0), [(4096, 8192)]);
-        assert_eq!(runs(&sent, &title, (0, title.len()), 0), []);
-        // A page that is not there: goes up, and again the next time.
-        sent.changed((0, title.len()), 0, |_, _| false, |a, b| assert_eq!((a, b), (0, title.len())));
-        assert_eq!(runs(&sent, &title, (0, title.len()), 0), [(0, title.len())]);
+        for together in [1, TOGETHER] {
+            let sent = Sent::new(title.len());
+            sent.changed_by(
+                (0, title.len()),
+                0,
+                together,
+                |at, m| {
+                    if (at..at + m.len() * BLOCK).contains(&4096) {
+                        sent.forget(5000, 5001);
+                    }
+                    marks(&title[at..], m)
+                },
+                |_, _| {},
+            );
+            assert_eq!(runs(&sent, &title, (0, title.len()), 0), [(4096, 8192)]);
+            assert_eq!(runs(&sent, &title, (0, title.len()), 0), []);
+            // A page that is not there: goes up, and again the next time.
+            sent.changed((0, title.len()), 0, |_, _| false, |a, b| assert_eq!((a, b), (0, title.len())));
+            assert_eq!(runs(&sent, &title, (0, title.len()), 0), [(0, title.len())]);
+        }
+    }
+
+    /// Many chunks marked at a time say what one after the other says: with
+    /// changes, blocks forgotten before, and a page not there.
+    #[test]
+    fn chunks_marked_together_give_the_same_runs() {
+        let mut x = 7u64;
+        let mut r = |n: usize| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) as usize % n
+        };
+        let mut title: Vec<u8> = (0..300 * 1024).map(|i| (i * 7 / 3) as u8).collect();
+        let sent = [Sent::new(title.len()), Sent::new(title.len())];
+        for round in 0..200 {
+            let (a, b) = (r(title.len()), r(title.len()));
+            let range = if round % 4 == 0 { (0, title.len()) } else { (a.min(b), a.max(b) + 1) };
+            for _ in 0..r(5) {
+                let at = r(title.len());
+                title[at] ^= 1;
+            }
+            let (forget, missing) = (r(title.len()), r(3 * title.len()) / CHUNK);
+            let runs = [(1, &sent[0]), (TOGETHER, &sent[1])].map(|(together, sent)| {
+                sent.forget_as(forget, forget + 1, false);
+                let mut out = Vec::new();
+                sent.changed_by(range, 512, together, |at, m| {
+                    let pages = at / CHUNK..(at + m.len() * BLOCK).div_ceil(CHUNK);
+                    !pages.contains(&missing) && marks(&title[at..], m)
+                }, |a, b| out.push((a, b)));
+                out
+            });
+            assert_eq!(runs[0], runs[1], "round {round}");
+        }
+        // One more after all of it: nothing is held that did not go up.
+        let all = (0, title.len());
+        sent[1].changed_by(all, 0, TOGETHER, |at, m| marks(&title[at..], m), |_, _| {});
+        assert_eq!(runs(&sent[1], &title, all, 0), []);
     }
 
     #[test]
@@ -313,7 +377,7 @@ mod tests {
                 all,
                 0,
                 |at, m| {
-                    if at == 4096 {
+                    if (at..at + m.len() * BLOCK).contains(&4096) {
                         sent.forget_as(5000, 5001, quiet);
                     }
                     marks(&title[at..], m)
