@@ -4459,6 +4459,15 @@ pub(super) enum NotFed {
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
+    let read = bytes_read(desc).ok_or(NotFed::Typed)?;
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    fed_read(base, width, read).ok_or(NotFed::Outside)
+}
+
+/// The bytes a shader's view of a buffer reads, from where in the buffer and
+/// how many, if it is a view of bytes: raw or of structures.
+pub(super) fn bytes_read(desc: &[u32; 16]) -> Option<(u64, u64)> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
     let desc_host = srv_desc(words);
     // SAFETY: a buffer view's union member.
@@ -4467,22 +4476,25 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let raw = desc_host.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let structured = desc_host.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0;
     if !raw && !structured {
-        return Err(NotFed::Typed);
+        return None;
     }
-    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
-    let bytes = u64::from(b.NumElements) * element;
+    Some((b.FirstElement.saturating_mul(element), u64::from(b.NumElements) * element))
+}
+
+/// The bytes `(from, bytes)` of the buffer of `width` at `base`, as address
+/// and length, if the fed heap holds them.
+pub(super) fn fed_read(base: u64, width: u64, (from, bytes): (u64, u64)) -> Option<(u64, u32)> {
+    let read = base.checked_add(from).unwrap_or(u64::MAX);
     match u32::try_from(bytes) {
         Ok(len)
             if len > 0
                 && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
                 && crate::heapfeed::holds(read, bytes) =>
         {
-            Ok((read, len))
+            Some((read, len))
         }
-        _ => Err(NotFed::Outside),
+        _ => None,
     }
 }
 

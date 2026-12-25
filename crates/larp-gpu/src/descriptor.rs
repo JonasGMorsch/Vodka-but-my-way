@@ -16,6 +16,7 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+mod known;
 mod setnames;
 pub(crate) mod stage;
 
@@ -2906,6 +2907,20 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
+    // A buffer of a kind this thread made before, in memory the layer feeds
+    // to the card. (Texture events take textures alone.)
+    if known::on() && handle != 0 && !resource.is_null() && !desc.is_null()
+        // SAFETY: the title's descriptions.
+        && let Some(view) = unsafe { known::find(resource, desc) }
+        && let Some(carried) = view.carried()
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        write_words(handle, view.words[0], view.words[1], Some(carried));
+        // (As in [`placed_record`].)
+        remake(handle, host::By::Write);
+        return;
+    }
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).

@@ -2813,6 +2813,19 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     })
 }
 
+/// As [`carry`] for a view of a buffer at `address`, `width` bytes long, that
+/// reads `(from, bytes)` of it as bytes (`super::host::bytes_read`), with the
+/// record words `words` of a placed view: the words that name them in the fed
+/// heap; `None` where they are not in it, or in a piece.
+pub(crate) fn carry_fed(address: u64, width: u64, read: (u64, u64), [i, generation]: [u32; 2]) -> Option<[u32; 5]> {
+    if crate::pieces::holds(address, 1) {
+        return None;
+    }
+    let (at, len) = super::host::fed_read(address, width, read)?;
+    ways::add(Way::Bytes);
+    Some(bytes_words(&Record { i, generation, carried: [0; 5] }, at, len))
+}
+
 /// A thread's own: the staging slots it took and has not used, its set of
 /// views of per-frame memory, and the views it made at a bind in that set.
 struct Mine {
