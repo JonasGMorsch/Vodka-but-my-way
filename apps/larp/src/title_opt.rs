@@ -33,6 +33,7 @@ fn recomp_owns(_rva: usize) -> bool {
 
 mod filters;
 mod job_wait;
+mod lookups;
 mod occluders;
 mod priority_scan;
 mod queue_put;

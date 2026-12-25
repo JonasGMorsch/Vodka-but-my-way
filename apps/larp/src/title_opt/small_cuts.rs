@@ -47,6 +47,8 @@
 //!   sixteen places' marks at once, and on to the next with that number.
 //! - `0x8000` `4de9760`, triangles that hide things: which face away, for
 //!   eight at once (see `occluders`).
+//! - `0x40000` `47dc0`, `0x80000` `54c03e0`, `0x100000` `55ae100`: a key's
+//!   place in a table, spheres near a point, a table emptied (see `lookups`).
 //!
 //! Found by processor counters on the fast drive (12/23): these are where
 //! the title's own threads wait most for memory. What each saves in the
@@ -73,6 +75,9 @@ const WALK: u32 = 0x4000;
 const OCCLUDERS: u32 = 0x8000;
 const FILTERS: u32 = 0x1_0000;
 const FIND: u32 = 0x2_0000;
+const PLACE: u32 = 0x4_0000;
+const NEAR: u32 = 0x8_0000;
+const EMPTY: u32 = 0x10_0000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_AS_WAS: AtomicUsize = AtomicUsize::new(0);
@@ -828,7 +833,7 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 19] {
+fn sites() -> [Site; 22] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
@@ -891,6 +896,18 @@ fn sites() -> [Site; 19] {
         s(FILTERS, "filter once", 0x4dcd7d0,
             &[0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xb8, 0x05, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00],
             New::Instead(super::filters::once as *const () as usize)),
+        // push rsi; cmp [rcx + 0x1c], 0; je; cmp edx, -1; je
+        s(PLACE, "place of a key", 0x47dc0,
+            &[0x56, 0x83, 0x79, 0x1c, 0x00, 0x74, 0x6a, 0x83, 0xfa, 0xff, 0x0f, 0x84, 0x84, 0x00, 0x00, 0x00],
+            New::Instead(super::lookups::place as *const () as usize)),
+        // push rsi; push rdi; sub rsp, 0x48; vmovaps [rsp + 0x30], xmm9; vmovaps [rsp + 0x20], xmm8
+        s(NEAR, "spheres near", 0x54c03e0,
+            &[0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30, 0xc5, 0x78, 0x29, 0x44, 0x24, 0x20],
+            New::Instead(super::lookups::near as *const () as usize)),
+        // push rsi; mov rax, [rcx + 0xf0010]; mov edx, [rax + 8]; test rdx, rdx
+        s(EMPTY, "table emptied", 0x55ae100,
+            &[0x56, 0x48, 0x8b, 0x81, 0x10, 0x00, 0x0f, 0x00, 0x8b, 0x50, 0x08, 0x48, 0x85, 0xd2],
+            New::Instead(super::lookups::empty as *const () as usize)),
         // mov eax, r14d; cmp esi, r14d; je; inc esi
         s(WALK, "table walk", 0x2363235, &[0x44, 0x89, 0xf0, 0x44, 0x39, 0xf6, 0x74, 0x2f, 0xff, 0xc6],
             New::Loop(&raw const larp_cut_walk, &raw const larp_cut_walk_end, 0x236326c)),
@@ -949,7 +966,7 @@ unsafe fn put(base: usize, site: &Site) -> Result<(), larp_loader::DetourError> 
 }
 
 pub(super) fn install(base: usize, info: &larp_pe::ImageInfo, wanted: u32) {
-    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS | TRIANGLES | SKIN | TWICE | WALK | OCCLUDERS) };
+    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS | TRIANGLES | SKIN | TWICE | WALK | OCCLUDERS | NEAR | EMPTY) };
     let sites: Vec<Site> = sites().into_iter().filter(|s| wanted & s.bit != 0).collect();
     let mut spans: Vec<_> = sites.iter().map(|s| (s.rva as u64, (s.rva + s.old.len()) as u64, None)).collect();
     if let Err(e) = verify_image_spans(base, info, &mut spans) {
@@ -1332,6 +1349,235 @@ larp_test_walk:
                     }
                 }
                 println!("one point in {count} triangles: {:.0} -> {:.0} ns a point", best[0], best[1]);
+            }
+        }
+    }
+
+    /// The bytes the sites are found by, in the image itself.
+    #[test]
+    fn every_site_is_there() {
+        let Some(base) = image() else { return };
+        for site in sites() {
+            // SAFETY: inside the mapped image.
+            let there = unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, site.old.len()) };
+            assert_eq!(there, site.old, "{}", site.name);
+        }
+    }
+
+    #[test]
+    fn places_of_keys_are_the_same() {
+        use super::super::lookups::{Place, place};
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with tables made for it.
+        let theirs: Place = unsafe { std::mem::transmute(base + 0x47dc0) };
+        let mut rng = Rng(0x9_1ace);
+        let mut found = 0u32;
+        for round in 0..300_000 {
+            let mut of = [0u64; 16];
+            let size = [0u32, 1, 2, 8, 64, 256][rng.below(6) as usize];
+            let mut pairs = vec![[u32::MAX, 0xdead_beef]; size.max(1) as usize];
+            let mut keys = vec![0, 1, u32::MAX, 0xffff];
+            for _ in 0..rng.below(u64::from(size).max(1)) {
+                let key = [rng.below(300) as u32, rng.next() as u32][rng.below(2) as usize];
+                let mut at = key as usize & (size.max(1) as usize - 1);
+                while pairs[at][0] != u32::MAX && pairs[at][0] != key {
+                    at = (at + 1) & (pairs.len() - 1);
+                }
+                pairs[at] = [key, rng.next() as u32];
+                keys.push(key);
+            }
+            // (The title goes round for ever in a table without a free place.)
+            if size != 0 && pairs.iter().all(|p| p[0] != u32::MAX) {
+                pairs[0][0] = u32::MAX;
+            }
+            let mut item = [0u32; 8];
+            item[7] = [0, 1, 77, u32::MAX][rng.below(4) as usize];
+            keys.push(77);
+            of[3] = u64::from(size) | u64::from(rng.below(3) != 0) << 32;
+            of[4] = pairs.as_ptr() as u64;
+            of[5] = item.as_ptr() as u64;
+            of[13] = [0u64, 1, 2, 300, 0xffff][rng.below(5) as usize] << 32;
+            for _ in 0..4 {
+                let key = match rng.below(3) {
+                    0 => rng.below(320) as u32,
+                    _ => keys[rng.below(keys.len() as u64) as usize],
+                };
+                let [a, b] = [theirs, place as Place].map(|f| {
+                    let mut to = 0x5555_5555u32;
+                    // SAFETY: as above.
+                    let is = unsafe { f(of.as_ptr().cast(), key, &mut to) } & 0xff;
+                    (is, to)
+                });
+                assert_eq!(a, b, "key {key:#x}, size {size}, round {round}");
+                found += a.0;
+            }
+        }
+        assert!(found > 200_000, "{found}");
+    }
+
+    #[test]
+    fn the_same_spheres_are_near() {
+        use super::super::lookups::{Near, near};
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with spheres made for it.
+        let theirs: Near = unsafe { std::mem::transmute(base + 0x54c03e0) };
+        #[repr(align(32))]
+        struct Lanes([f32; 256]);
+        let mut rng = Rng(0x5_9e4e);
+        let mut found = 0u32;
+        for round in 0..100_000 {
+            let wide = [0.02f32, 0.3, 1.0, 3.0][rng.below(4) as usize];
+            let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, f32::MAX, 0.0];
+            let mut lanes = |scale: f32, off: f32| {
+                let mut v = Lanes(std::array::from_fn(|_| ((rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale + off));
+                if round % 3 == 0 {
+                    for _ in 0..4 {
+                        v.0[rng.below(256) as usize] = odd[rng.below(6) as usize];
+                    }
+                }
+                v
+            };
+            let (x, y, z, radii) = (lanes(1.0, 0.0), lanes(1.0, 0.0), lanes(1.0, 0.0), lanes(wide, 0.0));
+            let there = rng.below(257);
+            let spheres = [there, x.0.as_ptr() as u64, y.0.as_ptr() as u64, z.0.as_ptr() as u64, radii.0.as_ptr() as u64];
+            let point: [f32; 3] = std::array::from_fn(|_| rng.below(100) as f32 / 50.0 - 1.0);
+            let (first, end, had) = (rng.below(33) as u32, rng.below(33) as u32, rng.below(5) as u32);
+            let [a, b] = [theirs, near as Near].map(|f| {
+                let (mut n, mut d) = (vec![9u32; 280], vec![9f32; 280]);
+                // SAFETY: as above; room for eight behind the last.
+                let count = unsafe { f(n.as_mut_ptr(), d.as_mut_ptr(), had, spheres.as_ptr().cast(), first, end, &point) };
+                n.truncate(count as usize);
+                (count, n, d[..count as usize].iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+            });
+            assert_eq!(a, b, "round {round}: {first}..{end} of {there}");
+            found += a.0;
+        }
+        assert!(found > 100_000, "{found}");
+    }
+
+    #[test]
+    fn a_table_is_emptied_the_same() {
+        use super::super::lookups::{Empty, empty};
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with a table made for it.
+        let theirs: Empty = unsafe { std::mem::transmute(base + 0x55ae100) };
+        let mut rng = Rng(0xe_3911);
+        let mut owner = vec![0u64; 0xf0020 / 8];
+        for round in 0..30_000 {
+            let chains = rng.below(100) as usize;
+            let count = rng.below(60) as usize;
+            // Which chain each node is in; the count is sometimes not theirs.
+            let of: Vec<usize> = (0..count).map(|_| rng.below(chains.max(1) as u64) as usize).collect();
+            let said = if rng.below(4) == 0 { rng.below(70) as u32 } else if chains == 0 { 0 } else { count as u32 };
+            let mut nodes = vec![[0u64; 6]; count];
+            let mut heads = vec![0u64; chains.max(1)];
+            let mut results = Vec::new();
+            for f in [theirs, empty as Empty] {
+                heads.fill(0);
+                nodes.fill([0x77; 6]);
+                for i in 0..if chains == 0 { 0 } else { count } {
+                    nodes[i][4] = heads[of[i]];
+                    heads[of[i]] = &raw const nodes[i] as u64;
+                }
+                let mut table = [0u64; 8];
+                table[0] = heads.as_ptr() as u64;
+                table[1] = chains as u64;
+                table[2] = u64::from(said);
+                table[5] = 0x1234;
+                owner[0xf0010 / 8] = table.as_mut_ptr() as u64;
+                owner[0xf0018 / 8] = 0xaaaa_aaaa_bbbb_bbbb;
+                // SAFETY: as above.
+                let back = unsafe { f(owner.as_mut_ptr().cast()) } as u64;
+                assert_eq!(back, table.as_ptr() as u64);
+                results.push((table[1..].to_vec(), heads.clone(), nodes.clone(), owner[0xf0018 / 8]));
+            }
+            assert!(results[0] == results[1], "round {round}: {chains} chains, {count} nodes, {said} said");
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn lookups_cost() {
+        use super::super::lookups::{Empty, Near, Place, empty, near, place};
+        let Some(base) = image() else { return };
+        let mut rng = Rng(0xc057);
+        let best = |mut run: Box<dyn FnMut(usize) + '_>, calls: f64| {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..300 {
+                for (i, best) in best.iter_mut().enumerate() {
+                    let t = std::time::Instant::now();
+                    run(i);
+                    *best = best.min(t.elapsed().as_nanos() as f64 / calls);
+                }
+            }
+            best
+        };
+        // SAFETY: the title's leaf functions, with what is made for them here.
+        unsafe {
+            let of: [Place; 2] = [std::mem::transmute::<usize, Place>(base + 0x47dc0), place];
+            for size in [256u32, 1 << 20] {
+                let mut pairs = vec![[u32::MAX, 0]; size as usize];
+                let keys: Vec<u32> = (0..size / 2).map(|i| {
+                    let key = rng.next() as u32 >> 1;
+                    let mut at = (key & (size - 1)) as usize;
+                    while pairs[at][0] != u32::MAX {
+                        at = (at + 1) & (size as usize - 1);
+                    }
+                    pairs[at] = [key, i];
+                    key
+                }).collect();
+                let asked: Vec<u32> = (0..4096).map(|_| if rng.below(4) == 0 { rng.next() as u32 | 1 << 31 } else { keys[rng.below(keys.len() as u64) as usize] }).collect();
+                let mut index = [0u64; 16];
+                index[3] = u64::from(size) | 1 << 32;
+                index[4] = pairs.as_ptr() as u64;
+                let b = best(Box::new(|i| for &key in &asked {
+                    let mut to = 0;
+                    std::hint::black_box((of[i](index.as_ptr().cast(), key, &mut to), to));
+                }), 4096.0);
+                eprintln!("a key in {size}: {:.1} -> {:.1} ns", b[0], b[1]);
+            }
+            let of: [Near; 2] = [std::mem::transmute::<usize, Near>(base + 0x54c03e0), near];
+            #[repr(align(32))]
+            struct Lanes([f32; 4096]);
+            for wide in [0.0f32, 0.05, 0.3, 1.0, 3.0] {
+                let mut lanes = |scale: f32| Lanes(std::array::from_fn(|_| ((rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale));
+                let (x, y, z, mut radii) = (lanes(1.0), lanes(1.0), lanes(1.0), lanes(wide));
+                radii.0.iter_mut().for_each(|r| *r = r.abs());
+                let spheres = [4096, x.0.as_ptr() as u64, y.0.as_ptr() as u64, z.0.as_ptr() as u64, radii.0.as_ptr() as u64];
+                let (mut n, mut d) = (vec![0u32; 4200], vec![0f32; 4200]);
+                let hits = near(n.as_mut_ptr(), d.as_mut_ptr(), 0, spheres.as_ptr().cast(), 0, 512, &[0.1, 0.2, 0.3]);
+                for step in [1u32, 4, 512] {
+                    let b = best(Box::new(|i| {
+                        let mut count = 0;
+                        for first in (0..512).step_by(step as usize) {
+                            count = of[i](n.as_mut_ptr(), d.as_mut_ptr(), count, spheres.as_ptr().cast(), first, first + step, &[0.1, 0.2, 0.3]);
+                        }
+                        std::hint::black_box(count);
+                    }), 512.0);
+                    eprintln!("spheres, {:.1}% near, {step} at a time: {:.2} -> {:.2} ns for eight", f64::from(hits) / 40.96, b[0], b[1]);
+                }
+            }
+            let of: [Empty; 2] = [std::mem::transmute::<usize, Empty>(base + 0x55ae100), empty];
+            let mut owner = vec![0u64; 0xf0020 / 8];
+            for (chains, count) in [(1024usize, 20usize), (1024, 300), (8192, 300)] {
+                let mut heads = vec![0u64; chains];
+                let mut nodes = vec![[0u64; 6]; count];
+                let at: Vec<usize> = (0..count).map(|_| rng.below(chains as u64) as usize).collect();
+                let mut spent = [f64::MAX; 2];
+                for _ in 0..300 {
+                    for i in 0..2 {
+                        for (n, &c) in at.iter().enumerate() {
+                            nodes[n][4] = heads[c];
+                            heads[c] = &raw const nodes[n] as u64;
+                        }
+                        let mut table = [heads.as_ptr() as u64, chains as u64, count as u64, 0, 0, 0, 0, 0];
+                        owner[0xf0010 / 8] = table.as_mut_ptr() as u64;
+                        let t = std::time::Instant::now();
+                        of[i](owner.as_mut_ptr().cast());
+                        spent[i] = spent[i].min(t.elapsed().as_nanos() as f64);
+                    }
+                }
+                eprintln!("{count} in {chains} chains emptied: {:.0} -> {:.0} ns", spent[0], spent[1]);
             }
         }
     }
