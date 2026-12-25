@@ -7,7 +7,7 @@
 //! switches and a system call by who let the lock go. A sleeper also sends
 //! the next ones to sleep.
 //!
-//! `LARP_LOCK_SPIN_US=<us>` (0, as std, by default; 200 at most) is how long
+//! `LARP_LOCK_SPIN_US=<us>` (30 by default; 0 as std, 200 at most) is how long
 //! a lock held by another is looked for. A free lock costs what it did. The
 //! guards are std's, so its `Condvar` takes them.
 
@@ -22,7 +22,7 @@ static SPIN_US: AtomicU32 = AtomicU32::new(u32::MAX);
 pub fn spin() -> Duration {
     let us = match SPIN_US.load(Ordering::Relaxed) {
         u32::MAX => {
-            let us = std::env::var("LARP_LOCK_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u32).min(200);
+            let us = std::env::var("LARP_LOCK_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30u32).min(200);
             SPIN_US.store(us, Ordering::Relaxed);
             us
         }

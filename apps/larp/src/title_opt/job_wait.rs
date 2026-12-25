@@ -10,6 +10,10 @@
 //! - `LARP_JOB_LOOK_US=<us>` (0, off, by default; 1000 at most): one worker a
 //!   queue goes on looking this long before it calls itself idle. The title
 //!   counts it among those not idle, so a job it can take wakes nobody.
+//!   It looks at its own queue only. A worker with none of its own takes a
+//!   job of the queue behind it (`+0x30`) as well; looking there too kept
+//!   workers in long jobs of that queue while their own, held for running,
+//!   were woken for nothing: a frame of 140 to 170 ms in each of three drives.
 //! - `LARP_JOB_SHARE=<weight>` (16, the title's, by default; 1, 2, 4, 8):
 //!   the outstanding weight that asks for one worker more.
 
@@ -87,19 +91,11 @@ unsafe fn look(seats: &'static [Seat], queue: *mut u8, pop: Pop, most: Duration)
         for _ in 0..16 {
             std::hint::spin_loop();
         }
-        // SAFETY: the queue lives as long as its workers; the queue it falls
-        // back to (0x30) and the word that is 0 when they are to end (0x20)
-        // are the worker's own reads.
+        // SAFETY: the queue lives as long as its workers; the word that is 0
+        // when they are to end (0x20) is the worker's own read.
         unsafe {
             if holds(queue) {
                 let job = pop(queue);
-                if job != 0 {
-                    break job;
-                }
-            }
-            let other = AtomicPtr::<u8>::from_ptr(queue.add(0x30).cast()).load(Ordering::Relaxed);
-            if holds(other) {
-                let job = pop(other);
                 if job != 0 {
                     break job;
                 }
@@ -226,11 +222,12 @@ mod tests {
     }
 
     #[test]
-    fn jobs_of_the_queue_and_of_the_one_behind_it_are_each_taken_once() {
+    fn each_job_is_taken_once_and_the_queue_behind_is_left_to_the_title() {
         let (mut q, mut other) = (Queue::new(), Queue::new());
         q.body[6] = other.at() as u64;
+        other.write().fetch_add(1, Ordering::SeqCst);
         let (at, sum) = (q.at(), AtomicUsize::new(0));
-        let (a, b) = (q.write(), other.write());
+        let a = q.write();
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
@@ -242,12 +239,13 @@ mod tests {
                 });
             }
             for i in 0..4000 {
-                if i % 2 == 0 { a } else { b }.fetch_add(1, Ordering::SeqCst);
+                a.fetch_add(1, Ordering::SeqCst);
                 if i % 64 == 0 {
                     std::thread::yield_now();
                 }
             }
         });
         assert_eq!(sum.load(Ordering::SeqCst), 4000);
+        assert_eq!((other.ring[0], other.ring[1]), (1, 0));
     }
 }
