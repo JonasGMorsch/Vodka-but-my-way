@@ -1602,6 +1602,18 @@ impl GlobalTableGate {
         if larp_gpu::list::global_tables_apart() {
             return self.bind_apart(index, std::time::Duration::from_millis(20), written, drain, bind);
         }
+        self.bind_one(index, written, drain, bind)
+    }
+
+    /// [`GlobalTableGate::bind`] with one outer rewrite at a time, whatever
+    /// its block (`LARP_GLOBAL_TABLES_APART=0`).
+    fn bind_one<D, R>(
+        &self,
+        index: usize,
+        written: impl Fn() -> bool,
+        drain: impl FnOnce() -> D,
+        bind: impl FnOnce() -> R,
+    ) -> R {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let stripe = index % self.blocks.len();
         let epoch = &self.blocks[stripe].0;
@@ -1717,7 +1729,7 @@ mod global_table_tests {
                     payload.store(0, Ordering::Relaxed);
                 }
                 barrier.wait();
-                let seen = gate.bind(
+                let seen = gate.bind_one(
                     61,
                     || written.load(Ordering::Relaxed),
                     || drains.fetch_add(1, Ordering::Relaxed),
@@ -1824,14 +1836,14 @@ mod global_table_tests {
     fn nested_rewrite_covers_both_stripes_and_leaves_other_blocks_available() {
         let gate = GlobalTableGate::new();
         let never_drain = || panic!("unexpected second drain");
-        gate.bind(1, || false, || (), || {
-            gate.bind(2, || false, never_drain, || {
+        gate.bind_one(1, || false, || (), || {
+            gate.bind_one(2, || false, never_drain, || {
                 // Both outer rewrites hold their stripe's odd epoch.
                 assert_eq!(gate.blocks[1].0.load(Ordering::Acquire) & 1, 1);
                 assert_eq!(gate.blocks[2].0.load(Ordering::Acquire) & 1, 1);
-                gate.bind(1, || panic!("already held"), never_drain, || ());
+                gate.bind_one(1, || panic!("already held"), never_drain, || ());
                 std::thread::scope(|scope| {
-                    scope.spawn(|| gate.bind(3, || true, never_drain, || {
+                    scope.spawn(|| gate.bind_one(3, || true, never_drain, || {
                         // Another block binds without the writer; only the
                         // outer rewrite holds it.
                         assert!(gate.writer.try_lock().is_err());
@@ -1848,7 +1860,7 @@ mod global_table_tests {
     fn losing_binder_rechecks_and_runs_address_only_bind_outside_writer() {
         let gate = GlobalTableGate::new();
         let probes = AtomicUsize::new(0);
-        gate.bind(
+        gate.bind_one(
             5,
             || probes.fetch_add(1, Ordering::Relaxed) != 0,
             || panic!("completed block drained twice"),
