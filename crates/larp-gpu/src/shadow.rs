@@ -2750,6 +2750,11 @@ impl Shadow {
         self.owned
     }
 
+    /// The buffer object the copy is of.
+    pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
     pub(crate) fn has_uploaded(&self) -> bool {
         self.uploaded.is_some()
     }

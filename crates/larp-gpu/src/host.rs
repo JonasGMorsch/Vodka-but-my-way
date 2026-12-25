@@ -10082,6 +10082,38 @@ pub(crate) fn capture_completed(queue: usize) -> u64 {
 
 type AfterSignal = Box<dyn FnOnce(QueueFence) + Send>;
 
+/// Host copies whose card buffer is the layer's, held by a list as one
+/// object ([`HostList::hold_set`]): those a pass over a heap's buffer views
+/// finds the same from frame to frame (`crate::draw`, `LARP_HEAP_HELD_SET`).
+/// One by one each was counted up, put into the list's map, named into its
+/// submission's set and counted down at the reset, thousands a frame. The
+/// idea is LarpCity's (`LARP_H3_HELD_SET`).
+pub(crate) struct HeldCopies {
+    /// Alive while a list holds the set.
+    _copies: Box<[std::sync::Arc<crate::shadow::Shadow>]>,
+    /// Their addresses. A [`Touch`] keeps this alone, and no copy with it.
+    names: std::sync::Arc<FastSet<usize>>,
+    /// The buffer objects they are of, each once.
+    objects: Box<[std::sync::Arc<crate::bufobj::Object>]>,
+}
+
+impl HeldCopies {
+    /// None of `copies` is the fed heap's: a submission takes the ranges its
+    /// lists wrote from each of those it holds ([`Touch::of`]).
+    pub(crate) fn new(copies: Vec<std::sync::Arc<crate::shadow::Shadow>>) -> std::sync::Arc<Self> {
+        debug_assert!(copies.iter().all(|c| !c.fed()));
+        let mut seen = FastSet::default();
+        let objects = copies.iter().filter_map(|c| c.object())
+            .filter(|o| seen.insert(std::sync::Arc::as_ptr(o) as usize)).cloned().collect();
+        let names = copies.iter().map(|c| std::sync::Arc::as_ptr(c) as usize).collect();
+        std::sync::Arc::new(Self { _copies: copies.into(), names: std::sync::Arc::new(names), objects })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -10108,6 +10140,8 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// More of them, held together ([`HostList::hold_set`]).
+    held_sets: Vec<std::sync::Arc<HeldCopies>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -10291,6 +10325,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            held_sets,
             held,
             refreshed,
             textures,
@@ -10318,6 +10353,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        held_sets.clear();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -10999,7 +11035,7 @@ fn card_flights(flights: &[(u64, Option<&Touch>)], waited: u64) -> Option<(u64, 
     let mut named = FastSet::default();
     for (_, touch) in flights.iter().filter(|f| f.0 > waited) {
         let Some(t) = touch else { return Some((latest, None)) };
-        named.extend(t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied());
+        named.extend(t.held.iter().chain(t.held_sets.iter().flat_map(|set| set.iter())).chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied());
     }
     Some((latest, Some(named)))
 }
@@ -11117,6 +11153,8 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// More copies held, by the sets they came in ([`HeldCopies`]).
+    held_sets: Vec<std::sync::Arc<FastSet<usize>>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies read by [`fill_late`] in the preludes.
@@ -11170,6 +11208,11 @@ impl Touch {
                                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
                             }
                             _ => {}
+                        }
+                    }
+                    for set in &deferred.held_sets {
+                        if !t.held_sets.iter().any(|s| Arc::ptr_eq(s, &set.names)) {
+                            t.held_sets.push(set.names.clone());
                         }
                     }
                     for (&key, shadow) in &deferred.copies_held {
@@ -11229,6 +11272,7 @@ impl Touch {
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.held_sets.iter().any(|set| set.contains(&shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
@@ -11313,7 +11357,14 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    // The same set in both, as from frame to frame, answers at once.
+    let holds = |x: &Touch, y: &Touch| {
+        x.held.iter().any(|k| y.names(*k))
+            || x.held_sets.iter().any(|set| {
+                y.held_sets.iter().any(|s| std::sync::Arc::ptr_eq(s, set) && !s.is_empty()) || set.iter().any(|k| y.names(*k))
+            })
+    };
+    s.held = holds(a, b) || holds(b, a);
     s
 }
 
@@ -18533,6 +18584,13 @@ impl Host {
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
         }
+        // What the lists' shaders and copies write in the fed heap is not
+        // what the title last sent there. After the drain: what was held
+        // against the marks before it goes up ahead of these writes, what is
+        // compared later behind them.
+        for list in runs.iter().filter(|list| list.has_dirty(DIRTY_GPU_WRITES)) {
+            crate::heapfeed::card_wrote(&list.deferred().gpu_writes);
+        }
         if let Some(laps) = &mut laps {
             laps.mark(hitch_detail::SendPart::Buffers);
         }
@@ -20633,6 +20691,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_sets.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -21564,6 +21623,24 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// Holds every copy of `set` until the list is reset, as [`Self::hold_copy`]
+    /// does one, and notes the use of those of their buffer objects that a
+    /// write lock is open on now, as a use of each copy does.
+    pub(crate) fn hold_set(&self, set: &std::sync::Arc<HeldCopies>) {
+        if set.len() == 0 {
+            return;
+        }
+        {
+            let mut deferred = self.deferred();
+            if !deferred.held_sets.iter().any(|held| std::sync::Arc::ptr_eq(held, set)) {
+                deferred.held_sets.push(set.clone());
+            }
+        }
+        for object in set.objects.iter().filter(|o| o.lock_open()) {
+            self.note_open_use(object);
+        }
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -27674,6 +27751,29 @@ mod lazy_touch_and_submit_tests {
                 let expected = b.iter().any(|&(from, to)| touches(a, from, to));
                 assert_eq!(ranges_meet(a, b), expected, "{a:?} vs {b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn copies_held_as_a_set_are_named_as_those_held_alone() {
+        let set = |keys: &[usize]| std::sync::Arc::new(keys.iter().copied().collect::<FastSet<usize>>());
+        let of = |alone: &[usize], sets: &[&std::sync::Arc<FastSet<usize>>]| Touch {
+            held: alone.iter().copied().collect(),
+            held_sets: sets.iter().map(|&s| s.clone()).collect(),
+            ..Touch::default()
+        };
+        let (one, two, none) = (set(&[1, 2]), set(&[2, 3]), set(&[]));
+        let t = of(&[9], &[&one, &two]);
+        assert_eq!([1, 2, 3, 4, 9].map(|k| t.names(k)), [true, true, true, false, true]);
+        for (a, b, held) in [
+            (of(&[], &[&one]), of(&[], &[&one]), true),
+            (of(&[], &[&one]), of(&[], &[&two]), true),
+            (of(&[3], &[]), of(&[], &[&two]), true),
+            (of(&[3], &[&one]), of(&[4], &[]), false),
+            (of(&[], &[&none]), of(&[], &[&none]), false),
+        ] {
+            assert_eq!(meet(&a, &b).held, held);
+            assert_eq!(meet(&b, &a).held, held);
         }
     }
 

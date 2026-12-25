@@ -6579,6 +6579,9 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// The copies a pass only has its list hold ([`Picks::pass_copies`]),
+    /// until a copy comes or goes. What the views read of them does not matter.
+    held_set: Option<std::sync::Arc<crate::host::HeldCopies>>,
 }
 
 impl<T> Default for Picks<T> {
@@ -6598,6 +6601,7 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: None,
+            held_set: None,
         }
     }
 }
@@ -6867,7 +6871,7 @@ fn look_ahead(host: &crate::descriptor::host::HostHeap, stamp: u64) -> bool {
                     };
                     catch_up(picks, heap, host);
                     // Built here, not by the part that closes first.
-                    picks.published_spans();
+                    picks.pass_copies(heap_held_set());
                     drop(kept);
                     HEAP_AHEAD[0].fetch_add(1, Ordering::Relaxed);
                     HEAP_AHEAD[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -7007,6 +7011,7 @@ impl<T> Picks<T> {
                 if span.from.is_empty() {
                     self.spans.remove(&key);
                     self.published = None;
+                    self.held_set = None;
                 } else {
                     if from_removed && *from == span.min_from {
                         span.min_from = *span.from.keys().next().unwrap();
@@ -7056,6 +7061,7 @@ impl<T> Picks<T> {
                     Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
                 );
                 self.published = None;
+                self.held_set = None;
             }
             self.views += 1;
         }
@@ -7127,6 +7133,37 @@ impl<T> Picks<T> {
             (Some(a), Some(b)) if (a.1, a.2) != (b.1, b.2) => Some(4),
             _ => None,
         }
+    }
+}
+
+/// `LARP_HEAP_HELD_SET` (on unless `0`): the heap pass's copies that have
+/// nothing to bring up to date go to its list as one object, kept from pass
+/// to pass ([`crate::host::HeldCopies`]). A diagnostics build has uses to note
+/// of each.
+fn heap_held_set() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| !std::env::var("LARP_HEAP_HELD_SET").is_ok_and(|v| v.trim() == "0"))
+}
+
+type PassSpans = std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>;
+
+impl Picks {
+    /// What a pass goes through one by one, and what its list holds as a set.
+    fn pass_copies(&mut self, as_set: bool) -> (PassSpans, Option<std::sync::Arc<crate::host::HeldCopies>>) {
+        if !as_set {
+            return (self.published_spans(), None);
+        }
+        // (Both are the copy's for its life.)
+        let in_set = |s: &crate::shadow::Shadow| s.only_held() && !s.fed();
+        let spans = &self.spans;
+        let one_by_one = self.published.get_or_insert_with(|| {
+            spans.values().filter(|s| !in_set(&s.shadow)).map(|s| (s.shadow.clone(), s.min_from, s.max_to)).collect()
+        });
+        let set = self.held_set.get_or_insert_with(|| {
+            crate::host::HeldCopies::new(spans.values().map(|s| &s.shadow).filter(|s| in_set(s)).cloned().collect())
+        });
+        (one_by_one.clone(), Some(set.clone()))
     }
 }
 
@@ -10755,8 +10792,11 @@ impl State {
         let looked = catch_up(picks, heap, host);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans = picks.published_spans();
+        let (spans, held) = picks.pass_copies(heap_held_set());
         drop(kept);
+        if let Some(set) = &held {
+            list.hold_set(set);
+        }
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
         // memory, which must be refreshed every frame so streamed geometry is
@@ -10786,7 +10826,8 @@ impl State {
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(looked as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let copies = spans.len() + held.as_ref().map_or(0, |set| set.len());
+        HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -10798,7 +10839,7 @@ impl State {
             tracing::debug!(
                 slots = looked,
                 views,
-                copies = spans.len(),
+                copies,
                 mb = bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"

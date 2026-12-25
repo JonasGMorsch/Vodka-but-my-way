@@ -1468,8 +1468,23 @@ fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge
 // ranges a frame do not all contend on one global lock, and copies happen
 // outside the shard lock.
 // ---------------------------------------------------------------------------
-const SHARDS_MADE: usize = 8;
+const SHARDS_MADE: usize = 32;
 
+/// `LARP_FEED_SHARDS` (32, as many as there are): how many of the shards the
+/// threads are spread over. With 8 some 30 threads of the title shared them,
+/// and three quarters of an announcement's time went to their locks, whose
+/// memory went from core to core.
+fn shards_used() -> usize {
+    static USED: OnceLock<usize> = OnceLock::new();
+    *USED.get_or_init(|| shards_asked(std::env::var("LARP_FEED_SHARDS").ok().as_deref()))
+}
+
+fn shards_asked(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=SHARDS_MADE).contains(n)).unwrap_or(SHARDS_MADE)
+}
+
+// (On lines of its own: the locks lie in one array.)
+#[repr(align(128))]
 struct Shard {
     staging: Staging,
     queued: Vec<Queued>,
@@ -2161,13 +2176,18 @@ fn shards() -> &'static Shards {
     const { assert!(SHARDS_MADE > 0 && SHARDS_MADE <= MAX_SHARDS); }
     static SHARDS: OnceLock<Shards> = OnceLock::new();
     SHARDS.get_or_init(|| {
-        tracing::info!(shards = SHARDS_MADE, "the fed graphics heap: announcements through shards of their own");
+        tracing::info!(shards = shards_used(), "the fed graphics heap: announcements through shards of their own");
         std::array::from_fn(|_| Mutex::new(Shard::new()))
     })
 }
 
-/// This thread's shard, and its index.
-fn my_shard(shards: &'static Shards) -> (usize, &'static Mutex<Shard>) {
+/// The shards that also take what is not `small`, straight into upload memory:
+/// each of these keeps 16 MB of it a submission in the air.
+const SHARDS_LARGE: usize = 8;
+
+/// This thread's shard, and its index. (Its small and its large announcements
+/// may go to two: copies go by their numbers, whichever shard has them.)
+fn my_shard(shards: &'static Shards, small: bool) -> (usize, &'static Mutex<Shard>) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -2178,7 +2198,7 @@ fn my_shard(shards: &'static Shards) -> (usize, &'static Mutex<Shard>) {
         }
         m.get()
     });
-    let i = i % shards.len();
+    let i = i % if small { shards_used() } else { shards_used().min(SHARDS_LARGE) };
     (i, &shards[i])
 }
 
@@ -2295,8 +2315,8 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     if from >= to {
         return true;
     }
-    let (index, shard) = my_shard(shards);
     let limit = if coalesce_on() { scratch_limit(heap_scatter_enabled()) } else { 0 };
+    let (index, shard) = my_shard(shards, to - from <= limit);
     if in_place {
         count_refused(written_in_place(shard, index, start, (from, to), event, limit));
         return true;
@@ -3002,6 +3022,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         return written_all(address, end, event);
     }
     unchanged::announced((address, end), published_range(&RANGE), event == Event::WriteBack, |a, b| written_all(a, b, event));
+}
+
+/// The card itself writes `ranges` of title memory in a submission whose
+/// uploads are taken ([`unchanged`]).
+pub(crate) fn card_wrote(ranges: &[(usize, usize)]) {
+    if unchanged::on() {
+        unchanged::card_wrote(ranges, published_range(&RANGE));
+    }
 }
 
 /// [`written`], for bytes that go up whatever the card holds.
@@ -6386,7 +6414,7 @@ mod tests {
                 for t in 0..THREADS {
                     let title = &title;
                     s.spawn(move || {
-                        let (index, shard) = my_shard(shards());
+                        let (index, shard) = my_shard(shards(), true);
                         for i in 0..24 {
                             let from = (t * 7919 + i * 104_729 + number as usize * 15_485_863) % (HEAP / 8 - 1);
                             let most = [1, 64, 512, 513, 9_000, 70_000][i % 6];
