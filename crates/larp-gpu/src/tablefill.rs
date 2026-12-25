@@ -33,6 +33,7 @@ use larp_core::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "replay")]
 pub mod replay;
+pub(crate) mod repeats;
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,6 +100,9 @@ pub fn filled(table: u64, layout: u64) {
         0
     };
     NOTE.set((table, layout, count));
+    if layout != 0 && repeats::on() {
+        repeats::filled(table, layout);
+    }
 }
 
 /// The layout of the calling thread's last fill, if it filled the table at
