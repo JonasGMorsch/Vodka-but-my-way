@@ -790,6 +790,27 @@ pub(crate) enum N {
     StagesMissedCompute,
     StagesEpochMissed,
     StagesIneligibleUav,
+    /// The same of draws' stages: found for the tables set, found by what is
+    /// in them, missed, of the missed those kept for these tables from before
+    /// an epoch moved, not taken at all; resolved but not kept, as an
+    /// argument was not steady or something moved meanwhile.
+    DrawStagesFound,
+    DrawStagesContent,
+    DrawStagesMissed,
+    DrawStagesEpochMissed,
+    DrawStagesIneligible,
+    StagesNotKept,
+    /// The cache emptied, by each part of its epoch that had moved (several
+    /// may at once).
+    EmptiedByList,
+    EmptiedByRefresh,
+    EmptiedBySeq,
+    EmptiedByMoved,
+    EmptiedByPublished,
+    EmptiedByTextures,
+    EmptiedByObjects,
+    EmptiedByLive,
+    EmptiedByHeap,
     ClampPsoResets,
     ClampHoistHits,
     IndirectSameEpoch,
@@ -891,7 +912,7 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}{}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}{}{}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -919,6 +940,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         bind_text(v),
+        kept_stages_text(v),
         driver_text(v),
         carry_check_text(v),
     )
@@ -961,6 +983,33 @@ fn bind_text(v: &[f64; COUNTS]) -> String {
         at(N::StagesMissedCompute),
         at(N::StagesEpochMissed),
         at(N::StagesIneligibleUav),
+    )
+}
+
+fn kept_stages_text(v: &[f64; COUNTS]) -> String {
+    if v[N::DrawStagesFound as usize..=N::EmptiedByHeap as usize].iter().all(|&n| n == 0.0) {
+        return String::new();
+    }
+    let at = |n: N| v[n as usize];
+    format!(
+        "; promoted arguments of draws' stages: {:.0} found, {:.0} found by content, {:.0} missed ({:.0} of them for an \
+         epoch that moved alone), {:.0} not taken; {:.0} stages resolved but not kept; emptied by list={:.1} refresh={:.1} \
+         seq={:.1} moved={:.1} published={:.1} textures={:.1} objects={:.1} live={:.1} heap={:.1}",
+        at(N::DrawStagesFound),
+        at(N::DrawStagesContent),
+        at(N::DrawStagesMissed),
+        at(N::DrawStagesEpochMissed),
+        at(N::DrawStagesIneligible),
+        at(N::StagesNotKept),
+        at(N::EmptiedByList),
+        at(N::EmptiedByRefresh),
+        at(N::EmptiedBySeq),
+        at(N::EmptiedByMoved),
+        at(N::EmptiedByPublished),
+        at(N::EmptiedByTextures),
+        at(N::EmptiedByObjects),
+        at(N::EmptiedByLive),
+        at(N::EmptiedByHeap),
     )
 }
 

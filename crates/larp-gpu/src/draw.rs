@@ -3023,9 +3023,31 @@ impl PromotedStageCache {
             && self.epoch.objects_emptied == epoch.objects_emptied
             && self.epoch.live_serial == epoch.live_serial
             && self.epoch.heap_key == epoch.heap_key;
+        if !same_base && crate::cardzones::times() {
+            self.count_emptied(&epoch);
+        }
         self.epoch = epoch;
         if !same_base || self.generation == 0 {
             self.bump_generation();
+        }
+    }
+
+    #[cold]
+    fn count_emptied(&self, to: &PromotedStageEpoch) {
+        use crate::tablefill::{N, add};
+        let was = &self.epoch;
+        for (n, moved) in [
+            (N::EmptiedByList, was.list_id != to.list_id),
+            (N::EmptiedByRefresh, was.refresh_epoch != to.refresh_epoch),
+            (N::EmptiedBySeq, was.stage_seq != to.stage_seq),
+            (N::EmptiedByMoved, was.stage_moved != to.stage_moved),
+            (N::EmptiedByPublished, was.published != to.published),
+            (N::EmptiedByTextures, was.texture_writes != to.texture_writes),
+            (N::EmptiedByObjects, was.objects_emptied != to.objects_emptied),
+            (N::EmptiedByLive, was.live_serial != to.live_serial),
+            (N::EmptiedByHeap, was.heap_key != to.heap_key),
+        ] {
+            add(n, u64::from(moved));
         }
     }
 
@@ -9778,7 +9800,23 @@ impl State {
                         );
                         add(N::StagesEpochMissed, u64::from(epoch));
                     }
+                } else if counting {
+                    use crate::tablefill::{N, add};
+                    match &cached_promoted_slot {
+                        Some(PromotedHit::Address(_)) => add(N::DrawStagesFound, 1),
+                        Some(PromotedHit::Content(_)) => add(N::DrawStagesContent, 1),
+                        None => {
+                            add(N::DrawStagesMissed, 1);
+                            let epoch = self.promoted_stage_cache.missed_for_epoch(
+                                stage_ptr, pso_raw, compute, roots, table_slots,
+                            );
+                            add(N::DrawStagesEpochMissed, u64::from(epoch));
+                        }
+                    }
                 }
+            }
+            if counting && !compute && !stage_cache_eligible {
+                crate::tablefill::add(crate::tablefill::N::DrawStagesIneligible, 1);
             }
             if cached_promoted_slot.is_none() {
                 const PROMOTED_BATCH: usize = 24;
@@ -10310,7 +10348,7 @@ impl State {
             if let Some(pending) = &pending_cache {
                 let content = pending_content.as_ref().filter(|_| inputs.current(ResolveOnce::scope(self, list)))
                     .map(|probe| (probe, &inputs));
-                self.promoted_stage_cache.finish(
+                let kept = self.promoted_stage_cache.finish(
                     pending,
                     promoted_srv_shifts,
                     stage_ptr,
@@ -10320,6 +10358,9 @@ impl State {
                     crate::descriptor::stage::moved(),
                     content,
                 );
+                if counting && !kept {
+                    crate::tablefill::add(crate::tablefill::N::StagesNotKept, 1);
+                }
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
