@@ -1904,6 +1904,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
+    readlog::asked(&request);
     queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
