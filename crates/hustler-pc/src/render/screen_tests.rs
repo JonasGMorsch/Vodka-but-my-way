@@ -67,7 +67,10 @@ fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32
         };
         let to = place(into, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 });
         let of = place(&from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows });
-        gpu.run(|l| l.CopyTextureRegion(&to, 0, 0, 0, &of, None));
+        // (A texture of ours, which rests at home.)
+        gpu.run(|l| {
+            super::super::layouts::fill_at_home(l, into, |l| l.CopyTextureRegion(&to, 0, 0, 0, &of, None));
+        });
     }
 }
 

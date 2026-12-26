@@ -72,7 +72,13 @@ fn structures(s: &HostShader) -> Result<Vec<[u32; 4]>, String> {
     Ok(rows)
 }
 
+/// (One that follows addresses into the title's memory is refused: the older layer has copies of it in a directory, the renderer has none, and all
+/// it read would be noughts. Those are programs that trace rays and look the triangle up in the console's structure; the renderer keeps triangles
+/// beside its own, which the ones written for it read.)
 pub fn write(s: &HostShader) -> Result<Vec<u8>, String> {
+    if s.user_data.iter().any(|u| u.root == RootType::Other(emit::USER_MEMORY_BASE)) {
+        return Err("it follows addresses into the title's memory".into());
+    }
     let mut out = b"VSH5".to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     fn rows<const N: usize>(out: &mut Vec<u8>, rows: impl ExactSizeIterator<Item = [u32; N]>) {

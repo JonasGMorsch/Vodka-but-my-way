@@ -297,6 +297,15 @@ fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTUR
     !groups.is_empty()
 }
 
+/// Copies something into a whole texture that is at home, and leaves it there.
+#[cfg(test)]
+pub(crate) fn fill_at_home(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, copy: impl FnOnce(&ID3D12GraphicsCommandList7)) {
+    let of = windows::core::Interface::as_raw(texture) as usize;
+    put(list, false, &[barrier(of, Layout::Home, Layout::Filled, None)]);
+    copy(list);
+    put(list, false, &[barrier(of, Layout::Filled, Layout::Home, None)]);
+}
+
 /// Copies the parts of a texture whose twins take over, or give back.
 fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
     let [mips, slices] = c.of;

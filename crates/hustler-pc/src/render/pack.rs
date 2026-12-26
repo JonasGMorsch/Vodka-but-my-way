@@ -436,6 +436,26 @@ pub(crate) mod tests {
     }
 
     /// (a) Every program of the real pack reads, as a program of its stage, and its code is one whole container.
+    /// For people: the programs of the packs in `HUSTLER_TEST_PACKS` (`;` between) that want a word nobody gives them, by its kind.
+    #[test]
+    #[ignore = "needs packs"]
+    fn who_wants_what_nobody_gives() {
+        for path in std::env::var("HUSTLER_TEST_PACKS").unwrap_or_default().split(';').filter(|p| !p.is_empty()) {
+            let pack = Pack::open(std::path::Path::new(path)).unwrap();
+            let mut by: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
+            for (hash, stage) in pack.programs() {
+                let Ok(p) = pack.program(hash, stage) else { continue };
+                for (_, from) in &p.bindings.words {
+                    if let super::super::plan::Source::Other(what) = from {
+                        by.entry(*what).or_default().push(format!("{hash:016x}.{}", name(stage)));
+                    }
+                }
+            }
+            println!("{path}: {} programs", pack.programs().count());
+            by.iter().for_each(|(what, who)| println!("  {what:#x}: {} {}", who.len(), who[..who.len().min(40)].join(" ")));
+        }
+    }
+
     #[test]
     #[ignore = "needs the pack of the game's programs"]
     fn every_finished_program_reads() {
