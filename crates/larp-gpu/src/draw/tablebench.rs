@@ -7,9 +7,7 @@ use super::*;
 
 pub fn run() {
     const TABLES: usize = 4000;
-    const PLACES: usize = 4;
-    const TEXTURES: usize = 4;
-    const EACH: usize = PLACES + TEXTURES + 1;
+    const EACH: usize = 9;
     const POOL: usize = 900;
     const A_LIST: usize = 150;
     const SLOTS: usize = 3;
@@ -23,11 +21,13 @@ pub fn run() {
     let heap = crate::descriptor::test_view_heap_over(base, (TABLES * EACH) as u32);
     let host = heap.host().unwrap();
     host.heap_view_for_test(start, start + (8 << 20));
+    // Plain buffers, textures, the rest constants.
+    for (places, textures) in [(4, 4), (EACH, 0), (0, EACH), (0, 0)] {
     // A layout as the title keeps it: slots at +8, runs at +11 and +15,
     // from +24 each entry's index in the table above bit 16.
     let mut layout = vec![0u8; 24 + EACH * 4];
     layout[8..10].copy_from_slice(&(EACH as u16).to_le_bytes());
-    (layout[11], layout[15]) = ((PLACES + TEXTURES) as u8, 1);
+    (layout[11], layout[15]) = ((places + textures) as u8, (EACH - places - textures) as u8);
     for i in 0..EACH {
         layout[24 + i * 4..][..4].copy_from_slice(&((i as u32) << 16).to_le_bytes());
     }
@@ -59,9 +59,9 @@ pub fn run() {
             let same = t >= SLOTS && random(4) == 0;
             slots[t * EACH + i] = if same {
                 slots[(t - SLOTS) * EACH + i]
-            } else if i < PLACES {
+            } else if i < places {
                 crate::descriptor::stage::bytes_record([7, 1], at, 256)
-            } else if i < PLACES + TEXTURES {
+            } else if i < places + textures {
                 pool[random(POOL)]
             } else {
                 let handle = std::ptr::from_mut(&mut slots[t * EACH + i]) as u64;
@@ -155,9 +155,10 @@ pub fn run() {
     assert!(sums.windows(2).skip(1).all(|w| w[0] == w[1]), "the same tables, other words: {sums:x?}");
     times.sort_by(f64::total_cmp);
     let how = if handed { "from another core" } else { "in this core's cache" };
-    println!("a table of {EACH}, {how}: {:.0} ns at best, {:.0} in the middle; words {:x}", times[0], times[20], sums[1]);
+    println!("a table of {EACH} ({places} plain, {textures} textures, {} constants), {how}: {:.0} ns at best, {:.0} in the middle; words {:x}", EACH - places - textures, times[0], times[20], sums[1]);
     }
     list.close();
     list.release();
+    }
     crate::shadow::unregister(1, start);
 }
