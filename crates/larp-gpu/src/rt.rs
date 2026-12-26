@@ -754,6 +754,61 @@ enum TransientKind {
     Scratch,
     Decoded,
     Instances,
+    /// Scratch beyond [`POOLED_MOST`], up to [`BIG_MOST`]: no heap of ours
+    /// holds such a buffer, so each was one the host made and let go again.
+    BigScratch,
+}
+const TRANSIENT_KINDS: usize = 4;
+const POOLED_MOST: u64 = 32 << 20;
+const BIG_STEP: u64 = 64 << 20;
+const BIG_MOST: u64 = 128 << 20;
+
+/// `LARP_RT_BIG_SCRATCH` (on unless `0`): two large scratch buffers are kept,
+/// made on a thread of their own while the first structures are built. A drive
+/// made four in 16 s on a thread of the title, 4 to 5 ms each and one 22.6 ms:
+/// a frame of 53 ms.
+fn big_scratch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_default_on(std::env::var("LARP_RT_BIG_SCRATCH").ok().as_deref()))
+}
+
+/// The kind whose spares hold `need` bytes, what they may hold in all, and the
+/// size to make; zero for a buffer nobody keeps.
+fn transient_class(kind: TransientKind, need: u64, limit: u64, big: bool) -> (TransientKind, u64, u64) {
+    if need <= limit.min(POOLED_MOST) {
+        (kind, limit, need.next_multiple_of(64 << 10))
+    } else if big && matches!(kind, TransientKind::Scratch) && limit >= BIG_STEP && (POOLED_MOST + 1..=BIG_MOST).contains(&need) {
+        (TransientKind::BigScratch, 2 * BIG_STEP, need.next_multiple_of(BIG_STEP))
+    } else {
+        (kind, 0, 0)
+    }
+}
+
+/// Once, at the first scratch taken: both large buffers, off the caller's thread.
+fn make_big_scratch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let work = || {
+            let from = std::time::Instant::now();
+            let mut made = 0;
+            for _ in 0..2 {
+                if trim_transients() < BIG_STEP {
+                    break;
+                }
+                let Some(resource) = buffer(BIG_STEP, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else { break };
+                let buffer = TransientBuffer { resource, _bytes: CountedBytes::new(&TRANSIENT, BIG_STEP) };
+                let left = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[TransientKind::BigScratch as usize]
+                    .put(BIG_STEP, buffer, 2 * BIG_STEP);
+                if let Some(buffer) = left {
+                    crate::host::release_later(vec![buffer], BIG_STEP);
+                    break;
+                }
+                made += 1;
+            }
+            tracing::info!(made, ms = from.elapsed().as_millis() as u64, "large ray-tracing scratch made ready (LARP_RT_BIG_SCRATCH)");
+        };
+        let _ = std::thread::Builder::new().name("larp-rt-scratch".into()).spawn(work);
+    });
 }
 
 fn transient_pool_enabled() -> bool {
@@ -810,8 +865,8 @@ struct TransientBuffer {
     _bytes: CountedBytes,
 }
 
-type TransientPools<T> = [TransientSpares<T>; 3];
-static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> = Mutex::new([const { TransientSpares::new() }; 3]);
+type TransientPools<T> = [TransientSpares<T>; TRANSIENT_KINDS];
+static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> = Mutex::new([const { TransientSpares::new() }; TRANSIENT_KINDS]);
 
 fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64, mut release: impl FnMut(Vec<(u64, T)>, u64)) {
     if limit != 0 {
@@ -819,7 +874,7 @@ fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64, mut release
     }
     let drained = {
         let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *pools, [const { TransientSpares::new() }; 3])
+        std::mem::replace(&mut *pools, [const { TransientSpares::new() }; TRANSIENT_KINDS])
     };
     // Each kind has its own capacity limit. Offer them separately so
     // a combined drain above the queue limit needn't all fall back.
@@ -852,23 +907,28 @@ impl TransientUav {
     fn take(kind: TransientKind, size: u64) -> Option<Self> {
         let need = size.max(256).checked_next_multiple_of(256)?;
         let limit = trim_transients();
-        let poolable = need <= limit.min(32 << 20);
+        if matches!(kind, TransientKind::Scratch) && big_scratch_on() && limit >= BIG_STEP {
+            make_big_scratch();
+        }
+        // Round only to the placement granularity already paid by heaps::buffer
+        // (a large one to what the next will fit in).
+        let (kind, _, rounded) = transient_class(kind, need, limit, big_scratch_on());
+        let poolable = rounded != 0;
         if poolable {
             let mut pools = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cap, buffer)) = pools[kind as usize].take(need) {
                 return Some(Self { kind, cap, buffer: Some(buffer) });
             }
         }
-        // Round only to the placement granularity already paid by heaps::buffer.
-        let cap = if poolable { need.next_multiple_of(64 << 10) } else { need };
+        let cap = if poolable { rounded } else { need };
         let what = match kind {
-            TransientKind::Scratch => "ray tracing scratch",
+            TransientKind::Scratch | TransientKind::BigScratch => "ray tracing scratch",
             TransientKind::Decoded => "ray tracing decoded inputs",
             TransientKind::Instances => "ray tracing instances",
         };
         // Inputs decay to COMMON after execution and promote on the next
         // UAV write. Scratch never gets the inputs' UAV-to-SRV transition.
-        let state = if poolable && !matches!(kind, TransientKind::Scratch) {
+        let state = if poolable && !matches!(kind, TransientKind::Scratch | TransientKind::BigScratch) {
             D3D12_RESOURCE_STATE_COMMON
         } else {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS
@@ -898,6 +958,11 @@ impl Drop for TransientUav {
         let excess = if limit == 0 {
             Some(buffer)
         } else {
+            let limit = match self.kind {
+                TransientKind::BigScratch if limit >= BIG_STEP => 2 * BIG_STEP,
+                TransientKind::BigScratch => 0,
+                _ => limit,
+            };
             TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize]
                 .put(self.cap, buffer, limit)
         };
@@ -9667,6 +9732,32 @@ mod prebuilt_tests {
     }
 
     #[test]
+    fn large_scratch_goes_to_spares_of_its_own() {
+        const MB: u64 = 1 << 20;
+        let class = |need, limit, big| {
+            let (kind, most, cap) = transient_class(TransientKind::Scratch, need, limit, big);
+            (kind as usize, most, cap)
+        };
+        let (small, large) = (TransientKind::Scratch as usize, TransientKind::BigScratch as usize);
+        assert_eq!(class(MB + 256, 64 * MB, true), (small, 64 * MB, MB + (64 << 10)));
+        assert_eq!(class(32 * MB, 64 * MB, true), (small, 64 * MB, 32 * MB));
+        // The one the title's log names: 47.4 MB.
+        assert_eq!(class(47_448_064, 64 * MB, true), (large, 128 * MB, 64 * MB));
+        assert_eq!(class(65 * MB, 64 * MB, true), (large, 128 * MB, 128 * MB));
+        // Too large, turned off, a tight card, none to keep: made and let go.
+        assert_eq!(class(129 * MB, 64 * MB, true).2, 0);
+        assert_eq!(class(47_448_064, 64 * MB, false).2, 0);
+        assert_eq!(class(47_448_064, 16 * MB, true).2, 0);
+        assert_eq!(class(256, 0, true).2, 0);
+        assert_eq!(transient_class(TransientKind::Decoded, 40 * MB, 64 * MB, true).2, 0);
+        // Two of 64 MB are kept, a third is not.
+        let mut spares = TransientSpares::new();
+        assert!(spares.put(64 * MB, 1, 128 * MB).is_none() && spares.put(64 * MB, 2, 128 * MB).is_none());
+        assert_eq!(spares.put(64 * MB, 3, 128 * MB), Some(3));
+        assert!(spares.take(47_448_064).is_some());
+    }
+
+    #[test]
     fn pressure_or_reaching_the_reserve_drains_all_transient_kinds_and_blocks_returns() {
         let mut f = crate::cardmem::Figures { budget: 0, system: 0, used: 1 };
         assert_eq!(transient_limit(true, 0, Some(f)), 16 << 20);
@@ -9674,7 +9765,7 @@ mod prebuilt_tests {
         f.used = f.target() - f.reserve() - 1;
         let limit = transient_limit(true, 0, Some(f));
         assert_eq!(limit, 16 << 20);
-        let pools = Mutex::new([const { TransientSpares::new() }; 3]);
+        let pools = Mutex::new([const { TransientSpares::new() }; TRANSIENT_KINDS]);
         for pool in pools.lock().unwrap().iter_mut() {
             assert_eq!(pool.put(limit, (), limit), None);
         }
@@ -9691,7 +9782,7 @@ mod prebuilt_tests {
             assert_eq!(bytes, limit);
             batches += 1;
         });
-        assert_eq!(batches, 3);
+        assert_eq!(batches, TRANSIENT_KINDS);
         for pool in pools.lock().unwrap().iter_mut() {
             assert!(pool.buffers.is_empty());
             assert_eq!(pool.bytes, 0);

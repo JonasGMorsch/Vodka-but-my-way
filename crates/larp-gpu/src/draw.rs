@@ -6834,12 +6834,45 @@ fn heap_pass_ahead() -> bool {
 /// Passes caught up ahead of their owner, and their microseconds.
 pub(crate) static HEAP_AHEAD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// `LARP_HEAP_PASS_AHEAD=2`: the look-ups begin with the first list of the
+/// frame handed to a worker ([`heap_look_early`]), some milliseconds before a
+/// part needs the pass; who then runs it finds what changed since. Mode 1
+/// begins them when the pass is needed, so the parts waited for the helper.
+fn heap_look_early_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !cfg!(any(test, feature = "diagnostics")) && std::env::var("LARP_HEAP_PASS_AHEAD").is_ok_and(|v| v.trim() == "2"))
+}
+
+/// The host heap of the last pass, by the address `HEAP_PICKS` keys it by.
+/// Only a key: whether the heap is still there is asked under that lock.
+static AHEAD_KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static AHEAD_BEGUN: AtomicU64 = AtomicU64::new(0);
+
+/// Called for each piece of a list handed to a worker.
+#[inline]
+pub(crate) fn heap_look_early() {
+    if !heap_look_early_on() {
+        return;
+    }
+    let stamp = crate::frame::current().saturating_add(1);
+    if AHEAD_BEGUN.load(Ordering::Relaxed) >= stamp || HEAP_PASS.completed.load(Ordering::Relaxed) >= stamp {
+        return;
+    }
+    let key = AHEAD_KEY.load(Ordering::Relaxed);
+    if key != 0 {
+        look_ahead_at(key, stamp);
+    }
+}
+
 /// Has the look-ups for `stamp`'s pass begun, once per stamp. Whether they
 /// were, by this call or an earlier one: false leaves the pass to the caller.
 fn look_ahead(host: &crate::descriptor::host::HostHeap, stamp: u64) -> bool {
-    static BEGUN: AtomicU64 = AtomicU64::new(0);
+    look_ahead_at(std::ptr::from_ref(host) as usize, stamp)
+}
+
+fn look_ahead_at(key: usize, stamp: u64) -> bool {
     static ASK: std::sync::OnceLock<Option<std::sync::mpsc::Sender<usize>>> = std::sync::OnceLock::new();
-    if BEGUN.load(Ordering::Acquire) >= stamp {
+    if AHEAD_BEGUN.load(Ordering::Acquire) >= stamp {
         return true;
     }
     let ask = ASK.get_or_init(|| {
@@ -6883,8 +6916,8 @@ fn look_ahead(host: &crate::descriptor::host::HostHeap, stamp: u64) -> bool {
     let Some(ask) = ask else {
         return false;
     };
-    if BEGUN.fetch_max(stamp, Ordering::AcqRel) < stamp {
-        return ask.send(std::ptr::from_ref(host) as usize).is_ok();
+    if AHEAD_BEGUN.fetch_max(stamp, Ordering::AcqRel) < stamp {
+        return ask.send(key).is_ok();
     }
     true
 }
@@ -10790,6 +10823,7 @@ impl State {
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
         picks.title = std::ptr::from_ref(heap) as usize;
+        AHEAD_KEY.store(std::ptr::from_ref(host) as usize, Ordering::Relaxed);
         let looked = catch_up(picks, heap, host);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;

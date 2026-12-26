@@ -729,6 +729,7 @@ impl Front {
             return;
         }
         let reserve = Reserve::ours();
+        crate::draw::heap_look_early();
         if give(recording, &READY, reserve, || reserve.room_now()) {
             WORK.notify_one();
         }
