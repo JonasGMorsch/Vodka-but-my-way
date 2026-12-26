@@ -394,9 +394,15 @@ extern "system" fn copies(this: &Device, count: u32, to: u64, from: u64, kind: u
 // Buffers and textures.
 // ---------------------------------------------------------------------------
 
+/// What a texture will be cleared to, if the engine says so.
+fn said(clear: *const [u32; 5]) -> Option<[u32; 5]> {
+    // SAFETY: the engine's own value, or none.
+    unsafe { words(clear) }
+}
+
 impl Device {
     /// One with memory of its own, for a heap of this kind.
-    fn with_memory(&self, heap: *const [u32; 5], flags: u32, desc: *const [u32; 14], out: *mut usize) -> i32 {
+    fn with_memory(&self, heap: *const [u32; 5], flags: u32, desc: *const [u32; 14], clear: *const [u32; 5], formats: Vec<u32>, out: *mut usize) -> i32 {
         // SAFETY: the engine's descriptions.
         let (Some(heap), Some(desc)) = (unsafe { (words(heap), words(desc)) }) else { return REFUSED };
         let Some(size) = sizes::of(&desc) else {
@@ -407,7 +413,7 @@ impl Device {
             tracing::warn!("PC renderer: the title's allocator has no {} KiB for {desc:x?}", size.bytes >> 10);
             return NO_ROOM;
         };
-        self.made(Of { desc, heap, flags, address: memory.address(), _memory: Some(memory) }, out)
+        self.made(Of { desc, heap, flags, address: memory.address(), clear: said(clear), formats, _memory: Some(memory) }, out)
     }
 
     fn made(&self, mut of: Of, out: *mut usize) -> i32 {
@@ -417,8 +423,8 @@ impl Device {
     }
 }
 
-extern "system" fn own_memory(this: &Device, heap: *const [u32; 5], flags: u32, desc: *const [u32; 14], _state: u32, _clear: usize, _: usize, out: *mut usize) -> i32 {
-    this.with_memory(heap, flags, desc, out)
+extern "system" fn own_memory(this: &Device, heap: *const [u32; 5], flags: u32, desc: *const [u32; 14], _state: u32, clear: *const [u32; 5], _: usize, out: *mut usize) -> i32 {
+    this.with_memory(heap, flags, desc, clear, Vec::new(), out)
 }
 
 #[allow(clippy::too_many_arguments)] // the console's
@@ -428,18 +434,20 @@ extern "system" fn own_memory_laid_out(
     flags: u32,
     desc: *const [u32; 14],
     _layout: u32,
-    _clear: usize,
+    clear: *const [u32; 5],
     _protected: usize,
-    _others: u32,
-    _formats: usize,
+    others: u32,
+    formats: *const u32,
     _: usize,
     out: *mut usize,
 ) -> i32 {
-    this.with_memory(heap, flags, desc, out)
+    // SAFETY: as many formats as the engine says.
+    let formats = if formats.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(formats, others.min(64) as usize) }.to_vec() };
+    this.with_memory(heap, flags, desc, clear, formats, out)
 }
 
 /// One in memory the engine has already, or for a texture of the files that it has by a name.
-extern "system" fn at_address(this: &Device, address: u64, desc: *const [u32; 14], _layout: u32, _clear: usize, _: usize, out: *mut usize) -> i32 {
+extern "system" fn at_address(this: &Device, address: u64, desc: *const [u32; 14], _layout: u32, clear: *const [u32; 5], _: usize, out: *mut usize) -> i32 {
     /// Memory only the card reaches.
     const FOR_THE_CARD: [u32; 5] = [1, 0, 0, 1, 1];
     // SAFETY: the engine's description.
@@ -454,7 +462,7 @@ extern "system" fn at_address(this: &Device, address: u64, desc: *const [u32; 14
             }
         }
     }
-    this.made(Of { desc, heap: FOR_THE_CARD, flags: 0, address, _memory: None }, out)
+    this.made(Of { desc, heap: FOR_THE_CARD, flags: 0, address, clear: said(clear), formats: Vec::new(), _memory: None }, out)
 }
 
 // ---------------------------------------------------------------------------

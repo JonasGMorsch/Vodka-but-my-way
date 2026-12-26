@@ -1,12 +1,16 @@
 //! The layouts of our textures in the list being recorded, and the barriers between its commands (`docs/PC_RENDER.md`, "Barriers").
 //!
-//! The rule that keeps lists independent of each other: every texture is at **home** (`COMMON`) when a list begins and when it ends. Home
-//! is good for reading and copying on any queue, so only three things leave it: what shaders write, targets, and depth.
+//! The rule that keeps lists independent of each other: every texture is at **home** ([`home`]) when a list begins and when it ends. Home
+//! is good for reading and copying from on any queue, so only what is written leaves it, and depth.
 //!
 //! * What shaders write is what the engine says: its barriers, and its note of the first state it wants a texture in in a segment
 //!   ([`Tracker::state`]). That is remembered over the ends of our lists ([`Tracker::enter`]).
 //! * A target is one as long as it is bound ([`Tracker::bind`]): the next draw into something else, a dispatch or a copy takes it back to
 //!   what the engine said of it. So the engine's own barriers for its targets are not needed, and neither is its book-keeping of them.
+//!
+//! Home was `COMMON` once. A card of AMD's unpacks what it had packed (its colours and depth) for that one each time, 20 to 38 us for a target of
+//! 1280x720 against 5 to 10 for the layout everybody may read and copy from (measured in `textures.rs`, `what_other_formats_cost`). So what is
+//! copied into has a layout of its own ([`Layout::Filled`]), and `COMMON` is for libraries that are told a texture is in it ([`Layout::Lent`]).
 //!
 //! What a barrier waits for is everything in front of it: the engine's own lists do that too where it counts (its caches are flushed whole),
 //! and it is right for every case. It costs this card 1 us, and no less with fewer stages. What does count is that a texture's barrier says
@@ -31,29 +35,45 @@ pub(crate) enum Layout {
     Depth,
     /// Depth that is tested against and may be read by shaders at the same time.
     DepthRead,
+    /// Copied into.
+    Filled,
+    /// In the hands of a library, which takes it as it is told ([`Tracker::lend`]).
+    Lent,
+}
+
+/// The layout of a texture at home. (`LARP_PC_HOME=common`: as it was.)
+pub(crate) fn home() -> D3D12_BARRIER_LAYOUT {
+    static HOME: std::sync::LazyLock<D3D12_BARRIER_LAYOUT> = std::sync::LazyLock::new(|| {
+        let common = std::env::var("LARP_PC_HOME").is_ok_and(|v| v.trim() == "common");
+        if common { D3D12_BARRIER_LAYOUT_COMMON } else { D3D12_BARRIER_LAYOUT_GENERIC_READ }
+    });
+    *HOME
 }
 
 impl Layout {
     fn api(self) -> D3D12_BARRIER_LAYOUT {
         match self {
-            Layout::Home => D3D12_BARRIER_LAYOUT_COMMON,
+            Layout::Home => home(),
             Layout::Written => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
             Layout::Target => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
             Layout::Depth => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
             Layout::DepthRead => D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+            Layout::Filled => D3D12_BARRIER_LAYOUT_COPY_DEST,
+            Layout::Lent => D3D12_BARRIER_LAYOUT_COMMON,
         }
     }
 
     /// Who does something with a texture in this layout, and what.
     fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
         match self {
-            // (Read by anybody, and copied from and into.)
-            Layout::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
+            // (Read by anybody, and copied from.)
+            Layout::Home | Layout::Lent => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
             Layout::Written => (
                 D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             ),
             Layout::Target => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET),
+            Layout::Filled => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST),
             Layout::Depth => (D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE),
             Layout::DepthRead => (
                 D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
@@ -147,6 +167,8 @@ struct State {
     want: Box<[Layout]>,
     /// The list being recorded may write it.
     wrote: bool,
+    /// The engine drew into it or wrote it in this segment. (Copies and what libraries do are none of that.)
+    left: bool,
 }
 
 /// A bound target: the texture, its part and the layout it must have.
@@ -289,7 +311,7 @@ fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
         // (A twin has the one plane it stands for.)
         let (own, twin) = (place(c.resource, i as u32), place(c.twins[plane as usize], of_plane));
         let (to, from) = if c.to == Layout::Written { (twin, own) } else { (own, twin) };
-        // SAFETY: a plane and a texture of the same shape and family, both at home.
+        // SAFETY: a plane and a texture of the same shape and family, one at home and the other to be filled.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
 }
@@ -353,7 +375,8 @@ impl Tracker {
         let of = [mips, slices];
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
-        state.wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
+        state.wrote |= range.each(mips, slices).any(|i| !matches!(to(i), Layout::Home | Layout::Lent));
+        state.left |= range.each(mips, slices).any(|i| !matches!(to(i), Layout::Home | Layout::Lent | Layout::Filled));
         let (from, target) = (state.now[first], to(first));
         let alike = each.all(|i| state.now[i] == from && to(i) == target);
         if alike {
@@ -376,7 +399,7 @@ impl Tracker {
     fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
         self.states.entry(tex.id).or_insert_with(|| {
             let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false }
+            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false, left: false }
         })
     }
 
@@ -442,11 +465,23 @@ impl Tracker {
         }
     }
 
-    /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
+    /// A command of ours (a copy) reads the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
             Self::turn(&mut self.pending, &mut self.memory, state, range, |_| Layout::Home);
         }
+    }
+
+    /// The same for one that copies into the part.
+    pub(crate) fn fill(&mut self, tex: &Arc<Tex>, range: Range) {
+        self.entry(tex);
+        Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_| Layout::Filled);
+    }
+
+    /// A library gets the texture, whole, and gives it back as it was: [`Self::after_visit`].
+    pub(crate) fn lend(&mut self, tex: &Arc<Tex>) {
+        self.entry(tex);
+        Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), Range::whole(tex), |_| Layout::Lent);
     }
 
     /// What was at home for a command goes back to what the engine said.
@@ -508,7 +543,7 @@ impl Tracker {
 
     /// The textures that left home in this segment.
     pub(crate) fn seen(&self) -> Vec<Arc<Tex>> {
-        self.states.values().map(|s| s.tex.clone()).collect()
+        self.states.values().filter(|s| s.left).map(|s| s.tex.clone()).collect()
     }
 
     /// A segment of the engine's ended (no list is open): it says anew what it wants of a texture from here on.
@@ -533,7 +568,7 @@ impl Tracker {
         starts.push(self.pending.batch);
         for (n, &from) in starts.iter().enumerate() {
             let of = &changes[from..starts.get(n + 1).copied().unwrap_or(changes.len())];
-            // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
+            // What hands texels to twins or back has the copy between two barriers: one side at home, the other to be filled, then where they go.
             let (mut before, mut after) = (Vec::with_capacity(of.len()), Vec::new());
             for c in of {
                 if !c.hands_over() {
@@ -543,15 +578,17 @@ impl Tracker {
                 match (c.from, c.to) {
                     (Layout::Written, to) => {
                         before.extend(c.of_twins(Layout::Written, Layout::Home));
-                        if to != Layout::Home {
-                            after.push(barrier(c.resource, Layout::Home, to, c.range));
+                        before.push(barrier(c.resource, Layout::Home, Layout::Filled, c.range));
+                        if to != Layout::Filled {
+                            after.push(barrier(c.resource, Layout::Filled, to, c.range));
                         }
                     }
                     (from, _) => {
                         if from != Layout::Home {
                             before.push(barrier(c.resource, from, Layout::Home, c.range));
                         }
-                        after.extend(c.of_twins(Layout::Home, Layout::Written));
+                        before.extend(c.of_twins(Layout::Home, Layout::Filled));
+                        after.extend(c.of_twins(Layout::Filled, Layout::Written));
                     }
                 }
             }
@@ -753,7 +790,10 @@ mod tests {
         gpu.run(|l| {
             t.emit(l);
             // SAFETY: whole slices, both sides at home.
+            let whole = windows::core::Interface::as_raw(&tex.resource) as usize;
+            put(l, false, &[barrier(whole, Layout::Home, Layout::Filled, None)]);
             (0..3).for_each(|s| unsafe { l.CopyTextureRegion(&texel_side(s), 0, 0, 0, &byte_side(u64::from(s) * SLICE), None) });
+            put(l, false, &[barrier(whole, Layout::Filled, Layout::Home, None)]);
             t.memory();
             // Slice 1: from home and home again.
             t.state(&tex, slice(1), true, true);
@@ -915,7 +955,10 @@ mod tests {
         gpu.run(|l| {
             t.emit(l);
             // SAFETY: whole parts, both sides at home.
+            let whole = windows::core::Interface::as_raw(&tex.resource) as usize;
+            put(l, false, &[barrier(whole, Layout::Home, Layout::Filled, None)]);
             (0..4).for_each(|p| unsafe { l.CopyTextureRegion(&texels(p), 0, 0, 0, &place(0, p), None) });
+            put(l, false, &[barrier(whole, Layout::Filled, Layout::Home, None)]);
             t.memory();
             // The stencil of the second slice alone, then both halves of the first.
             t.state(&tex, Range { mips: [0, 1], slices: [1, 1], planes: [1, 1] }, true, true);

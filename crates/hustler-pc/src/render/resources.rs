@@ -90,6 +90,10 @@ pub(super) struct Of {
     pub(super) flags: u32,
     /// Where it lies, or its name.
     pub(super) address: u64,
+    /// What the engine says it will be cleared to (`D3D12_CLEAR_VALUE`).
+    pub(super) clear: Option<[u32; 5]>,
+    /// The other formats it says it will view it in.
+    pub(super) formats: Vec<u32>,
     /// Its own, which goes back with it.
     pub(super) _memory: Option<Block>,
 }
@@ -186,6 +190,15 @@ fn at<'a>(api: usize) -> Option<&'a Resource> {
 #[inline]
 pub(crate) fn what(api: usize) -> Option<What> {
     at(api).map(Resource::what)
+}
+
+/// What the engine said it would clear the object at `api` to, and the other formats it would view it in.
+pub(crate) fn said_of(api: usize) -> (Option<[u32; 5]>, Vec<u32>) {
+    // (Below 64 KiB there is never anything: tests name textures that have no object so.)
+    if api < 0x1_0000 {
+        return (None, Vec::new());
+    }
+    at(api).map_or((None, Vec::new()), |r| (r.of.clear, r.of.formats.clone()))
 }
 
 /// An object as a record names it: see the module.
@@ -331,7 +344,7 @@ pub(super) mod tests {
 
     /// An object that nobody hears of.
     pub(in super::super) fn plain(desc: [u32; 14], address: u64) -> usize {
-        make(Of { desc, heap: [1, 0, 0, 1, 1], flags: 0, address, _memory: None }, None)
+        make(Of { desc, heap: [1, 0, 0, 1, 1], flags: 0, address, clear: None, formats: Vec::new(), _memory: None }, None)
     }
 
     /// The processor asks where it lies.
@@ -389,7 +402,7 @@ pub(super) mod tests {
         let address = memory.at;
         // SAFETY: the memory just taken.
         assert!(unsafe { std::slice::from_raw_parts(address as *const u8, size.bytes as usize) }.iter().all(|&b| b == 0));
-        let o = make(Of { desc: TEXTURE, heap: [1, 0, 0, 1, 1], flags: 8, address, _memory: Some(memory) }, Some(&hears));
+        let o = make(Of { desc: TEXTURE, heap: [1, 0, 0, 1, 1], flags: 8, address, clear: None, formats: Vec::new(), _memory: Some(memory) }, Some(&hears));
         assert_eq!((what(o), said()), (Some(What::Texture { desc: TEXTURE, address }), vec![format!("made {address:#x} false")]));
         let (mut desc, mut properties, mut flags, mut at) = ([0u32; 14], [0u32; 5], 0u32, 0u64);
         call!(o, 0x50, &raw mut desc => *mut [u32; 14]);
@@ -444,7 +457,7 @@ pub(super) mod tests {
         let name = super::super::files::tests::NAME;
         let all = [(target, 0x1000u64), (TEXTURE, name), ([1, 0, 0, 0, 64, 0, 1, 1, 0, 1, 0, 1, 0, 0], 0x3000)];
         for (desc, address) in all {
-            let o = make(Of { desc, heap: [1; 5], flags: 0, address, _memory: None }, Some(&hears));
+            let o = make(Of { desc, heap: [1; 5], flags: 0, address, clear: None, formats: Vec::new(), _memory: None }, Some(&hears));
             let mut at = 0;
             call!(o, 0x40, 0 => u32, 0 => usize, &raw mut at => *mut u64);
             call!(o, 0x48, 0 => u32, 0 => usize);

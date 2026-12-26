@@ -472,7 +472,7 @@ impl Recorder {
         }
         at.Footprint.RowPitch = pitch;
         let sides = [(&side, [[level, 1], [slice, 1], [0, 1]])];
-        let list = self.visit(&sides);
+        let list = self.visit(None, sides.first());
         let bytes = u64::from(pitch) * u64::from(rows);
         // (Whose memory that is, or until when, nobody says.)
         let shown = self.shared().space.show(to, bytes, Wants::Always("rows for the processor"));
@@ -595,7 +595,7 @@ impl Recorder {
             let part = parts(n, to_side.shape()).map(|[first, _]| [first, 1]);
             self.fits(&to_side, part[2][0], &from_spot)?;
             let to_spot = self.spot(&to_side, part.map(|p| p[0]))?;
-            let list = self.visit(&[(&to_side, part)]);
+            let list = self.visit(Some(&(&to_side, part)), None);
             list.CopyTextureRegion(&to_spot.api(), left, top, front, &from_spot.api(), None);
             self.wrote(&to_side);
             self.leave(&[(&to_side, part)]);
@@ -619,7 +619,7 @@ impl Recorder {
             {
                 let whole = |s: &Side| parts(u32::MAX, s.shape());
                 let sides = [(&to_side, whole(&to_side)), (&from_side, whole(&from_side))];
-                self.visit(&sides).CopyResource(&a.resource, &b.resource);
+                self.visit(sides.first(), sides.last()).CopyResource(&a.resource, &b.resource);
                 self.wrote(&to_side);
                 self.leave(&sides);
                 return Ok(());
@@ -663,7 +663,7 @@ impl Recorder {
                 }
                 cut => cut,
             };
-            let list = self.visit(&sides);
+            let list = self.visit(sides.first(), sides.last());
             for (a, b) in &spots {
                 list.CopyTextureRegion(&a.api(), x, y, 0, &b.api(), cut.as_ref().map(std::ptr::from_ref));
             }
@@ -683,7 +683,7 @@ impl Recorder {
         }
         let side = Side::Ours(new.clone());
         let sides = [(&side, parts(u32::MAX, side.shape()))];
-        let list = self.visit(&sides);
+        let list = self.visit(sides.first(), None);
         // SAFETY: two textures of one shape; whoever gave the file's keeps it until the list has run.
         unsafe { list.CopyResource(&new.resource, file) };
         self.wrote(&side);
@@ -774,12 +774,13 @@ impl Recorder {
         if unit(format) == bytes { Ok(()) } else { Err(format!("rows of format {format} for texels of {bytes} bytes")) }
     }
 
-    /// Brings the parts of our textures home for a copy; the list to record it in.
-    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> ID3D12GraphicsCommandList7 {
-        for (side, part) in sides {
-            if let Side::Ours(t) = side {
-                self.tracker.visit(t, range(*part));
-            }
+    /// Makes the parts of our textures ready for a copy, out of `from` and `into` another; the list to record it in.
+    fn visit(&mut self, into: Option<&(&Side, [[u32; 2]; 3])>, from: Option<&(&Side, [[u32; 2]; 3])>) -> ID3D12GraphicsCommandList7 {
+        if let Some((Side::Ours(t), part)) = from {
+            self.tracker.visit(t, range(*part));
+        }
+        if let Some((Side::Ours(t), part)) = into {
+            self.tracker.fill(t, range(*part));
         }
         let list = self.list();
         self.tracker.emit(&list);

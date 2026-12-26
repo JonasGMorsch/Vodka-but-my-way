@@ -7,7 +7,7 @@
 //! there without a barrier, on any queue (`barriers.rs` moves it out and home within a list).
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{
+use std::sync::atomic::{AtomicBool, 
     AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
@@ -43,6 +43,22 @@ const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 const CASTS: [(u32, u32); 1] = [(42, 67)];
 /// Formats some cards do not both render to and let shaders write, and what stands in.
 const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+
+/// Formats that came to be asked of textures made in others (made in, asked for), and how those are made from then on: for all of their family. A
+/// texture for more than its own loses what AMD's cards pack it with where the channels are 16 bits wide or alone (`what_other_formats_cost`: clears
+/// take 26 us in place of 7, and every draw into it moves whole texels). The title says itself which it wants, if any.
+static ASKED: RwLock<Vec<(u32, u32)>> = RwLock::new(Vec::new());
+
+/// `LARP_PC_FORMATS_ALL=1`: every texture is made for all of its family, as it was.
+static FOR_ALL: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_PC_FORMATS_ALL").is_ok_and(|v| v.trim() == "1"));
+
+/// A texture of `format` is made for its whole family at no cost (its cards pack it all the same), or it has to be.
+fn for_all(format: u32, flags: u32) -> bool {
+    *FOR_ALL
+        || flags & (TARGET | UNORDERED) == 0
+        || matches!(family(format), 23 | 27 | 90)
+        || ASKED.read().unwrap_or_else(|e| e.into_inner()).iter().any(|a| a.0 == format)
+}
 
 /// The title's description of a texture, read out of `D3D12_RESOURCE_DESC`'s words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +175,8 @@ pub(crate) struct Tex {
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    /// Somebody wants to see it in a format it was not made for: the next who draws or computes has it made anew.
+    short: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -192,7 +210,7 @@ impl Tex {
 
     /// Whether it is what the title's description asks for. (The number of levels may be given as "all".)
     pub(crate) fn fits(&self, shape: &Shape) -> bool {
-        Shape { mips: shape.mips, ..self.title } == *shape
+        Shape { mips: shape.mips, ..self.title } == *shape && !self.short.load(Relaxed)
     }
 
     /// The format a view asks for, as the card can show it of this texture; `None`: it cannot.
@@ -230,6 +248,17 @@ impl Tex {
         }
         if STAND_INS.iter().any(|&(of, by)| of == f && by == self.format) {
             return Some(self.format);
+        }
+        if !typeless(self.format) && members(self.format).any(|m| m == f) && !for_all(self.format, self.flags) {
+            let mut asked = ASKED.write().unwrap_or_else(|e| e.into_inner());
+            if !asked.contains(&(self.format, f)) {
+                tracing::info!("PC renderer: a texture of format {} ({}x{}) is wanted as {f}: made for all of its family from now on", self.format, self.title.width, self.title.height);
+                asked.push((self.format, f));
+            }
+        }
+        if !typeless(self.format) && members(self.format).any(|m| m == f) {
+            self.short.store(true, Relaxed);
+            return None;
         }
         // A typeless texture shows as any of its family.
         (typeless(self.format) && family(f) == self.format && f != self.format).then_some(f)
@@ -516,7 +545,7 @@ impl Textures {
     }
 
     /// The card's description of a title texture: format, castable formats, flags.
-    fn plan(&self, t: &Shape) -> (u32, Vec<u32>, u32) {
+    fn plan(&self, t: &Shape, wanted: &[u32]) -> (u32, Vec<u32>, u32) {
         let mut flags = t.flags;
         let mut format = pc_format(t.format);
         if flags & DEPTH != 0 {
@@ -537,16 +566,29 @@ impl Textures {
         if flags & UNORDERED != 0 && let Some(&(_, plain)) = SRGB.iter().find(|&&(s, _)| s == format) {
             format = plain;
         }
-        let mut casts: Vec<u32> = if typeless(format) { Vec::new() } else { members(format).filter(|&m| m != format).collect() };
+        let mut casts: Vec<u32> = if typeless(format) || !for_all(format, flags) { Vec::new() } else { members(format).filter(|&m| m != format).collect() };
         if flags & UNORDERED != 0 {
             casts.extend(CASTS.iter().filter(|c| c.0 == format).map(|c| c.1));
+        }
+        for f in wanted.iter().map(|&f| pc_format(f)) {
+            if f != 0 && f != format && !typeless(format) && !casts.contains(&f) {
+                casts.push(f);
+            }
         }
         (format, casts, flags)
     }
 
     /// Makes a texture for a description.
+    #[cfg(test)]
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
-        let (format, mut casts, flags) = self.plan(&title);
+        self.make_for(title, (None, &[]))
+    }
+
+    /// `formats`: the others the title says it will view it in. `clear`: what the title says it will clear it to. The card clears to that without touching the texels, to other values not always.
+    /// (`LARP_PC_CLEAR_VALUES=0`: it is not told.)
+    fn make_for(&self, title: Shape, (clear, formats): (Option<[u32; 5]>, &[u32])) -> Result<Tex, String> {
+        static TOLD: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_PC_CLEAR_VALUES").map_or(true, |v| v.trim() != "0"));
+        let (format, mut casts, flags) = self.plan(&title, formats);
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
             Width: title.width,
@@ -559,7 +601,13 @@ impl Textures {
             Flags: D3D12_RESOURCE_FLAGS(flags as i32),
             ..Default::default()
         };
-        let create = |format: u32, flags: u32, casts: &[u32]| -> windows::core::Result<Option<ID3D12Resource>> {
+        let clear = |format: u32, flags: u32| {
+            let mut value = clear.filter(|_| *TOLD && flags & (TARGET | DEPTH) != 0)?;
+            value[0] = if typeless(format) { pc_format(value[0]) } else { format };
+            // SAFETY: a clear value is these five words: its format, and four of a colour or two of a depth.
+            (!typeless(value[0]) && family(value[0]) == family(format)).then(|| unsafe { std::mem::transmute::<[u32; 5], D3D12_CLEAR_VALUE>(value) })
+        };
+        let create_with = |format: u32, flags: u32, casts: &[u32], clear: Option<D3D12_CLEAR_VALUE>| -> windows::core::Result<Option<ID3D12Resource>> {
             let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
             let mut r: Option<ID3D12Resource> = None;
             // SAFETY: a plain creation; the descriptions and the list live for the call.
@@ -568,14 +616,19 @@ impl Textures {
                     &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &desc(format, flags),
-                    D3D12_BARRIER_LAYOUT_COMMON,
-                    None,
+                    super::layouts::home(),
+                    clear.as_ref().map(std::ptr::from_ref),
                     None,
                     if list.is_empty() { None } else { Some(&list) },
                     &mut r,
                 )?;
             }
             Ok(r)
+        };
+        // (A value the card does not take for this format is no reason to be without the texture.)
+        let create = |format: u32, flags: u32, casts: &[u32]| match clear(format, flags) {
+            Some(value) => create_with(format, flags, casts, Some(value)).or_else(|_| create_with(format, flags, casts, None)),
+            None => create_with(format, flags, casts, None),
         };
         let mut used = format;
         let mut made = create(format, flags, &casts);
@@ -617,7 +670,7 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0 })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, short: AtomicBool::new(false) })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -663,7 +716,8 @@ impl Textures {
         if known.is_some() {
             return known;
         }
-        match self.make(shape) {
+        let (clear, formats) = resources::said_of(object);
+        match self.make_for(shape, (clear, &formats)) {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
@@ -938,6 +992,194 @@ mod tests {
 
     fn words(dimension: u32, width: u32, height: u32, depth: u32, mips: u32, format: u32, samples: u32, flags: u32) -> [u32; 14] {
         [dimension, 0, 0, 0, width, 0, height, depth | mips << 16, format, samples, 0, 0, flags, 0]
+    }
+
+    /// Times for people: clears of textures the card was told the value of when they were made, and of others.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_clears_cost() {
+        const EACH: u32 = 100;
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let heap = |kind| unsafe { gpu.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 1, ..Default::default() }) }.unwrap();
+        let (colours, depths) = (heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        unsafe { gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries) }.unwrap();
+        let queries = queries.unwrap();
+        let times = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        let rate = unsafe { gpu.queue.GetTimestampFrequency() }.unwrap() as f64;
+        let bits = |c: [f32; 4]| c.map(f32::to_bits);
+        for (name, format, flags) in [
+            ("rgba16f target", 10, TARGET),
+            ("rgba16f target, shaders write it", 10, TARGET | UNORDERED),
+            ("r11g11b10f target", 26, TARGET),
+            ("rgba8 target", 28, TARGET),
+            ("rgb10a2 target", 24, TARGET),
+            ("rg16f target", 34, TARGET),
+            ("r8 target", 61, TARGET),
+            ("depth 32", 40, DEPTH),
+            ("depth 32 and stencil", 20, DEPTH),
+            ("depth 32 and stencil, shaders write it", 20, DEPTH | UNORDERED),
+        ] {
+            for value in if flags & DEPTH != 0 { vec![[0.0, 0.0, 0.0, 0.0], [1.0; 4], [0.5; 4]] } else { vec![[0.0; 4], [0.0, 0.0, 0.0, 1.0], [1.0; 4], [0.2, 0.4, 0.6, 1.0]] } {
+                let mut took = [[f64::MAX; 2]; 2];
+                for told in [false, true] {
+                    let [r, g, b, a] = bits(value);
+                    let said = if flags & DEPTH != 0 { [format, r, 0, 0, 0] } else { [format, r, g, b, a] };
+                    let t = all.make_for(Shape::of(&words(3, 1280, 720, 1, 1, format, 1, flags)), (told.then_some(said), &[])).expect("a texture");
+                    let layout = if flags & DEPTH != 0 { D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE } else { D3D12_BARRIER_LAYOUT_RENDER_TARGET };
+                    let onto = unsafe {
+                        if flags & DEPTH != 0 {
+                            let at = depths.GetCPUDescriptorHandleForHeapStart();
+                            let view = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT(format as i32), ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default() };
+                            gpu.device.CreateDepthStencilView(&t.resource, Some(&view), at);
+                            at
+                        } else {
+                            let at = colours.GetCPUDescriptorHandleForHeapStart();
+                            let view = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT(format as i32), ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+                            gpu.device.CreateRenderTargetView(&t.resource, Some(&view), at);
+                            at
+                        }
+                    };
+                    let turn = |l: &ID3D12GraphicsCommandList7, from, to| {
+                        let b = D3D12_TEXTURE_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                            LayoutBefore: from,
+                            LayoutAfter: to,
+                            pResource: unsafe { std::mem::transmute_copy(&t.resource) },
+                            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                        };
+                        unsafe { l.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &b } }]) };
+                    };
+                    for read in [false, true] {
+                        for _ in 0..4 {
+                            gpu.run(|l| unsafe {
+                                turn(l, crate::render::layouts::home(), layout);
+                                l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                                for _ in 0..EACH {
+                                    if flags & DEPTH != 0 {
+                                        let what = if format == 20 { D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL } else { D3D12_CLEAR_FLAG_DEPTH };
+                                        l.ClearDepthStencilView(onto, what, value[0], 0, None);
+                                    } else {
+                                        l.ClearRenderTargetView(onto, &value, None);
+                                    }
+                                    turn(l, layout, if read { crate::render::layouts::home() } else { layout });
+                                    if read {
+                                        turn(l, crate::render::layouts::home(), layout);
+                                    }
+                                }
+                                l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                                turn(l, layout, crate::render::layouts::home());
+                                l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                            });
+                            let t: Vec<u64> = gpu.read_buffer(&times, 0, 16).chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                            let us = (t[1] - t[0]) as f64 / rate * 1e6 / f64::from(EACH);
+                            took[usize::from(told)][usize::from(read)] = took[usize::from(told)][usize::from(read)].min(us);
+                        }
+                    }
+                }
+                let [[a, b], [c, d]] = took;
+                println!("{name:40} {value:?}: clear {a:6.2} -> {c:6.2} us; clear, and read after {b:6.2} -> {d:6.2} us");
+            }
+        }
+        println!("{:?}", gpu.complaints());
+    }
+
+    /// Times for people: what a texture's list of other formats, and the layout it goes to, cost where it is cleared.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_other_formats_cost() {
+        const EACH: u32 = 200;
+        let Some(gpu) = Gpu::get() else { return };
+        let device: ID3D12Device10 = gpu.device.cast().unwrap();
+        let heap: ID3D12DescriptorHeap =
+            unsafe { gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() }) }.unwrap();
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        unsafe { gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries) }.unwrap();
+        let queries = queries.unwrap();
+        let times = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        let rate = unsafe { gpu.queue.GetTimestampFrequency() }.unwrap() as f64;
+        const RT: D3D12_BARRIER_LAYOUT = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        const HOMES: [(&str, D3D12_BARRIER_LAYOUT); 8] = [("stays", RT), ("common", D3D12_BARRIER_LAYOUT_COMMON), ("read by anybody", D3D12_BARRIER_LAYOUT_GENERIC_READ), ("shaders read", D3D12_BARRIER_LAYOUT_SHADER_RESOURCE), ("direct common", D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON), ("direct read", D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ), ("direct shaders", D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE), ("copied from", D3D12_BARRIER_LAYOUT_COPY_SOURCE)];
+        println!("us each, cleared and there and back: {:?}", HOMES.map(|h| h.0));
+        for (name, format) in [("rgba16f", 10u32), ("rgba16u", 11), ("r11g11b10f", 26), ("rgba8", 28), ("rgba8 srgb", 29), ("rgb10a2", 24), ("rg16f", 34), ("rg8", 49), ("r16f", 54), ("r8", 61), ("r32f", 41), ("r32u", 42)] {
+            for flags in [TARGET, TARGET | UNORDERED] {
+                if format == 29 && flags != TARGET {
+                    continue;
+                }
+                let all: Vec<u32> = members(format).filter(|&m| m != format).collect();
+                let kind = |f: u32| matches!(f, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62) as u32 + 2 * matches!(f, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64) as u32;
+                let decimals: Vec<u32> = all.iter().copied().filter(|&m| kind(m) == kind(format)).collect();
+                for (list, casts) in [("every format of its family", all), ("those of its kind", decimals), ("none", vec![])] {
+                    let desc = D3D12_RESOURCE_DESC1 {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 1280,
+                        Height: 720,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT(format as i32),
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAGS(flags as i32),
+                        ..Default::default()
+                    };
+                    let list_of: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+                    let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                    let mut t: Option<ID3D12Resource> = None;
+                    let made = unsafe {
+                        device.CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, if casts.is_empty() { None } else { Some(&list_of) }, &mut t)
+                    };
+                    let (Ok(()), Some(t)) = (made, t) else {
+                        println!("{name:11} {flags} {list:27} refused");
+                        continue;
+                    };
+                    let onto = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+                    unsafe { gpu.device.CreateRenderTargetView(&t, None, onto) };
+                    let turn = |l: &ID3D12GraphicsCommandList7, from, to| {
+                        let b = D3D12_TEXTURE_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                            LayoutBefore: from,
+                            LayoutAfter: to,
+                            pResource: unsafe { std::mem::transmute_copy(&t) },
+                            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                        };
+                        unsafe { l.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &b } }]) };
+                    };
+                    let mut took = Vec::new();
+                    for (_, other) in HOMES {
+                        let mut least = f64::MAX;
+                        for _ in 0..4 {
+                            gpu.run(|l| unsafe {
+                                turn(l, D3D12_BARRIER_LAYOUT_COMMON, RT);
+                                l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                                for _ in 0..EACH {
+                                    l.ClearRenderTargetView(onto, &[0.0; 4], None);
+                                    turn(l, RT, other);
+                                    if other != RT {
+                                        turn(l, other, RT);
+                                    }
+                                }
+                                l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                                turn(l, RT, D3D12_BARRIER_LAYOUT_COMMON);
+                                l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                            });
+                            let t: Vec<u64> = gpu.read_buffer(&times, 0, 16).chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                            least = least.min((t[1] - t[0]) as f64 / rate * 1e6 / f64::from(EACH));
+                        }
+                        took.push(least);
+                    }
+                    println!("{name:11} {} {list:27} ({:2}){}", if flags & UNORDERED != 0 { "written by shaders" } else { "target only       " }, casts.len(), took.iter().map(|t| format!(" {t:6.2}")).collect::<String>());
+                }
+            }
+        }
+        println!("{:?}", gpu.complaints());
     }
 
     #[test]
