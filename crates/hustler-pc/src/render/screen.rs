@@ -253,9 +253,10 @@ impl State {
         // (Pictures for a bright screen have other numbers than the generation is told of.)
         let maker = maker.filter(|_| !self.refused && planes[under].colours != BRIGHT);
         let inputs = maker.and_then(|_| between::taken());
-        // (Intel's buffers are made for frames of a kind: until there is one that says which, the window has those of before.)
+        // (Intel's buffers are made for frames of a kind: until there is one that says which, the window has those of before, or for the frames the
+        // engine's upscaler was made for. Making them takes a third of a second, which stood in the world's first frame.)
         let kind = match maker {
-            Some(between::Maker::Intel) => inputs.as_ref().map(xess::kind).or_else(|| self.evenly.as_ref().and_then(|e| e.kind)),
+            Some(between::Maker::Intel) => inputs.as_ref().map(xess::kind).or_else(|| self.evenly.as_ref().and_then(|e| e.kind)).or_else(|| between::to_come().map(xess::kind_of)),
             _ => None,
         };
         let evenly = maker == Some(between::Maker::Amd) || kind.is_some();

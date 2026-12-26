@@ -255,8 +255,13 @@ fn latency(library: &'static Library, device: &ID3D12Device) -> Result<Handle, S
 
 /// What a chain has to be made for: the flags of frames like this one.
 pub(super) fn kind(of: &Inputs) -> u32 {
+    kind_of(of.flags)
+}
+
+/// The same by the flags the engine's upscaler was made with, which say it before the first frame does.
+pub(super) fn kind_of(flags: u32) -> u32 {
     // (By AMD's numbers, as the engine names them.)
-    [(1 << 3, DEPTH_IS_INVERTED), (1 << 1, MOTION_IS_LARGE), (1 << 2, MOTION_IS_JITTERED)].iter().filter(|(amds, _)| of.flags & amds != 0).map(|(_, f)| f).sum()
+    [(1 << 3, DEPTH_IS_INVERTED), (1 << 1, MOTION_IS_LARGE), (1 << 2, MOTION_IS_JITTERED)].iter().filter(|(amds, _)| flags & amds != 0).map(|(_, f)| f).sum()
 }
 
 /// The generation behind a chain of Intel's. The chain and its buffers go first, and the card is through with them (the caller's to see to).

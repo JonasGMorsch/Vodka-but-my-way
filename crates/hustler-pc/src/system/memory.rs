@@ -6,7 +6,7 @@
 //! texture on the card, and its address no more than a name.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::Win32::Foundation::S_OK;
@@ -102,7 +102,18 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
     }
     let align = if kind & (LARGE | MIDDLE) == LARGE { 2 << 20 } else { 0 };
     let new = match (by, access) {
-        SHARED => Heap::new(bytes, align).map(|heap| HEAP.get_or_init(|| heap).at),
+        SHARED => Heap::new(bytes, align).map(|heap| {
+            let mut mine = false;
+            let heap = HEAP.get_or_init(|| {
+                mine = true;
+                heap
+            });
+            if mine {
+                // (Without the thread every piece is made when it is needed.)
+                let _ = std::thread::Builder::new().name("pc-heap-ahead".into()).spawn(|| heap.work());
+            }
+            heap.at
+        }),
         OTHERS => pieces::large(bytes, align).or_else(|| pieces::new(bytes, align)),
         _ => range(bytes, align, kind & MEM_COMMIT.0 != 0),
     };
@@ -111,8 +122,12 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
 
 // ---- The heap both processors use ----------------------------------------------------------------------------------------------------------
 
-/// It gets memory in pieces of this size. (The card is shown a piece as a whole, which then stays in the computer's memory.)
-const PIECE: usize = 16 << 20;
+/// It gets memory in pieces of this size. (The card is shown a piece as a whole, which then stays in the computer's memory.) Blocks up to this size lie
+/// in one.
+const PIECE: usize = 64 << 20;
+/// So many pieces behind the last one that is used are there before somebody needs them, if the card is: showing it 16 MiB took up to 90 ms while the
+/// driver was busy with other memory, on a thread that drew, and five threads came for some within half a second of a drive.
+const AHEAD: usize = 2;
 
 /// It has more addresses than anything the game puts there needs, and a piece of memory from the first time something in it is handed out. That
 /// stays: the card may look at it.
@@ -123,6 +138,11 @@ struct Heap {
     filled: Box<[AtomicBool]>,
     /// Somebody puts some there.
     filling: Mutex<()>,
+    /// The last piece that should be there now, and a word to the thread that sees to it.
+    wanted: Mutex<usize>,
+    told: Condvar,
+    /// Pieces made ahead, and those somebody waited for.
+    made: [AtomicU64; 2],
     /// Blocks that lie in two pieces, which the card cannot be shown.
     across: AtomicU64,
 }
@@ -132,7 +152,7 @@ static HEAP: OnceLock<Heap> = OnceLock::new();
 impl Heap {
     fn new(bytes: usize, align: usize) -> Option<Heap> {
         let at = range(bytes, align.max(PIECE), false)?;
-        Some(Heap { at, bytes, filled: (0..bytes.div_ceil(PIECE)).map(|_| AtomicBool::new(false)).collect(), filling: Mutex::new(()), across: AtomicU64::new(0) })
+        Some(Heap { at, bytes, filled: (0..bytes.div_ceil(PIECE)).map(|_| AtomicBool::new(false)).collect(), filling: Mutex::new(()), wanted: Mutex::new(0), told: Condvar::new(), made: Default::default(), across: AtomicU64::new(0) })
     }
 
     /// `bytes` at `at` were handed out: there is memory then.
@@ -143,6 +163,7 @@ impl Heap {
         if !(first..=last).all(there) {
             let _one = self.filling.lock().unwrap_or_else(PoisonError::into_inner);
             let mut n = first;
+            self.made[1].fetch_add(1, Relaxed);
             while n <= last {
                 // (What is missing in a row becomes one piece: so the first block over it lies in one, whatever its size.)
                 let end = (n..=last).find(|&n| there(n)).unwrap_or(last + 1);
@@ -155,15 +176,45 @@ impl Heap {
                 n = end + 1;
             }
         }
+        let next = (last + AHEAD).min(self.filled.len() - 1);
+        if !(last..=next).all(there) {
+            let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+            if *wanted < next {
+                *wanted = next;
+                self.told.notify_one();
+            }
+        }
         if first != last && pieces::around(at).is_none_or(|piece| piece.to < self.at + to) {
             self.across.fetch_add(1, Relaxed);
         }
         true
     }
 
+    /// Makes pieces ahead ([`AHEAD`]), until the process ends.
+    fn work(&self) {
+        let mut seen = 0;
+        loop {
+            let next = *self.told.wait_while(self.wanted.lock().unwrap_or_else(PoisonError::into_inner), |wanted| *wanted <= seen).unwrap_or_else(PoisonError::into_inner);
+            // (A piece made without the card would never be shown to it.)
+            if !pieces::card_is_there() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            for n in (next + 1).saturating_sub(AHEAD)..=next {
+                let _one = self.filling.lock().unwrap_or_else(PoisonError::into_inner);
+                if !self.filled[n].load(Acquire) && pieces::fill(self.at + n * PIECE, ((n + 1) * PIECE).min(self.bytes) - n * PIECE) {
+                    self.filled[n].store(true, Release);
+                    self.made[0].fetch_add(1, Relaxed);
+                }
+            }
+            seen = next;
+        }
+    }
+
     fn line(&self) -> String {
         let pieces = self.filled.iter().filter(|piece| piece.load(Relaxed)).count();
-        format!("the heap for both processors has {} MiB, {} blocks in two pieces of it", pieces * PIECE >> 20, self.across.load(Relaxed))
+        let [ahead, waited] = self.made.each_ref().map(|n| n.load(Relaxed));
+        format!("the heap for both processors has {} MiB ({ahead} pieces made ahead, {waited} waited for), {} blocks in two pieces of it", pieces * PIECE >> 20, self.across.load(Relaxed))
     }
 }
 
@@ -457,7 +508,7 @@ mod tests {
         assert!(heap.used(at + 2 * PIECE + 5, 5 * PIECE) && ends(2) == Some((2, 3)) && ends(5) == Some((3, 6)) && ends(7) == Some((6, 8)));
         assert_eq!((there(), heap.across.load(Relaxed)), (vec![0, 2, 3, 4, 5, 6, 7], 1));
         assert!(heap.used(at + bytes - 16, 16) && is_there(at + bytes - 1) && pieces::around(at + bytes - 1).unwrap().to == at + bytes);
-        assert_eq!(heap.line(), "the heap for both processors has 128 MiB, 1 blocks in two pieces of it");
+        assert_eq!(heap.line(), "the heap for both processors has 512 MiB (0 pieces made ahead, 4 waited for), 1 blocks in two pieces of it");
     }
 
     #[test]

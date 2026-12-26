@@ -142,6 +142,7 @@ extern "system" fn create(context: *mut *const Kept, desc: *const c_void, _alloc
         // SAFETY: the engine's description.
         let (kept, answer) = match unsafe { Upscaler::new(&fsr.library, &fsr.device, desc) } {
             Ok(upscaler) => {
+                between::upscaler_made(flags);
                 tracing::info!("FSR: {} upscales {render:?} to {output:?} (flags {flags:#x}), made in {} ms", upscaler.name, began.elapsed().as_millis());
                 (Box::into_raw(Box::new(Kept { upscaler: Mutex::new(upscaler), made_with: (flags, render) })).cast_const(), ffx::DONE)
             }

@@ -39,6 +39,11 @@ pub(crate) fn open_with(device: &ID3D12Device) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether what is new is shown to the card.
+pub(super) fn card_is_there() -> bool {
+    CARD.get().is_some()
+}
+
 /// The piece an address lies in. (None: nothing is there, or it came from somewhere else.)
 pub(crate) fn around(address: usize) -> Option<Piece> {
     let pieces = PIECES.read().unwrap_or_else(PoisonError::into_inner);

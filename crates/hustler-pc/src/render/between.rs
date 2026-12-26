@@ -8,7 +8,7 @@
 //!
 //! The upscaler is not told where the camera is. The engine keeps that in a record it takes the upscaler's planes and angle from: where the two do
 //! not agree, or the record holds no camera, nothing is generated for the frame.
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -28,6 +28,20 @@ const UNSENT: usize = 4;
 
 static WANTED: AtomicBool = AtomicBool::new(false);
 static INTELS: AtomicBool = AtomicBool::new(false);
+
+/// The flags the engine's upscaler was made with last ([`TOLD`] beside them): frames to come have these.
+static FLAGS: AtomicU32 = AtomicU32::new(0);
+const TOLD: u32 = 1 << 31;
+
+pub(super) fn upscaler_made(flags: u32) {
+    FLAGS.store(flags | TOLD, Relaxed);
+}
+
+/// The flags of the first frame that is to come, as far as they are known. (The engine makes its upscaler with its menu.)
+pub(super) fn to_come() -> Option<u32> {
+    let flags = FLAGS.load(Relaxed);
+    (flags & TOLD != 0).then_some(flags & !TOLD)
+}
 
 /// Who makes the pictures.
 #[derive(Clone, Copy, Debug, PartialEq)]

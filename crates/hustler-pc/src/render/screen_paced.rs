@@ -260,6 +260,7 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
     // SAFETY: the calling thread's own rank.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let mut last: Option<Instant> = None;
+    let (most, mut even) = (larp_core::beat::most(), larp_core::beat::Beat::with(larp_core::beat::lead()));
     let (mut spare, mut gaps) = (Spare::default(), Gaps::new(Instant::now()));
     let mut line = lock(&shared.line);
     loop {
@@ -279,6 +280,16 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
         let _ = unsafe { if made.GetCompletedValue() < frame.made { made.SetEventOnCompletion(frame.made, Default::default()) } else { Ok(()) } };
         let ready = Instant::now();
         if intel {
+            // The pictures of uneven frames go on the frames' average beat, held by a little at the most: V7's way (`LARP_XEFG_SMOOTH_MS`).
+            let hurry = {
+                let line = lock(&shared.line);
+                line.hurry || line.over
+            };
+            if !most.is_zero() && frame.both && !hurry {
+                sleep_until(even.release(ready, most));
+            } else {
+                even = larp_core::beat::Beat::with(larp_core::beat::lead());
+            }
             let shown = lock(&shared.show).by_intel(device, &frame);
             match shown {
                 Ok(shown) => {

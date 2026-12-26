@@ -6,7 +6,7 @@
 //! reads nothing or something else of the same buffer, but never an address that is nobody's. Pieces are dealt out from the front, where
 //! there is memory already if they fit, so what is used stays together and the blocks behind it run empty.
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -29,9 +29,84 @@ pub(super) const FRAMES: u64 = 6;
 /// again at once.)
 const KEPT: u64 = 300;
 
+/// Heaps a thread of [`Stock`]'s keeps ready: 32 MiB. (A drive wants some twenty in a frame, and the driver took up to 9 ms for one while other memory
+/// was on its way: 570 ms in 20 s, on the engine's threads.)
+const AHEAD: usize = 16;
+
+/// Heaps for blocks, made before somebody needs them.
+struct Stock {
+    device: ID3D12Device,
+    /// Those that are ready; and whether nobody wants any more.
+    books: Mutex<(Vec<ID3D12Heap>, bool)>,
+    told: Condvar,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Stock {}
+// SAFETY: as above.
+unsafe impl Sync for Stock {}
+
+impl Stock {
+    fn new(device: &ID3D12Device) -> Arc<Stock> {
+        let stock = Arc::new(Stock { device: device.clone(), books: Mutex::default(), told: Condvar::new() });
+        let its = stock.clone();
+        // (Without the thread each is made when it is needed.)
+        let _ = std::thread::Builder::new().name("pc-field-memory".into()).spawn(move || its.work());
+        stock
+    }
+
+    fn books(&self) -> MutexGuard<'_, (Vec<ID3D12Heap>, bool)> {
+        self.books.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn work(&self) {
+        loop {
+            let b = self.told.wait_while(self.books(), |(ready, over)| ready.len() >= AHEAD && !*over).unwrap_or_else(|e| e.into_inner());
+            if b.1 {
+                return;
+            }
+            drop(b);
+            match self.make() {
+                Ok(heap) => self.books().0.push(heap),
+                // (Whoever needs one at once says the same.)
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
+            }
+        }
+    }
+
+    fn make(&self) -> Result<ID3D12Heap, String> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            ..Default::default()
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a plain creation.
+        unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
+        let heap = heap.ok_or("no memory for a field")?;
+        card::stays(&self.device, &heap, true);
+        Ok(heap)
+    }
+
+    fn take(&self) -> Result<ID3D12Heap, String> {
+        let ready = self.books().0.pop();
+        self.told.notify_one();
+        ready.map_or_else(|| self.make(), Ok)
+    }
+
+    /// One nothing leads to any more: it is kept, if there are not too many.
+    fn give(&self, heap: ID3D12Heap) {
+        let mut b = self.books();
+        if b.0.len() < 2 * AHEAD && !card::short() {
+            b.0.push(heap);
+        }
+    }
+}
+
 /// See the module. Places are counted from its beginning.
 pub(super) struct Field {
-    device: ID3D12Device,
+    stock: Arc<Stock>,
     mapper: Arc<Mapper>,
     resource: ID3D12Resource,
     pub(super) va: u64,
@@ -74,6 +149,8 @@ unsafe impl Sync for Field {}
 
 impl Drop for Field {
     fn drop(&mut self) {
+        self.stock.books().1 = true;
+        self.stock.told.notify_all();
         self.mapper.settle();
     }
 }
@@ -137,7 +214,7 @@ impl Field {
                 taken: 0,
                 backed: 0,
             };
-            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
+            Ok(Field { stock: Stock::new(device), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
         }
     }
 
@@ -177,17 +254,7 @@ impl Field {
             if b.blocks[n].heap.is_some() {
                 continue;
             }
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: BLOCK,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-                ..Default::default()
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: a plain creation.
-            unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
-            let heap = heap.ok_or("no memory for a field")?;
-            card::stays(&self.device, &heap, true);
+            let heap = self.stock.take()?;
             self.map(n, Some(&heap));
             b.blocks[n].heap = Some(heap);
             b.backed += 1;
@@ -255,7 +322,9 @@ impl Field {
             b.gone.extend(freed.into_iter().map(|h| (sent, h)));
         }
         while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
-            b.gone.pop_front();
+            if let Some((_, heap)) = b.gone.pop_front() {
+                self.stock.give(heap);
+            }
         }
         (b.leaving.iter().take_while(|(since, ..)| since + FRAMES <= now).map(|&(_, _, bytes, _)| bytes).sum(), went)
     }
