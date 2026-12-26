@@ -267,6 +267,8 @@ pub(crate) struct Host {
     /// value signalled, and the value the copy queue was told to wait for
     /// last ([`Host::copies_behind_tiles`]). Both under the submission lock.
     tiles_fence: ID3D12Fence,
+    /// Where tile mappings go with `LARP_TILE_QUEUE=1` ([`Host::tiles_aside`]).
+    tiles_queue: Option<ID3D12CommandQueue>,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
@@ -4640,6 +4642,13 @@ fn create(
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let tiles_queue: Option<ID3D12CommandQueue> = std::env::var("LARP_TILE_QUEUE")
+            .is_ok_and(|v| v.trim() == "1")
+            .then(|| device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }))
+            .transpose()?;
+        if tiles_queue.is_some() {
+            tracing::info!("tile mappings run on a queue of their own (LARP_TILE_QUEUE)");
+        }
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
@@ -4677,6 +4686,7 @@ fn create(
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
             tiles_fence,
+            tiles_queue,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
             event,
@@ -17652,6 +17662,10 @@ impl Host {
     /// wait. Only after the mapping can a later copy wait on its tile fence.
     /// Every compute submission goes behind the send ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        if let Some(queue) = &self.tiles_queue {
+            self.tiles_aside(queue, send);
+            return;
+        }
         if unmaps || self.tiles_after_copies() {
             self.behind_copies(crate::queues::GRAPHICS);
         }
@@ -17663,12 +17677,54 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
+    /// Whether tile mappings run beside the graphics queue, not in it.
+    pub(crate) fn tiles_run_aside(&self) -> bool {
+        self.tiles_queue.is_some()
+    }
+
+    /// `LARP_TILE_QUEUE=1`: each `UpdateTileMappings` makes its queue stand
+    /// still for some 0.6 ms while Windows changes the page tables, and rows of
+    /// ten and more left the card without work for 9 ms and longer. On a queue
+    /// of their own they run while the graphics queue draws what it was sent
+    /// before (it is usually some milliseconds behind).
+    ///
+    /// All mappings go here, so they run in the order they were decided. They go
+    /// behind every copy sent so far, as in the graphics queue; both host queues
+    /// and every later copy go behind them. Nothing on the card uses what is
+    /// taken out: a chunk is unmapped after two seconds without a user (half a
+    /// second under pressure), and a user is held until its lists have run; a
+    /// buffer that ended waits for the work of its time first
+    /// (`crate::sparse::send`). Under the submission lock.
+    fn tiles_aside(&self, queue: &ID3D12CommandQueue, send: impl FnOnce(&ID3D12CommandQueue)) {
+        self.signal_copies();
+        let copies = self.copy_sent.load(Ordering::Acquire);
+        let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
+        // SAFETY: our queues and fences; each wait is for a value whose signal
+        // is on its queue before.
+        let sent = unsafe {
+            let behind = if self.copy_fence.GetCompletedValue() < copies { queue.Wait(&self.copy_fence, copies) } else { Ok(()) };
+            behind
+                .and_then(|()| {
+                    crate::submitzones::host(|| send(queue));
+                    queue.Signal(&self.tiles_fence, value)
+                })
+                .and_then(|()| self.queues.iter().try_for_each(|q| q.Wait(&self.tiles_fence, value)))
+        };
+        if let Err(e) = sent {
+            fail_hr(e.code(), format_args!("the tile mappings could not be put on a queue of their own ({e})"));
+        }
+        self.tiles_sent.store(value, Ordering::Relaxed);
+    }
+
     /// A send updated tile mappings of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
     /// the submissions.
     pub(crate) fn geometry_tiles_sent(&self) {
+        if self.tiles_queue.is_some() {
+            return; // Signalled with the mappings.
+        }
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {

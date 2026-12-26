@@ -776,6 +776,9 @@ pub(crate) fn send(host: &crate::host::Host) {
     if mappings.is_empty() {
         return;
     }
+    if crate::sparse::said() {
+        tracing::info!(what = "shared", calls = mappings.len(), tiles = mappings.iter().map(|m| u64::from(m.tiles)).sum::<u64>(), "tile mappings (LARP_TILE_LOG)");
+    }
     host.tiles_send(false, |queue| {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
