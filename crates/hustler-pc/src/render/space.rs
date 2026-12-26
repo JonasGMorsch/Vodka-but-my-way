@@ -62,9 +62,10 @@ pub(crate) const STEP: u64 = 2 << 30;
 pub(crate) const GRANULE: u64 = 64 << 10;
 /// Granules between the beginnings of two windows.
 const PER: u64 = STEP / GRANULE;
-/// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
-/// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-const HEAP: u64 = 4 << 20;
+/// The size of a heap whose granules are dealt out one by one. (Memory of the card that the processor sees takes 0.35 ms to make for each MiB and
+/// 0.25 ms to give back, in heaps of whatever size. But each heap that a batch of mappings has some of is a call of its own, and Windows does those one
+/// after the other, 0.25 ms each, while lists wait: with 4 MiB the card stood still for up to 22 ms when a street came into sight.)
+const HEAP: u64 = if cfg!(test) { 4 << 20 } else { 32 << 20 };
 /// It, or what `LARP_PC_RENDER_HEAP_MIB` says: the queue is asked once for each heap, so that few large ones are fewer calls.
 fn heap_bytes() -> u64 {
     static BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
@@ -73,6 +74,12 @@ fn heap_bytes() -> u64 {
     });
     *BYTES
 }
+/// Whether an address gets the memory back that it showed the last time, if nobody has it, and what a place shows already is not mapped again
+/// (`LARP_PC_SAME_TILES=0`: the first free memory, and all of it mapped, as before).
+fn same_tiles() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_SAME_TILES").map_or(true, |v| v.trim() != "0"));
+    *ON
+}
 fn left_twice() -> bool {
     static AS_BEFORE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_LEFT_TWICE").is_ok_and(|v| v.trim() == "1"));
     *AS_BEFORE
@@ -80,9 +87,9 @@ fn left_twice() -> bool {
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
-const LOW: usize = (32 << 20) / GRANULE as usize;
+const LOW: usize = (if cfg!(test) { 32 << 20 } else { 64 << 20 }) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good.
-const SPARE: usize = 12;
+const SPARE: usize = if cfg!(test) { 12 } else { 2 };
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -187,6 +194,8 @@ struct Backing {
     shown: HashMap<Place, (u32, u32)>,
     /// Tiles with nothing in them: heap and number.
     free: BTreeSet<(u32, u32)>,
+    /// The last one dealt out: the next comes behind it, so that what was left lately still lies where it did.
+    dealt: (u32, u32),
     /// Where each granule's memory lies.
     places: HashMap<u64, (u32, u32)>,
     /// How many hold each granule that somebody holds.
@@ -328,6 +337,8 @@ pub(crate) struct Counts {
     pub(crate) ahead: AtomicU64,
     pub(crate) at_once: AtomicU64,
     pub(crate) mappings: AtomicU64,
+    /// Granules whose place showed their memory already.
+    pub(crate) known: AtomicU64,
     pub(crate) mapping_us: AtomicU64,
     /// Granules a second window has too.
     pub(crate) over_seams: AtomicU64,
@@ -454,6 +465,7 @@ impl Space {
                 gone: VecDeque::new(),
                 shown: HashMap::new(),
                 free: BTreeSet::new(),
+                dealt: (0, 0),
                 places: HashMap::new(),
                 held: HashMap::new(),
                 meant: HashMap::new(),
@@ -1227,6 +1239,23 @@ impl Space {
         Some(heap)
     }
 
+    /// A free tile for a granule: the one its place in the window shows still, or the next free one; when the card's memory is short the first of all, so
+    /// that the heaps behind it run empty.
+    fn tile_for(b: &mut Backing, g: u64) -> Option<(u32, u32)> {
+        if !same_tiles() || card::short() {
+            return b.free.pop_first();
+        }
+        if let Some(&tile) = b.shown.get(&((g / PER) as u32, 0, (g % PER) as u32))
+            && b.free.remove(&tile)
+        {
+            return Some(tile);
+        }
+        let tile = b.free.range((std::ops::Bound::Excluded(b.dealt), std::ops::Bound::Unbounded)).next().or_else(|| b.free.first()).copied()?;
+        b.free.remove(&tile);
+        b.dealt = tile;
+        Some(tile)
+    }
+
     /// (Under the backing's lock. `instead`: also behind what is shown in place, which it is no longer then.)
     fn back_locked(&self, b: &mut Backing, address: u64, len: u64, instead: bool) -> Result<(), String> {
         if !Self::holds(address, len) || len > STEP {
@@ -1253,8 +1282,7 @@ impl Space {
                         self.counts.at_once.fetch_add(1, Relaxed);
                         slow::spent(On::Heaps, hurry.elapsed());
                     }
-                    // (The first ones first: the heaps behind them run empty.)
-                    let tile = b.free.pop_first().ok_or("no tile")?;
+                    let tile = Self::tile_for(b, g).ok_or("no tile")?;
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
                 }
@@ -1304,6 +1332,21 @@ impl Space {
 
     /// Shows the runs' tiles in their windows. Queues that run lists wait for it ([`Mapper::before`]); nobody does here.
     fn map(&self, b: &mut Backing, mut runs: Vec<Run>) -> Result<(), String> {
+        if same_tiles() {
+            let mut new = Runs::default();
+            let mut known = 0;
+            for r in &runs {
+                for i in 0..r.tiles {
+                    if b.shown.get(&(r.window as u32, r.earlier as u8, r.to + i)) == Some(&(r.heap, r.from + i)) {
+                        known += 1;
+                    } else {
+                        new.add(r.window, r.earlier, r.to + i, (r.heap, r.from + i));
+                    }
+                }
+            }
+            self.counts.known.fetch_add(known, Relaxed);
+            runs = new.0;
+        }
         if runs.is_empty() {
             return Ok(());
         }
@@ -1609,7 +1652,7 @@ impl Space {
         };
         format!(
             "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
-             when needed at once; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
+             when needed at once; at most {}; {} went back; {} mappings, {} granules were mapped so already, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
             (c.backed.load(Relaxed) - c.given_back.load(Relaxed)) >> 20,
             mib(&c.heaps),
             c.ahead.load(Relaxed),
@@ -1617,6 +1660,7 @@ impl Space {
             mib(&c.heaps_most),
             c.heaps_gone.load(Relaxed),
             c.mappings.load(Relaxed),
+            c.known.load(Relaxed),
             c.mapping_us.load(Relaxed) / 1000,
             c.over_seams.load(Relaxed),
             c.writes.load(Relaxed),
