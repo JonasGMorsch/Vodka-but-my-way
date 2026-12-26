@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::ends::Ends;
-use super::engine::{self, Engine, Pipe, Roots, at, block};
+use super::engine::{self, Engine, Pipe, Roots, TableLayout, at, block};
 use super::fast::Map;
 use super::kept::Kept;
 use super::clock;
@@ -218,6 +218,10 @@ counts! {
     /// Tables put together for a draw, their words, and ready ones that needed words of their own.
     tables,
     table_words,
+    /// Tables the engine bound something for that had it already, and entries that stayed and those that were others.
+    tables_same,
+    cells_kept,
+    cells_new,
     ready_copied,
     /// Tables the engine has made itself, bound anew.
     ready,
@@ -425,7 +429,7 @@ impl Renderer {
         whys.truncate(16);
         format!(
             "recorded: {} draws, {} dispatches ({} of both with arguments of the card's, {} of far windows after a wait), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
-             their quad mask; {} tables of {} words, {} ready ones ({} copied); {} runs of views copied, {} kept, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
+             their quad mask; {} tables of {} words ({} more were the same as before; {} entries stayed, {} were others), {} ready ones ({} copied); {} runs of views copied, {} kept, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
              many; {whys:?}",
             n(&c.draws),
             n(&c.dispatches),
@@ -441,6 +445,9 @@ impl Renderer {
             n(&c.masked),
             n(&c.tables),
             n(&c.table_words),
+            n(&c.tables_same),
+            n(&c.cells_kept),
+            n(&c.cells_new),
             n(&c.ready),
             n(&c.ready_copied),
             n(&c.runs),
@@ -499,6 +506,10 @@ struct Table {
     /// The slot of the first record of a ready table; [`NONE`]: the cells say what is in it.
     run: u32,
     cells: Vec<Cell>,
+    /// For each cell that was looked up the record's words as they were then, if it is one made for a draw.
+    said: Vec<[u64; 4]>,
+    /// [`Views::turned`] when the cells were begun.
+    turned: u64,
     /// A number no other content has (0: there is no table).
     stamp: u64,
     /// Words written for it: whether with raw views' shifts, for whose special entries (a plan's address; 0: nobody's), and where.
@@ -817,7 +828,11 @@ impl Recorder {
         if std::mem::replace(&mut self.went, r.views.went()) != self.went {
             self.copies.clear();
         }
-        self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
+        // (What was looked up for another list may lie in room that is dealt out again.)
+        self.tables.iter_mut().flatten().for_each(|t| {
+            t.dirty = true;
+            t.cells.clear();
+        });
         self.tracker.enter();
         true
     }
@@ -1725,7 +1740,14 @@ impl Recorder {
         if !t.dirty && t.stamp != 0 && t.layout == layout.address() && t.ready == ready {
             return;
         }
-        (t.dirty, t.layout, t.ready) = (false, layout.address(), ready);
+        let turned = r.views.turned();
+        if ready == 0 && t.ready == 0 && t.layout == layout.address() && t.stamp != 0 && t.run == NONE && !t.cells.is_empty() && t.turned == turned && keeps() != 0 {
+            t.dirty = false;
+            // SAFETY: the caller's; a layout of the engine's.
+            unsafe { self.table_again(pipe, n, i, layout) };
+            return;
+        }
+        (t.dirty, t.layout, t.ready, t.turned) = (false, layout.address(), ready, turned);
         t.words.clear();
         t.cells.clear();
         if ready != 0 {
@@ -1745,6 +1767,7 @@ impl Recorder {
         unsafe {
             let size = layout.size();
             t.cells.resize(size as usize, EMPTY);
+            t.said.resize(t.said.len().max(size as usize), [0; 4]);
             if ready != 0 {
                 return;
             }
@@ -1761,12 +1784,67 @@ impl Recorder {
         self.tally.tables += 1;
     }
 
+    /// The same table with something bound anew: only what is another view now is looked up again. (The engine says "table 1" and means one constant buffer
+    /// of ten entries, nearly always.) A record made for a draw is the same if its words are, wherever it lies.
+    unsafe fn table_again(&mut self, pipe: Pipe, n: usize, i: usize, layout: TableLayout) {
+        let r = self.shared();
+        let mut others = 0;
+        let mut kept = 0;
+        // SAFETY: the caller's; a layout of the engine's.
+        unsafe {
+            let (counts, mut lines) = layout.lines();
+            for (kind, count) in counts.into_iter().enumerate() {
+                for line in lines.by_ref().take(count) {
+                    let record = r.engine.record(self.ctx, pipe, kind, line);
+                    let place = self.persistent(record);
+                    let t = &mut self.tables[n][i];
+                    let Some(c) = t.cells.get_mut(line.entry as usize) else { continue };
+                    let same = if !c.known {
+                        // (Nobody asked for it, so nothing was made with it.)
+                        c.record = record;
+                        continue;
+                    } else if record == 0 || c.record == 0 {
+                        c.record == record
+                    } else if let Some(place) = place {
+                        let slot = r.views.of(place);
+                        c.record == record && c.slot == slot && c.va == r.views.va(slot)
+                    } else {
+                        t.said[line.entry as usize] == get::<[u64; 4]>(record as usize) && !persistent_in(r, c.record)
+                    };
+                    if !same {
+                        *c = Cell { record, known: false, ..EMPTY };
+                        others += 1;
+                        continue;
+                    }
+                    c.record = record;
+                    kept += 1;
+                    if keeps() == 2 && place.is_none() && record != 0 {
+                        let was = *c;
+                        let now = self.look_up(record);
+                        // (Its slot may have given it an address since.)
+                        if was.short != now.short || now.va != 0 && was.va != now.va {
+                            r.why_of("an entry was kept that is another now", || format!("{was:x?} {now:x?} {}", r.of_record(record)));
+                        }
+                    }
+                }
+            }
+        }
+        self.tally.cells_kept += kept;
+        self.tally.cells_new += others;
+        if others == 0 {
+            self.tally.tables_same += 1;
+            return;
+        }
+        self.stamps += 1;
+        let t = &mut self.tables[n][i];
+        t.stamp = 2 << 40 | self.stamps;
+        t.words.clear();
+        self.tally.tables += 1;
+    }
+
     /// The persistent place of a record of the engine's, if it has one.
     fn persistent(&self, record: u64) -> Option<u32> {
-        // SAFETY: a variable of the engine's.
-        let first = unsafe { get::<u64>(self.r.engine.views) };
-        let place = record.wrapping_sub(first) / 32;
-        (place < u64::from(TITLE)).then_some(place as u32)
+        persistent_place(&self.r, record)
     }
 
     /// The entry of a table, looked up.
@@ -1787,8 +1865,12 @@ impl Recorder {
             return c;
         }
         // SAFETY: the caller's: a record the engine wrote.
+        let said = if c.record == 0 || persistent_in(&self.r, c.record) { [0; 4] } else { unsafe { get::<[u64; 4]>(c.record as usize) } };
+        // SAFETY: as above.
         let c = unsafe { self.look_up(c.record) };
-        self.tables[n][i].cells[entry as usize] = c;
+        let t = &mut self.tables[n][i];
+        t.cells[entry as usize] = c;
+        t.said[entry as usize] = said;
         c
     }
 
@@ -2243,6 +2325,31 @@ impl Recorder {
             (first, shifts)
         }
     }
+}
+
+/// The persistent place of a record of the engine's, if it has one.
+#[inline]
+fn persistent_place(r: &Renderer, record: u64) -> Option<u32> {
+    // SAFETY: a variable of the engine's.
+    let first = unsafe { get::<u64>(r.engine.views) };
+    let place = record.wrapping_sub(first) / 32;
+    (place < u64::from(TITLE)).then_some(place as u32)
+}
+
+#[inline]
+fn persistent_in(r: &Renderer, record: u64) -> bool {
+    persistent_place(r, record).is_some()
+}
+
+/// `LARP_PC_KEEP_CELLS`: 0: a table the engine binds something for is looked up as a whole, as before. 2: what stays is looked up all the same, and the log
+/// says where it is another (always in tests).
+#[inline]
+fn keeps() -> u8 {
+    static KEEPS: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        let usual = if cfg!(test) { 2 } else { 1 };
+        std::env::var("LARP_PC_KEEP_CELLS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(usual)
+    });
+    *KEEPS
 }
 
 /// `LARP_PC_RENDER_SKIP=<hash>+<hash>`: dispatches of these programs are left out (to find the one a card stops at).

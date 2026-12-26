@@ -385,6 +385,8 @@ pub(crate) struct Views {
     frame: AtomicU64,
     /// [`Views::let_go_of`].
     went: AtomicU64,
+    /// How often a texture was another from one moment on: born, or ours in place of the files'.
+    moved: AtomicU64,
     pub(crate) blocks: Blocks,
     copies: Mutex<Copies>,
     /// The card's address of their memory, and the short one.
@@ -441,6 +443,7 @@ impl Views {
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
+            moved: AtomicU64::new(0),
             blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK)),
             copies_at: (copies.va, copies.short),
             copies: Mutex::new(Copies {
@@ -1069,6 +1072,7 @@ impl Views {
 
     /// A texture of the files' kind is ours from now on: the slots that show it are written anew. How many there were.
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
+        self.moved.fetch_add(1, Release);
         let slots = self.shows.all_of([object as u64, address], |slot| self.turns[slot as usize].load(Relaxed));
         for (slot, r) in &slots {
             {
@@ -1082,6 +1086,7 @@ impl Views {
 
     /// Something is done with the texture of an object for the first time: the slots that were to show it do from now on.
     pub(crate) fn born(&self, object: usize) {
+        self.moved.fetch_add(1, Release);
         let Some(all) = self.unborn().remove(&object) else { return };
         for v in all {
             {
@@ -1195,6 +1200,12 @@ impl Views {
     #[inline]
     fn of_ring(slot: u32) -> bool {
         slot >= TITLE
+    }
+
+    /// Changes whenever a view of a texture that was made for a draw may have to be another one from now on.
+    #[inline]
+    pub(crate) fn turned(&self) -> u64 {
+        self.went.load(Acquire).wrapping_add(self.moved.load(Acquire))
     }
 
     /// Changes whenever textures went from under the views.
