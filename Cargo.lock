@@ -219,6 +219,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hustler-input"
+version = "0.1.0"
+dependencies = [
+ "larp-core",
+ "larp-game",
+ "larp-loader",
+ "larp-pe",
+ "tracing",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "hustler-pc"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hustler-input",
+ "hustler-sound",
+ "larp-core",
+ "larp-deflate",
+ "larp-formats",
+ "larp-game",
+ "larp-loader",
+ "larp-pe",
+ "larp-shader",
+ "memchr",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "hustler-sound"
+version = "0.1.0"
+dependencies = [
+ "larp-formats",
+ "larp-loader",
+ "larp-opus",
+ "larp-pe",
+ "tracing",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "iced-x86"
 version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
