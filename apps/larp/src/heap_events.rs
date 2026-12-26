@@ -311,7 +311,8 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 /// heaps 4 and 5 as the card's own, the transient pool, and the flip.
 extern "system" fn flipping() -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
+    let title: extern "system" fn() -> u64 = unsafe { original(FLIP) };
+    let original = || crate::title_opt::small_cuts::frame_heaps_flip(|| title());
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
     if !heapfeed::on() {

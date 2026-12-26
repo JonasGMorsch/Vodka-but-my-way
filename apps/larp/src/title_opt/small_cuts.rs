@@ -174,8 +174,12 @@ unsafe extern "win64" fn alloc(size: u64, top: u8, alignment: u32, stride: u64, 
 // (12/26). Here a thread takes 16 KB at once and gives out of that. Each heap
 // has a few buffers in turn; `26784b0` goes on to the next at a frame's start
 // and sets the words, and all blocks end there (`cc8170` makes the heaps, once).
-// The title reads the words back in one place (`2678250`), for how far a heap
-// is used: a block counts as used whole.
+//
+// Only what is given out from a heap's top (three quarters of it: what the
+// draws are built from, for the processor alone). What is given out from the
+// bottom goes to the card in two parts, up to where the heap was used when a
+// job wrote it back (`2678250`) and from there on (`heap_events`' flip): a
+// piece of a block taken before that job would be in neither.
 
 /// `LARP_FRAME_BLOCKS`: bytes a thread takes at once, in KB (0: off).
 fn block_bytes() -> u32 {
@@ -187,11 +191,6 @@ fn block_bytes() -> u32 {
 const HEAPS: usize = 6;
 /// Blocks are taken only while a heap has room for this many more.
 const SPARE: u32 = 64;
-
-const FRAME_BEGINS: usize = 0x0267_84b0;
-const HEAP_SIZES: usize = 0x077ae260;
-const HEAP_BUFFERS: usize = 0x077ae280;
-const HEAP_TURNS: usize = 0x077ae304;
 
 /// Moves when the words are set anew; 0 until they were first. (Alone on its
 /// lines: every piece given out reads it.)
@@ -210,17 +209,17 @@ struct Block {
 }
 
 thread_local! {
-    static BLOCKS: std::cell::UnsafeCell<[Block; 2 * HEAPS]> =
-        const { std::cell::UnsafeCell::new([Block { epoch: 0, word: 0, start: 0, base: 0 }; 2 * HEAPS]) };
+    static BLOCKS: std::cell::UnsafeCell<[Block; HEAPS]> =
+        const { std::cell::UnsafeCell::new([Block { epoch: 0, word: 0, start: 0, base: 0 }; HEAPS]) };
 }
 
-/// Takes `size` bytes on 128 of the heap for a thread.
+/// Takes `size` bytes on 128 from the heap's top for a thread.
 ///
 /// # Safety
 /// `word` is the heap's; `base` as in [`alloc`].
 #[cold]
 #[inline(never)]
-unsafe fn take_block(word: *mut u64, size: u32, top: bool, base: u64) -> Option<u64> {
+unsafe fn take_block(word: *mut u64, size: u32, base: u64) -> Option<u64> {
     // SAFETY: the caller's.
     unsafe {
         let mut old = read_to_write(word);
@@ -229,7 +228,7 @@ unsafe fn take_block(word: *mut u64, size: u32, top: bool, base: u64) -> Option<
             if left / SPARE < size {
                 return None;
             }
-            let (from, new) = room(old, size, top, base, 127)?;
+            let (from, new) = room(old, size, true, base, 127)?;
             match AtomicU64::from_ptr(word).compare_exchange(old, new, Ordering::SeqCst, Ordering::Relaxed) {
                 Ok(_) => return Some(u64::from(from + size) << 32 | u64::from(from)),
                 Err(now) => old = now,
@@ -247,12 +246,12 @@ unsafe extern "win64" fn alloc_own(size: u64, top: u8, alignment: u32, stride: u
         let align = *(at(ALIGNMENTS) as *const u64).add(alignment as usize);
         let mask = align.max(stride).wrapping_sub(1);
         // (`size` is 32 bits to the title too.)
-        if epoch != 0 && h < HEAPS && size as u32 <= whole / 4 && mask < 1024 && align.is_power_of_two() && stride.is_power_of_two() {
-            let own = BLOCKS.with(|b| b.get().cast::<Block>().add(2 * h + usize::from(top != 0)));
+        if epoch != 0 && top != 0 && h < HEAPS && size as u32 <= whole / 4 && mask < 1024 && align.is_power_of_two() && stride.is_power_of_two() {
+            let own = BLOCKS.with(|b| b.get().cast::<Block>().add(h));
             for _ in 0..2 {
                 let block = &mut *own;
                 if block.epoch == epoch
-                    && let Some((from, left)) = room(block.word, size as u32, top != 0, block.base, mask)
+                    && let Some((from, left)) = room(block.word, size as u32, true, block.base, mask)
                 {
                     block.word = left;
                     return block.start.wrapping_add(from.into());
@@ -261,7 +260,7 @@ unsafe extern "win64" fn alloc_own(size: u64, top: u8, alignment: u32, stride: u
                 let base = u64::from(*(at(HEAP_OFFSETS) as *const u32).add(h))
                     .wrapping_add(start)
                     .wrapping_sub(*(at(HEAP_ORIGINS) as *const u64).add(3 * h));
-                let Some(word) = take_block((at(HEAP_WORDS) as *mut u64).add(h), whole, top != 0, base) else { break };
+                let Some(word) = take_block((at(HEAP_WORDS) as *mut u64).add(h), whole, base) else { break };
                 *own = Block { epoch, word, start, base };
             }
         }
@@ -269,36 +268,41 @@ unsafe extern "win64" fn alloc_own(size: u64, top: u8, alignment: u32, stride: u
     }
 }
 
-/// `26784b0`: each heap goes on to its next buffer, all of it free. Blocks
-/// end before that and after: one taken in between is of neither frame.
-unsafe extern "win64" fn frame_begins() {
+/// Around the title's `26784b0`, where each heap goes on to its next buffer,
+/// all of it free (`heap_events` has that function's hook): blocks end before
+/// it and after, as one taken in between is of neither frame. Without that
+/// hook no block is ever given out.
+pub(crate) fn frame_heaps_flip<R>(flip: impl FnOnce() -> R) -> R {
     // The least room any frame left in each heap: full, the title stops.
     static LEAST: [AtomicU32; HEAPS] = [const { AtomicU32::new(u32::MAX) }; HEAPS];
+    static FRAMES: AtomicU32 = AtomicU32::new(0);
     let next = || {
         if EPOCH.0.fetch_add(1, Ordering::SeqCst) == u32::MAX {
             EPOCH.0.fetch_add(1, Ordering::SeqCst);
         }
     };
-    next();
-    for (h, least) in LEAST.iter().enumerate() {
-        // SAFETY: the title's own tables, as its code here reads and writes them.
-        unsafe {
-            let turn = (at(HEAP_TURNS) as *mut u8).add(h);
-            let buffers = *(at(HEAP_BUFFERS) as *const u32).add(h);
-            let now = (u32::from(*turn) + 1).checked_rem(buffers).unwrap_or(0) as u8;
-            *turn = now;
-            *(at(HEAP_BASES) as *mut u64).add(h) = *(at(HEAP_ORIGINS) as *const u64).add(3 * h + usize::from(now));
-            let word = AtomicU64::from_ptr((at(HEAP_WORDS) as *mut u64).add(h));
-            let was = word.swap(u64::from(*(at(HEAP_SIZES) as *const u32).add(h)) << 32, Ordering::SeqCst);
-            least.fetch_min(((was >> 32) as u32).saturating_sub(was as u32), Ordering::Relaxed);
+    if BASE.load(Ordering::Acquire) != 0 {
+        for (h, least) in LEAST.iter().enumerate() {
+            // SAFETY: the title's word, aligned, as `alloc` uses it.
+            let word = unsafe { AtomicU64::from_ptr((at(HEAP_WORDS) as *mut u64).add(h)) }.load(Ordering::Relaxed);
+            let left = ((word >> 32) as u32).saturating_sub(word as u32);
+            if word != 0 && left < least.load(Ordering::Relaxed) {
+                least.store(left, Ordering::Relaxed);
+                if left < 2 << 20 && h < 4 {
+                    tracing::info!(heap = h, left_kb = left / 1024, bottom_kb = word as u32 / 1024, top_from_kb = (word >> 32) / 1024, "a frame memory heap was nearly full");
+                }
+            }
+        }
+        let frames = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if frames == 100 || frames.is_multiple_of(1000) {
+            let least = LEAST.each_ref().map(|l| l.load(Ordering::Relaxed) / 1024);
+            tracing::info!(frames, blocks_kb = block_bytes() / 1024, least_left_kb = ?least, "frame memory (LARP_FRAME_BLOCKS)");
         }
     }
     next();
-    let n = EPOCH.0.load(Ordering::Relaxed);
-    if n == 200 || n.is_multiple_of(4000) {
-        let least = LEAST.each_ref().map(|l| l.load(Ordering::Relaxed) / 1024);
-        tracing::info!(frames = n / 2, kb = block_bytes() / 1024, least_left_kb = ?least, "frame memory given out from each thread's own block (LARP_FRAME_BLOCKS)");
-    }
+    let out = flip();
+    next();
+    out
 }
 
 // 4d9edf0 and 4e51f40 -------------------------------------------------------
@@ -1056,16 +1060,12 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 25] {
+fn sites() -> [Site; 24] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
         s(ALLOC, "frame memory", 0x31e30, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57],
             New::Around(if block_bytes() != 0 { alloc_own as *const () } else { alloc as *const () } as usize, &ALLOC_AS_WAS)),
-        // movzx eax, byte [rip + ..]; xor edx, edx; lea rcx, [rip + ..]
-        s(if block_bytes() != 0 { ALLOC } else { 0 }, "frame memory's start", FRAME_BEGINS,
-            &[0x0f, 0xb6, 0x05, 0x4d, 0x5e, 0x13, 0x05, 0x31, 0xd2, 0x48, 0x8d, 0x0d, 0x10, 0x5d, 0x13, 0x05],
-            New::Instead(frame_begins as *const () as usize)),
         // and edx, 0xfffffff; cmp edx, 0xfffffff; je
         s(MARK, "mark", 0x4d9edf0,
             &[0x81, 0xe2, 0xff, 0xff, 0xff, 0x0f, 0x81, 0xfa, 0xff, 0xff, 0xff, 0x0f, 0x74, 0x3c],
@@ -2474,26 +2474,16 @@ larp_test_walk:
             }
             ALLOC_AS_WAS.store(full as *const () as usize, Ordering::Release);
             const H: usize = 5;
-            // The start of a frame, the title's way and ours, on the same data.
-            let mut rng = Rng(0x0bad_cafe_1234_5677);
-            let begins_was: unsafe extern "win64" fn() = std::mem::transmute(at(FRAME_BEGINS));
-            let tables = at(HEAP_ORIGINS) as *mut [u8; 0x1b0];
-            for _ in 0..20_000 {
-                for b in &mut *tables {
-                    *b = rng.next() as u8;
-                }
-                for h in 0..HEAPS {
-                    let buffers = rng.below(3) as u32 + 1;
-                    (at(HEAP_BUFFERS) as *mut u32).add(h).write(buffers);
-                    (at(HEAP_TURNS) as *mut u8).add(h).write(rng.below(buffers.into()) as u8);
-                }
-                let before = tables.read();
-                begins_was();
-                let theirs = tables.read();
-                tables.write(before);
-                frame_begins();
-                assert!(theirs == tables.read());
+            const HEAP_SIZES: usize = 0x077ae260;
+            const HEAP_BUFFERS: usize = 0x077ae280;
+            const HEAP_TURNS: usize = 0x077ae304;
+            const FLIP: usize = 0x0267_84b0;
+            // (Every heap has a buffer at least: the title divides by that.)
+            for h in 0..HEAPS {
+                (at(HEAP_BUFFERS) as *mut u32).add(h).write(1);
             }
+            let title_flip: unsafe extern "win64" fn() = std::mem::transmute(at(FLIP));
+            let frame_begins = || frame_heaps_flip(|| title_flip());
             // Workers that stay, some of them idle for whole rounds of the
             // heap's buffers: what they held of one is not of a later frame.
             for frame in 1..=40u64 {
@@ -2536,10 +2526,10 @@ larp_test_walk:
                 (at(HEAP_SIZES) as *mut u32).add(H).write(0x400_0000);
                 frame_begins();
                 if frame % 7 < 3 { continue; }
-                let a = alloc_own(256, 0, 0, 16, H as u32);
+                let a = alloc_own(256, 1, 0, 16, H as u32);
                 let turn = usize::from((at(HEAP_TURNS) as *const u8).add(H).read());
                 assert_eq!((a - 0x2_0000_0000) / 0x1000_0000, turn as u64);
-                // The first piece of a frame lies at the buffer's very start.
+                // The first piece of a frame lies at the buffer's very end.
                 assert!(last[turn] == 0 || last[turn] == a, "{a:#x} after {:#x}", last[turn]);
                 last[turn] = a;
             }
@@ -2547,7 +2537,7 @@ larp_test_walk:
                 (at(HEAP_WORDS) as *mut u64).add(H).write(0x7fff_ff00 << 32);
                 EPOCH.0.fetch_add(2, Ordering::SeqCst);
                 let (n, t) = (100_000u64, std::time::Instant::now());
-                std::thread::scope(|s| (0..12).for_each(|_| { s.spawn(move || (0..n).for_each(|_| { f(64, 0, 0, 16, H as u32); })); }));
+                std::thread::scope(|s| (0..12).for_each(|_| { s.spawn(move || (0..n).for_each(|_| { f(64, 1, 0, 16, H as u32); })); }));
                 println!("frame memory, {name}: 12 threads, {:.1} ns a piece", t.elapsed().as_nanos() as f64 / n as f64);
             }
         }
