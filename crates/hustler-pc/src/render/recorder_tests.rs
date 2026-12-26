@@ -482,6 +482,9 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         d.rec.dispatch([1, 1, 1], None);
         d.rec.tell();
         assert_eq!(d.count(|c| &c.tables), before[0] + 1);
+        // (Four that wrote the same words with nothing between them: which of them is last in memory is the card's affair. Once more in a list by itself.)
+        d.rec.end();
+        d.rec.dispatch([1, 1, 1], None);
     }
     (want[0], want[1]) = (77, 99);
     assert_eq!(d.results(want.len()), want);
