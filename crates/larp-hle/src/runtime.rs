@@ -1,7 +1,7 @@
 //! Process-wide state the implementations need.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);

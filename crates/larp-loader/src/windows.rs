@@ -86,10 +86,10 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     }
     // SAFETY: just mapped, and no title code has run.
     unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
-    if !loaded.info.is_dll() && crate::large_code::wanted() {
+    if !loaded.info.is_dll() && let Some(what) = crate::large_code::wanted() {
         // After the two steps above, which protect all of the code in one call.
         // SAFETY: no title code has run, and nothing else knows the image yet.
-        unsafe { crate::large_code::move_image(loaded.base(), &loaded.info) }?;
+        unsafe { crate::large_code::move_image(loaded.base(), &loaded.info, what) }?;
     }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),

@@ -31,11 +31,22 @@ fn recomp_owns(_rva: usize) -> bool {
     false
 }
 
+mod filters;
+mod job_log;
+mod job_order;
+mod job_own;
+mod job_spread;
+mod job_wait;
+mod linger;
+mod lookups;
 mod occluders;
 mod priority_scan;
+mod queue_put;
 mod rt_collector;
+mod rt_records;
 mod skin;
-mod small_cuts;
+pub(crate) mod small_cuts;
+mod triangles;
 
 const TITLE_IMAGE_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -1382,7 +1393,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         u8::from(tanf_on),
         u8::from(scan_on),
     );
-    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on || cuts != 0) {
+    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on || cuts != 0 || job_wait::wanted() || job_own::wanted() || job_spread::wanted() || job_log::wanted() || queue_put::wanted() || linger::wanted() || rt_records::wanted()) {
         return;
     }
     if blake3_hex != TITLE_IMAGE_BLAKE3 {
@@ -1391,6 +1402,16 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     }
 
     TITLE_BASE.store(base, Ordering::Release);
+    if job_own::wanted() {
+        job_own::install(base);
+    } else {
+        job_wait::install(base);
+        job_spread::install(base);
+    }
+    job_log::install(base);
+    queue_put::install(base);
+    linger::install(base);
+    rt_records::install(base);
 
     if pso_on {
         let lookup_target = base + PSO_LOOKUP_RVA;

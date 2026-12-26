@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use larp_core::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1364,6 +1364,26 @@ pub(crate) fn prefetch_entry(r: &Record) {
     }
 }
 
+/// What a first use in a list looks at of the kept view itself: what it is
+/// of, its copy, its texture. For a record whose entry was asked for some
+/// records ago ([`prefetch_entry`]), so that its pointer is here by now.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_view(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    let Some(kept) = entry.map(|e| e.view.load(Relaxed)).filter(|p| !p.is_null()) else { return };
+    for field in [std::mem::offset_of!(Kept, view), std::mem::offset_of!(Kept, resolved), std::mem::offset_of!(Kept, texture)] {
+        // SAFETY: hints alone. The view may be let go by now: nothing of it
+        // is read, and a hint to memory given back does not fault.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(kept.cast::<i8>().wrapping_add(field)) };
+    }
+}
+
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
@@ -1787,13 +1807,21 @@ fn carried_entry(r: &Record) -> Option<(u32, u32)> {
 
 /// The place a record carries for bytes of the fed heap in place of a
 /// slot: the words before it are their length and their address.
-const BYTES: u32 = 0xFFFF_FD00;
+pub(crate) const BYTES: u32 = 0xFFFF_FD00;
 
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
 fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     let (lo, hi) = (at as u32, (at >> 32) as u32);
     [len, lo, hi, BYTES, carried_check(r, len, lo, hi, BYTES)]
+}
+
+/// The eight words of a record of view `[i, generation]` that carries the
+/// `len` bytes at `at`.
+#[cfg(any(test, feature = "replay"))]
+pub(crate) fn bytes_record([i, generation]: [u32; 2], at: u64, len: u32) -> [u32; 8] {
+    let [a, b, c, d, e] = bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
+    [crate::descriptor::VIEW_TAG, i, generation, a, b, c, d, e]
 }
 
 /// The bytes of the fed heap record `r` carries, their address and length,
@@ -2813,6 +2841,19 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     })
 }
 
+/// As [`carry`] for a view of a buffer at `address`, `width` bytes long, that
+/// reads `(from, bytes)` of it as bytes (`super::host::bytes_read`), with the
+/// record words `words` of a placed view: the words that name them in the fed
+/// heap; `None` where they are not in it, or in a piece.
+pub(crate) fn carry_fed(address: u64, width: u64, read: (u64, u64), [i, generation]: [u32; 2]) -> Option<[u32; 5]> {
+    if crate::pieces::holds(address, 1) {
+        return None;
+    }
+    let (at, len) = super::host::fed_read(address, width, read)?;
+    ways::add(Way::Bytes);
+    Some(bytes_words(&Record { i, generation, carried: [0; 5] }, at, len))
+}
+
 /// A thread's own: the staging slots it took and has not used, its set of
 /// views of per-frame memory, and the views it made at a bind in that set.
 struct Mine {
@@ -3290,7 +3331,7 @@ pub(crate) enum Way {
 /// `crate::tablefill` counts.
 pub(crate) mod ways {
     use std::cell::Cell;
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::Way;

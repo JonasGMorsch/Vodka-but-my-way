@@ -10,7 +10,7 @@ use larp_shader::{
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{
+use larp_core::sync::{
     Mutex, OnceLock,
     atomic::{AtomicUsize, Ordering},
 };

@@ -88,7 +88,7 @@ use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -286,7 +286,32 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         list.flush_pending_barriers();
-        marked(&list.list, &list.zones, key, scope, name(), timed);
+        let name = name();
+        if TELL.get() != 0 {
+            TELL.set(TELL.get() - 1);
+            tracing::info!("twin log: list {:p} then {name}", std::ptr::from_ref(list));
+        }
+        marked(&list.list, &list.zones, key, scope, name, timed);
+    }
+}
+
+thread_local! {
+    /// How many of the next kinds of work [`mark`] logs on this thread ([`tell`]).
+    static TELL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether [`tell`] logs, and the twins' copies are timed one by one.
+pub(crate) fn telling() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TWIN_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_TWIN_LOG=1`, with `LARP_CARD_TIMES=1`: two frames in 600 log each copy between a depth texture and its twin,
+/// and the four kinds of work recorded behind it: whether anything reads what was copied.
+pub(crate) fn tell(what: impl FnOnce() -> String) {
+    if telling() && crate::frame::current() % 600 < 2 {
+        tracing::info!("twin log: frame {} {}", crate::frame::current(), what());
+        TELL.set(5);
     }
 }
 

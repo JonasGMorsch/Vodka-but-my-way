@@ -426,6 +426,9 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Before the title's code is patched: it compares the bytes it relies on.
+    // SAFETY: the mapped image; no title code runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base(), image.info().size_of_image as usize, None) };
     // Direct guest engine CPU optimizations ported from larp-more-better v0.8.1:
     // content-keyed L1 PSO cache + teardown hook, 44-site byte-verified CAS->lock add/xadd,
     // 0x4d9f200 div4->shr2, fast tanf, 0x4da9ec0 AVX2 scan; each independently toggleable.
@@ -435,7 +438,7 @@ pub fn run(
         title_dir: title_dir.to_owned(),
         cache_dir: images,
         policy,
-        mapped: std::sync::Mutex::new(dlls.clone()),
+        mapped: larp_core::sync::Mutex::new(dlls.clone()),
         lock: LoaderLock::default(),
     };
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
@@ -641,7 +644,7 @@ struct LateDlls {
     cache_dir: std::path::PathBuf,
     policy: larp_loader::UnimplementedPolicy,
     /// Every title DLL mapped so far, to bind new ones against.
-    mapped: std::sync::Mutex<Vec<(String, larp_loader::LoadedImage)>>,
+    mapped: larp_core::sync::Mutex<Vec<(String, larp_loader::LoadedImage)>>,
     lock: LoaderLock,
 }
 
@@ -727,7 +730,7 @@ impl LateDlls {
 /// the thread that holds it.
 #[derive(Default)]
 struct LoaderLock {
-    owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
+    owner: larp_core::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
     free: std::sync::Condvar,
 }
 

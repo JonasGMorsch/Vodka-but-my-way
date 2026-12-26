@@ -125,7 +125,7 @@ pub(super) fn gpu_busy() -> Option<f32> {
 /// F10 samples on demand, even with F9 off. Count the game's frame starts,
 /// so frames added by the swap chain never inflate this rate.
 pub fn settings_stats() -> (Option<f32>, Option<larp_overlay::Vram>) {
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
 
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     let fps = {
@@ -258,7 +258,7 @@ fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
 /// holds the frame rate back). `None` until two readings a second apart.
 /// The thread percentage needs at least one thread common to both readings.
 fn cpu_percent() -> Option<Cpu> {
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
 
     /// One reading: when, this process's kernel + user time, and the PC's
     /// idle and kernel + user time (all in 100 ns units).
@@ -431,7 +431,7 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+    use larp_core::sync::{Condvar, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
     use larp_overlay::perf::{FrameGeneration, FrameWarp, Full, Pipelines};

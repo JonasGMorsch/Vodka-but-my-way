@@ -1,7 +1,7 @@
 // Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use larp_core::sync::{Mutex, MutexGuard, OnceLock};
 
 pub const DWELL_PRESENTS: u64 = 120;
 pub const SETTLE_TOKENS: u32 = 8;

@@ -60,7 +60,7 @@
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use larp_core::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
@@ -6810,7 +6810,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     let moved: Vec<larp_loader::Moved> = s
         .tables
         .iter()
-        .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields, negated: &[] })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.

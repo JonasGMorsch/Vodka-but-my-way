@@ -53,7 +53,8 @@
 //!   may be written, else as one copy. Decided stripe by stripe, a record over
 //!   a stripe's bound could reach submission `n` in one half and `n + 1` in
 //!   the other.
-//! - The `order` locks of the range's stripes, taken from the lowest up, are
+//! - The range's blocks ([`Stripe::hold`]: 1 KB each, or the whole stripe with
+//!   `LARP_HEAP_DIRECT_BLOCKS=0`), taken from the lowest stripe up, are
 //!   held from the decision until the bytes are in the card buffer and
 //!   drained, or until the queued copy is marked and numbered. So of two
 //!   announcements of the same bytes the second one reads title memory after
@@ -84,11 +85,30 @@ use std::sync::atomic::{
     AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
     Ordering::SeqCst,
 };
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0.
 const SPAN: usize = 64 << 10;
+
+/// Bytes of a stripe behind each bit of [`Stripe::busy`].
+const BLOCK: usize = SPAN / u64::BITS as usize;
+
+/// `LARP_HEAP_DIRECT_BLOCKS` (on; `=0`: whole stripes): writers of a stripe
+/// wait for each other only where they share a [`BLOCK`]. Read once.
+fn by_blocks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_HEAP_DIRECT_BLOCKS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The bits of [`Stripe::busy`] for bytes `[from, to)` (`from < to`) of the
+/// heap in stripe `stripe`.
+fn blocks(stripe: usize, from: usize, to: usize) -> u64 {
+    let start = stripe * SPAN;
+    let first = from.saturating_sub(start) / BLOCK;
+    let last = ((to - start).min(SPAN) - 1) / BLOCK;
+    (u64::MAX << first) & (u64::MAX >> (u64::BITS as usize - 1 - last))
+}
 
 /// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
 /// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off: with
@@ -160,13 +180,66 @@ enum Verdict {
 /// One stripe: its marks, and the order of what is decided for it.
 #[repr(align(64))]
 pub(super) struct Stripe {
-    /// Held by [`Marks::place`] for each range that lies in the stripe.
-    order: Mutex<()>,
+    /// The blocks that writers hold now ([`Stripe::hold`]), taken by
+    /// [`Marks::place`] for each range that lies in the stripe.
+    ///
+    /// Writers of other blocks may decide at the same time. The marks take
+    /// that: a write in place is decided before a copy beside it is marked, so
+    /// title memory that the copy bridges is no older than what was announced,
+    /// and what is announced over it later finds the mark and is queued.
+    busy: AtomicU64,
+    /// Threads asleep until some of `busy` is let go.
+    waiting: AtomicUsize,
     copy: AtomicU64,
     direct: AtomicU64,
 }
 
+/// Blocks of a stripe held by one writer.
+struct Held<'a>(&'a Stripe, u64);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        // In one order with the sleeper's count and its look at `busy`.
+        self.0.busy.fetch_and(!self.1, SeqCst);
+        if self.0.waiting.load(SeqCst) != 0 {
+            crate::fence::wake_address(self.0.busy.as_ptr().cast());
+        }
+    }
+}
+
 impl Stripe {
+    /// Takes `blocks` of the stripe, all of them at once, when nobody holds
+    /// any of them.
+    fn hold(&self, blocks: u64) -> Held<'_> {
+        let mut spins = 0u32;
+        loop {
+            let now = self.busy.load(Relaxed);
+            if now & blocks == 0 {
+                if self.busy.compare_exchange_weak(now, now | blocks, SeqCst, Relaxed).is_ok() {
+                    return Held(self, blocks);
+                }
+            } else if spins < 128 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                self.waiting.fetch_add(1, SeqCst);
+                let now = self.busy.load(SeqCst);
+                if now & blocks != 0 {
+                    // SAFETY: both values are live, aligned and of one width.
+                    unsafe {
+                        crate::fence::wait_on_address(
+                            self.busy.as_ptr().cast(),
+                            std::ptr::from_ref(&now).cast(),
+                            size_of::<u64>(),
+                            1,
+                        );
+                    }
+                }
+                self.waiting.fetch_sub(1, SeqCst);
+            }
+        }
+    }
+
     fn check(&self, finished: u64, cut: u64) -> Verdict {
         let (c, d) = (self.copy.load(Acquire), self.direct.load(Acquire));
         if may_write(c, d, finished, cut) {
@@ -276,7 +349,7 @@ impl Marks {
     /// For a heap of `heap_len` bytes mapped at `map` whose first fill is
     /// queued: every stripe waits for its cut.
     fn new(heap_len: usize, map: usize) -> Marks {
-        let stripe = |_| Stripe { order: Mutex::new(()), copy: AtomicU64::new(PENDING), direct: AtomicU64::new(0) };
+        let stripe = |_| Stripe { busy: AtomicU64::new(0), waiting: AtomicUsize::new(0), copy: AtomicU64::new(PENDING), direct: AtomicU64::new(0) };
         Marks {
             stripes: (0..heap_len.div_ceil(SPAN)).map(stripe).collect(),
             map,
@@ -351,7 +424,7 @@ impl Marks {
     /// takes title memory into the mapping it is given, or, where a write in
     /// place is not safe now in every stripe of the range, `queue` queues one
     /// copy of it all and marks the stripes it is given ([`Stripe::queued`]).
-    /// Either runs under the locks of those stripes and must not announce
+    /// Either runs with the range's blocks held and must not announce
     /// anything itself; its result is returned.
     fn place<R>(
         &self,
@@ -366,9 +439,10 @@ impl Marks {
         let stripes = self.stripes(from, to);
         let lane = &self.lanes[lane];
         // From the lowest up, as every other range does: no deadlock.
-        let _order: smallvec::SmallVec<[MutexGuard<'_, ()>; 4]> =
-            stripes.iter().map(|stripe| stripe.order.lock().unwrap_or_else(|e| e.into_inner())).collect();
-        // Entered behind the stripes' locks, so a cut waits for copies under
+        let mask = |stripe| if by_blocks() { blocks(stripe, from, to) } else { u64::MAX };
+        let _order: smallvec::SmallVec<[Held<'_>; 4]> =
+            stripes.iter().enumerate().map(|(i, stripe)| stripe.hold(mask(from / SPAN + i))).collect();
+        // Entered behind the wait for the blocks, so a cut waits for copies under
         // way and not for those that still wait for their turn.
         let writing = lane.enter(&self.epoch);
         let cut = clock.cut.load(Acquire);
@@ -414,7 +488,7 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
 /// Serializes the card-buffer memcpys of writes decided in place under the
-/// feed's lock, in announcement order (the shards' have their stripe's lock). P1 (#5707): concurrent `written` calls otherwise race
+/// feed's lock, in announcement order (the shards' hold their blocks). P1 (#5707): concurrent `written` calls otherwise race
 /// each other's write-combining stores over overlapping ranges. Taken while
 /// the feed's lock is still held (so memcpy order matches decision order)
 /// and released after the bytes land and drain; never the reverse order
@@ -844,11 +918,11 @@ mod tests {
 mod sharded_tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use larp_core::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use super::super::{Event, Shard, wait_for_writers};
-    use super::{Clock, Marks, PENDING, SPAN, Stripe, Verdict, pending, sharded_setting};
+    use super::{BLOCK, blocks, Clock, Marks, PENDING, SPAN, Stripe, Verdict, pending, sharded_setting};
 
     #[test]
     fn sharded_is_on_unless_switched_off() {
@@ -1003,7 +1077,7 @@ mod sharded_tests {
                 let before: [[u64; 2]; 4] = std::array::from_fn(word);
                 let place = |finished: u64| {
                     let queue = |stripes: &[Stripe]| {
-                        assert!(stripes.iter().all(|stripe| stripe.order.try_lock().is_err()), "all of them are held");
+                        assert!(stripes.iter().all(|stripe| stripe.busy.load(Ordering::SeqCst) != 0), "all of them are held");
                         stripes.iter().for_each(|stripe| stripe.queued(4));
                         Way::Queued(stripes.len())
                     };
@@ -1026,8 +1100,45 @@ mod sharded_tests {
         }
     }
 
-    /// Ranges over the same stripes, from either side, take the stripes' locks
-    /// in one order.
+    #[test]
+    fn a_range_holds_the_blocks_it_touches() {
+        assert_eq!(blocks(0, 0, 1), 1);
+        assert_eq!(blocks(0, BLOCK - 1, BLOCK + 1), 3);
+        assert_eq!(blocks(0, 0, SPAN), u64::MAX);
+        assert_eq!(blocks(1, SPAN - 8, 2 * SPAN + 8), u64::MAX);
+        assert_eq!(blocks(0, SPAN - 8, 2 * SPAN + 8), 1 << 63);
+        assert_eq!(blocks(2, SPAN - 8, 2 * SPAN + 8), 1);
+        for (from, to) in [(5 * BLOCK, 6 * BLOCK), (5 * BLOCK + 3, 9 * BLOCK + 1), (63 * BLOCK, SPAN)] {
+            let slow = (0..64).filter(|b| b * BLOCK < to && (b + 1) * BLOCK > from).fold(0u64, |m, b| m | 1 << b);
+            assert_eq!(blocks(3, 3 * SPAN + from, 3 * SPAN + to), slow);
+        }
+    }
+
+    /// Two writers in one stripe: beside each other at once, on shared bytes
+    /// one after the other, the sleeper woken.
+    #[test]
+    fn writers_of_other_blocks_do_not_wait() {
+        let marks = idle(1, 0);
+        let clock = Clock { cut: &AtomicU64::new(0), executed: &AtomicU64::new(0) };
+        let place = |lane, at: usize, write: &dyn Fn()| {
+            marks.place(lane, &clock, || 0, (at, at + 8), |_| write(), |_| panic!("the stripe is free"));
+        };
+        let landed = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            place(0, 0, &|| {
+                // Would hang here if the stripe were held whole.
+                place(1, BLOCK, &|| ());
+                let (place, landed) = (&place, &landed);
+                s.spawn(move || place(2, 4, &|| assert!(landed.load(Ordering::SeqCst), "two writers of one block")));
+                std::thread::sleep(Duration::from_millis(30));
+                landed.store(true, Ordering::SeqCst);
+            });
+        });
+        assert_eq!(marks.stripes[0].busy.load(Ordering::SeqCst), 0);
+    }
+
+    /// Ranges over the same stripes, from either side, take the stripes'
+    /// blocks in one order.
     #[test]
     fn ranges_of_many_stripes_never_deadlock() {
         let marks = idle(6, 0);
@@ -1137,7 +1248,7 @@ mod sharded_tests {
         cards_own(&[]);
         let stripe = &MARKS.get().unwrap().stripes[0];
         std::thread::scope(|s| {
-            let held = stripe.order.lock().unwrap();
+            let held = stripe.hold(u64::MAX);
             s.spawn(announce);
             std::thread::sleep(Duration::from_millis(50));
             flip_small();
@@ -1154,7 +1265,7 @@ mod sharded_tests {
         std::thread::scope(|s| {
             let held = mine.lock().unwrap();
             s.spawn(announce);
-            while stripe.order.try_lock().is_ok() {
+            while stripe.busy.load(Ordering::SeqCst) == 0 {
                 std::thread::yield_now();
             }
             flip_small();

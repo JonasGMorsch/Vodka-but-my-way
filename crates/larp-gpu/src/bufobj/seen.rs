@@ -12,7 +12,7 @@
 //! return chain.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::rings::chain_words;

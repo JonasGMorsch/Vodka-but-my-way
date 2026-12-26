@@ -7,7 +7,7 @@
 //! queue and XeFG's own are queued before the call is handed over.
 
 use std::sync::mpsc::Sender;
-use std::sync::{Condvar, Mutex, OnceLock};
+use larp_core::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -50,7 +50,11 @@ fn behind() -> &'static Behind {
             crate::host::frame_thread();
             for job in asked {
                 let _over = Over;
-                job();
+                // The thread outlives a job that panics: one ending could still be handed a job it never does, and
+                // the next `join` would wait for that for good.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    tracing::error!("XeFG: a present ended in a panic");
+                }
             }
         });
         Behind { ask: made.is_ok().then_some(ask) }
@@ -115,12 +119,13 @@ mod tests {
         }
         join();
         assert_eq!(done.load(SeqCst), 50);
-        // The worker ends with a panic; the next job is done on the caller's thread.
-        run(|| panic!("a job that ends badly (expected in this test)"));
-        join();
-        let at = done.clone();
-        run(move || at.store(99, SeqCst));
-        join();
-        assert_eq!(done.load(SeqCst), 99);
+        // A panic costs that job alone, however soon the next one comes.
+        for n in 0..50 {
+            run(|| panic!("a job that ends badly (expected in this test)"));
+            let at = done.clone();
+            run(move || at.store(99 + n, SeqCst));
+            join();
+            assert_eq!(done.load(SeqCst), 99 + n);
+        }
     }
 }

@@ -66,7 +66,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -199,13 +199,16 @@ struct Registry {
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
     dead: Vec<u64>,
+    /// Those of `dead` that wait for the submissions up to the number beside them to finish
+    /// (only where the mappings run beside the graphics queue, `Host::tiles_run_aside`).
+    aging: (u64, Vec<u64>),
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Registry {}
 
 static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new(), aging: (0, Vec::new()) });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -464,6 +467,12 @@ impl Drop for Span {
     }
 }
 
+/// `LARP_TILE_LOG=1`: one line a send of mappings.
+pub(crate) fn said() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TILE_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Chunks `first` to `last` of buffer `id` count a user less (under [`SPARSE`]'s lock). One
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
 /// stands idle from now.
@@ -525,7 +534,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
         let mut r = registry();
-        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        let Registry { buffers, to_map, idle, dead, aging, .. } = &mut *r;
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.get_mut(&c) else { continue };
@@ -563,7 +572,15 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
-        for id in std::mem::take(dead) {
+        let ended_now = if host.tiles_run_aside() {
+            if aging.1.is_empty() && !dead.is_empty() {
+                *aging = (crate::host::started(), std::mem::take(dead));
+            }
+            if crate::host::finished() >= aging.0 { std::mem::take(&mut aging.1) } else { Vec::new() }
+        } else {
+            std::mem::take(dead)
+        };
+        for id in ended_now {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
@@ -577,7 +594,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
+        URGENT.store(!to_map.is_empty() || !dead.is_empty() || !aging.1.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
     }
     if !unmaps.is_empty() {
@@ -629,6 +646,18 @@ fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
 /// with contiguous tile runs coalesced into fewer regions/ranges.
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+    if said() {
+        let mut keys: Vec<_> = ops.iter().map(|o| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize))).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut buffers: Vec<_> = keys.iter().map(|k| k.0).collect();
+        buffers.dedup();
+        tracing::info!(
+            what = if ops[0].heap.is_some() { "mapped" } else { "unmapped" },
+            chunks = ops.len(), tiles = ops.iter().map(|o| u64::from(o.tiles)).sum::<u64>(), calls = keys.len(), buffers = buffers.len(),
+            "tile mappings (LARP_TILE_LOG)"
+        );
+    }
     let group_key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(|o| (group_key(o), o.tile));
     for group in ops.chunk_by(|a, b| group_key(a) == group_key(b)) {

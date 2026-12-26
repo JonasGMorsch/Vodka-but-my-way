@@ -15,7 +15,7 @@
 //! are not installed, and no state of theirs is armed, otherwise.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::{Function, Weather};

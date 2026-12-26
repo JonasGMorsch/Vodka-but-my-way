@@ -355,16 +355,16 @@ fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
     effect
 }
 
-static HOOKED: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
+static HOOKED: larp_core::sync::Mutex<Triggers> = larp_core::sync::Mutex::new(Triggers {
     left: [0; 11],
     right: [0; 11],
 });
-static LEVELS: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
+static LEVELS: larp_core::sync::Mutex<Triggers> = larp_core::sync::Mutex::new(Triggers {
     left: [0; 11],
     right: [0; 11],
 });
 
-fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
+fn lock_triggers(slot: &'static larp_core::sync::Mutex<Triggers>) -> Triggers {
     *slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -719,7 +719,7 @@ enum TitleBar {
     Reset,
 }
 
-static TITLE_LIGHTBAR: std::sync::Mutex<TitleBar> = std::sync::Mutex::new(TitleBar::Never);
+static TITLE_LIGHTBAR: larp_core::sync::Mutex<TitleBar> = larp_core::sync::Mutex::new(TitleBar::Never);
 
 fn title_lightbar() -> TitleBar {
     *TITLE_LIGHTBAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -729,7 +729,7 @@ fn title_lightbar() -> TitleBar {
 /// - `None`: no menu override yet (follow `LARP_DS_LIGHTBAR` env, else title)
 /// - `Some(None)`: menu explicitly picked `dynamic` (follow title)
 /// - `Some(Some(rgb))`: menu picked a fixed color (or `off`)
-static LIVE_LIGHTBAR: std::sync::Mutex<Option<Option<[u8; 3]>>> = std::sync::Mutex::new(None);
+static LIVE_LIGHTBAR: larp_core::sync::Mutex<Option<Option<[u8; 3]>>> = larp_core::sync::Mutex::new(None);
 
 /// Updates the DualSense light bar live from the F10 settings menu (`None` or
 /// `"dynamic"` returns control to the title's live PS5 light bar effects).
@@ -973,7 +973,7 @@ unsafe extern "system" fn apply_hook(
 /// Logs each effect kind and target the first time the title sends it.
 #[cfg(windows)]
 fn note_target(ty: i32, target: u32) {
-    static SEEN: std::sync::Mutex<Vec<(i32, u32)>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: larp_core::sync::Mutex<Vec<(i32, u32)>> = larp_core::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if seen.len() < 64 && !seen.contains(&(ty, target)) {
         seen.push((ty, target));
@@ -1743,7 +1743,7 @@ fn slots(
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+    use larp_core::sync::{Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -4228,7 +4228,7 @@ mod tests {
         }
     }
 
-    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static STATE_LOCK: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
     #[test]
     fn live_lightbar_override_updates_and_returns_to_dynamic() {

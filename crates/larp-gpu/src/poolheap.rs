@@ -79,7 +79,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -775,6 +775,9 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mappings = std::mem::take(&mut *MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()));
     if mappings.is_empty() {
         return;
+    }
+    if crate::sparse::said() {
+        tracing::info!(what = "shared", calls = mappings.len(), tiles = mappings.iter().map(|m| u64::from(m.tiles)).sum::<u64>(), "tile mappings (LARP_TILE_LOG)");
     }
     host.tiles_send(false, |queue| {
         for m in &mappings {

@@ -44,7 +44,7 @@
 //! layer's by the panel four times a second ([`now`]).
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 

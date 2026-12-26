@@ -5,7 +5,7 @@ use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use larp_core::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 const SHARDS: usize = 16;
 const _: () = assert!(SHARDS == u16::BITS as usize);
@@ -194,14 +194,31 @@ impl Shard {
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
     fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
-        let cost = value.capacity();
-        if cost > budget || self.data.contains_key(&key) {
-            return;
+        if self.wants(&key, value.capacity(), budget) {
+            self.insert_wanted(key, value, budget, retired);
+        }
+    }
+
+    /// Whether [`Shard::insert`] would take `cost` bytes for `key`. Asking
+    /// counts as the block's arrival, so ask once for each.
+    fn wants(&mut self, key: &Key, cost: usize, budget: usize) -> bool {
+        if cost > budget || self.data.contains_key(key) {
+            return false;
         }
         // Only filter small arrivals that would evict data from a populated
         // shard. Preserve immediate admission for large blocks and small caches.
         let under_pressure = self.used > budget - cost || self.order.len() >= MAX_ENTRIES;
-        if under_pressure && self.order.len() >= 128 && cost <= budget / 8 && !self.admission.admits(&key) {
+        if under_pressure && self.order.len() >= 128 && cost <= budget / 8 && !self.admission.admits(key) {
+            return false;
+        }
+        true
+    }
+
+    /// [`Shard::insert`] of a block it [`wants`](Shard::wants). Asked again
+    /// only what may have changed since without the lock.
+    fn insert_wanted(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
+        let cost = value.capacity();
+        if cost > budget || self.data.contains_key(&key) {
             return;
         }
         while self.used > budget - cost || self.order.len() >= MAX_ENTRIES {
@@ -331,6 +348,7 @@ fn keep_spares(releases: u64, buffers: impl Iterator<Item = Vec<u8>>) {
 
 // Reserve before locking. At most one full shard can be retired per insert.
 // The caller retains the new value even if a concurrent miss won the race.
+#[cfg(test)]
 fn insert_and_collect(
     bucket: &Mutex<Shard>,
     key: Key,
@@ -338,12 +356,46 @@ fn insert_and_collect(
     limit: usize,
     retired: &mut Vec<Arc<Vec<u8>>>,
 ) {
+    insert_and_collect_as(bucket, key, decoded, limit, retired, false);
+}
+
+/// `wanted`: the shard was asked already ([`Shard::wants`]).
+fn insert_and_collect_as(
+    bucket: &Mutex<Shard>,
+    key: Key,
+    decoded: &Arc<Vec<u8>>,
+    limit: usize,
+    retired: &mut Vec<Arc<Vec<u8>>>,
+    wanted: bool,
+) {
     debug_assert!(retired.is_empty());
     let _ = retired.try_reserve_exact(MAX_ENTRIES);
     let mut shard = bucket.lock().unwrap_or_else(|e| e.into_inner());
     // A miss may have begun before pressure and completed after the sweep.
     if !under_pressure() {
-        shard.insert(key, decoded.clone(), limit, retired);
+        if wanted {
+            shard.insert_wanted(key, decoded.clone(), limit, retired);
+        } else {
+            shard.insert(key, decoded.clone(), limit, retired);
+        }
+    }
+}
+
+/// `LARP_INFLATE_ASK_FIRST=1`: a block from the store on disk is copied for
+/// the cache only if the cache will take it.
+fn ask_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_INFLATE_ASK_FIRST").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Gives a served output's buffer back to this worker if the cache did not
+/// keep it, for the next output in place of fresh memory.
+pub(super) fn give_back(entry: Entry<'_>) {
+    if ask_first()
+        && let Entry::Decoded(bytes) = entry
+        && let Some(data) = Arc::into_inner(bytes)
+    {
+        keep_spares(RELEASES.load(Relaxed), std::iter::once(data));
     }
 }
 
@@ -620,12 +672,39 @@ impl Miss {
         if bytes.len() > size || under_pressure() {
             return;
         }
+        // A full cache refuses most blocks it sees for the first time: find
+        // that out before the copy, not after.
+        let asked = ask_first();
+        if asked && !shard(&key).lock().unwrap_or_else(|e| e.into_inner()).wants(&key, size, limit) {
+            return;
+        }
         let mut data = take_spare(size, limit).unwrap_or_default();
         if data.try_reserve_exact(size).is_err() {
             return;
         }
         data.extend_from_slice(bytes);
-        Self::remember(key, limit, data);
+        Self::remember_as(key, limit, data, asked);
+    }
+
+    /// Memory for the block if the cache will take it, for
+    /// [`Self::remember_own`] once it is filled. Asking counts as the
+    /// block's arrival ([`Shard::wants`]): ask once.
+    pub(super) fn room(&self) -> Option<Vec<u8>> {
+        let (key, limit) = self.0.as_ref()?;
+        let size = key.size as usize;
+        if under_pressure() || !shard(key).lock().unwrap_or_else(|e| e.into_inner()).wants(key, size, *limit) {
+            return None;
+        }
+        let mut data = take_spare(size, *limit).unwrap_or_default();
+        data.try_reserve_exact(size).ok()?;
+        Some(data)
+    }
+
+    /// Keeps `data`, memory [`Self::room`] gave, now the verified block.
+    pub(super) fn remember_own(self, data: Vec<u8>) {
+        if let Some((key, limit)) = self.0 {
+            Self::remember_as(key, limit, data, true);
+        }
     }
 
     // No lock held during I/O, decoding or copying to the title. Cache only
@@ -661,10 +740,15 @@ impl Miss {
     }
 
     fn remember(key: Key, limit: usize, data: Vec<u8>) -> Arc<Vec<u8>> {
+        Self::remember_as(key, limit, data, false)
+    }
+
+    /// `wanted`: the shard was asked already ([`Shard::wants`]).
+    fn remember_as(key: Key, limit: usize, data: Vec<u8>, wanted: bool) -> Arc<Vec<u8>> {
         let decoded = Arc::new(data);
         RETIRED.with_borrow_mut(|retired| {
             let releases = RELEASES.load(Relaxed);
-            insert_and_collect(shard(&key), key, &decoded, limit, retired);
+            insert_and_collect_as(shard(&key), key, &decoded, limit, retired, wanted);
             // A buffer still being copied or written to disk is freed by its
             // last owner instead.
             keep_spares(releases, retired.drain(..).filter_map(Arc::into_inner));
@@ -1268,6 +1352,24 @@ pub(super) mod tests {
         let hit = cached().expect("disk hit retained for the next read");
         assert_eq!(hit.as_slice(), payload);
         assert_eq!(hit.capacity(), key.size as usize);
+    }
+
+    #[test]
+    fn asking_first_decides_as_inserting_does() {
+        let (mut whole, mut asked) = (Shard::default(), Shard::default());
+        let mut x = 7u64;
+        for _ in 0..20_000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let k = key((x >> 33) % 600);
+            let value = Arc::new(vec![1; 8]);
+            whole.insert(k, value.clone(), 1600, &mut Vec::new());
+            if asked.wants(&k, 8, 1600) {
+                asked.insert_wanted(k, value, 1600, &mut Vec::new());
+            }
+            assert_eq!(whole.order, asked.order);
+            assert_eq!(whole.used, asked.used);
+        }
+        assert_eq!(whole.used, 1600);
     }
 
     fn spare_bytes() -> (usize, usize) {

@@ -1136,6 +1136,18 @@ pub struct TransientPages {
     /// The granule of the trim before a keep-enqueue: the cursor is lowered
     /// by `min(cursor % trim, bytes left)`.
     pub trim: usize,
+    /// Where a context leaves its page, the state still naming it at the
+    /// entry: the functions that take a new page (`(ctx, &memory, &left) ->
+    /// record`), of a graphics and of a compute context, and those that
+    /// close a context's page state (`(cmdbuf, bool keep)` of a graphics
+    /// context, which leaves the page only without `keep`, and `(cmdbuf)` of
+    /// a compute one).
+    pub page_new: Function,
+    pub page_new_compute: Function,
+    pub page_close: Function,
+    pub page_close_compute: Function,
+    /// In a compute context: its page state.
+    pub compute_cmdbuf_at: usize,
     /// In a graphics context: its page state, and the byte
     /// `gctx_end_phase_submit` acts on when it is `submit_flag`.
     pub context_cmdbuf_at: usize,
@@ -2035,6 +2047,15 @@ const HOOKS: &[Hooks] = &[Hooks {
             cursor_at: 0x90,
             left_at: 0x98,
             trim: 0x80,
+            // push r15, r14, rsi, rdi.
+            page_new: Function { rva: 0x49B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] },
+            // push r15, r14, rsi, rdi.
+            page_new_compute: Function { rva: 0x3_1B90, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] },
+            // push rsi, rbx; sub rsp, 0x28.
+            page_close: Function { rva: 0x4DA_A110, entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+            // push rsi; sub rsp, 0x30.
+            page_close_compute: Function { rva: 0x4FB_3B70, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
+            compute_cmdbuf_at: 0x1_2300,
             context_cmdbuf_at: 0x1_2780,
             submit_flag_at: 0xC,
             submit_flag: 1,

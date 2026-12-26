@@ -444,7 +444,7 @@ pub(crate) fn driver_labels(vendor: u32, version: Option<u64>) -> (String, Optio
 
 static HOST: OnceLock<HostPolicy> = OnceLock::new();
 static STAND_IN: OnceLock<TranslationProfile> = OnceLock::new();
-static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PUBLICATION: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
 pub(crate) fn selected() -> bool {
     HOST.get().is_some()
@@ -1074,7 +1074,8 @@ mod tests {
     fn rt_build_overrides_allow_unbounded_batches_and_preserve_invalid_defaults() {
         for (pci, id, order, batch, stage, expected) in [
             (AMD, 0x73bf, " 0 ", "0", " 0 ", (false, 0, false)),
-            (AMD, 0x73bf, "auto", "-1", "auto", (true, 4, true)),
+            // RDNA2 has no limit of its own.
+            (AMD, 0x73bf, "auto", "-1", "auto", (true, 0, true)),
             (AMD, 0x744c, "0", " 8 ", " 1 ", (false, 8, true)),
             (AMD, 0x7550, "1", "0", "auto", (true, 0, false)),
             (NVIDIA, 0x2684, "1", "2", "1", (true, 2, true)),
@@ -1474,6 +1475,10 @@ mod tests {
         let mut exceptions = vec![
             // Exact existing selector reads and publication sites.
             ("host.rs", "crate::vendor::driver_labels(vendor, version)"),
+            ("fsr.rs", "let asked = version_choice(explicit.as_deref(), larp_shader::emit::host_is_rdna2())?;"),
+            ("shader_replace.rs", "if DOF_COMPOSITE.contains(&key) && !larp_shader::emit::host_is_amd() {"),
+            ("shader/emit/shader/nonuniform.rs", "lower::host_is_amd(),"),
+            ("shader/emit/shader/nonuniform.rs", "lower::host_is_rdna2(),"),
             ("aftermath.rs", "if crate::host::on_wine() {"),
             (
                 "allocators.rs",

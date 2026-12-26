@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, MutexGuard};
+use larp_core::sync::{Arc, Mutex, MutexGuard};
 
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
@@ -426,7 +426,7 @@ impl IdlePool {
     }
 }
 
-static IDLE: std::sync::Mutex<IdlePool> = std::sync::Mutex::new(IdlePool::new());
+static IDLE: larp_core::sync::Mutex<IdlePool> = larp_core::sync::Mutex::new(IdlePool::new());
 // Skip releasing a list for the pool when its list count is already full.
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -443,15 +443,16 @@ static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
-/// Keep enough cleared draw states for the observed ~100-list gameplay load,
-/// without inheriting the much larger host-list retention ceiling.
-const SPARE_STATES_MOST: usize = 128;
+/// Keep enough cleared draw states for the frames in flight: 170 to 200 title
+/// lists a frame on the fast drive, whose states come back a submission at a
+/// time. At 128 some were dropped and made again, each with its caches' tables.
+const SPARE_STATES_MOST: usize = 512;
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`SPARE_STATES_MOST`] of them.
-static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: larp_core::sync::Mutex<Vec<Box<crate::draw::State>>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> Box<crate::draw::State> {
@@ -571,7 +572,7 @@ impl std::ops::Deref for HostLease {
 }
 
 fn idle_for_return(
-    idle: &std::sync::Mutex<IdlePool>,
+    idle: &larp_core::sync::Mutex<IdlePool>,
     pool: usize,
     bytes: u64,
     cap: u64,
@@ -592,11 +593,11 @@ fn idle_for_return(
 
 #[test]
 fn idle_list_sheds_oversized_indirect_off_lock_and_retains_64kib_hot() {
-    struct Probe<'a>(&'a std::sync::Mutex<IdlePool>);
+    struct Probe<'a>(&'a larp_core::sync::Mutex<IdlePool>);
     impl Drop for Probe<'_> {
         fn drop(&mut self) { assert!(self.0.try_lock().is_ok()); }
     }
-    let pool = std::sync::Mutex::new(IdlePool::new());
+    let pool = larp_core::sync::Mutex::new(IdlePool::new());
     let cap = 16 << 20;
     pool.lock().unwrap().indirect[0] = cap;
     let (guard, excess) = idle_for_return(&pool, 0, 4 << 20, cap, || drop(Probe(&pool)));
@@ -731,7 +732,7 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: larp_core::sync::Mutex<Option<std::collections::HashSet<u64>>> = larp_core::sync::Mutex::new(None);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -2417,7 +2418,7 @@ pub(crate) fn recording_shard() -> usize {
 struct DispatchCounts {
     common: [std::sync::atomic::AtomicU64; 4],
     ran: [std::sync::atomic::AtomicU64; 2],
-    other: std::sync::Mutex<std::collections::BTreeMap<u32, u64>>,
+    other: larp_core::sync::Mutex<std::collections::BTreeMap<u32, u64>>,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2425,7 +2426,7 @@ static DISPATCH_X: [DispatchCounts; RECORDING_SHARDS] = [const {
     DispatchCounts {
         common: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
         ran: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
-        other: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        other: larp_core::sync::Mutex::new(std::collections::BTreeMap::new()),
     }
 }; RECORDING_SHARDS];
 
@@ -2595,7 +2596,10 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state(this, |_, state| {
+        state.ask_for_pipeline(pipeline);
+        state.set_pipeline(pipeline)
+    });
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -3119,7 +3123,7 @@ fn indirect_dropped(
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
-    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
+    static SEEN: larp_core::sync::Mutex<Option<crate::host::FastSet<usize>>> = larp_core::sync::Mutex::new(None);
     let key = signature as usize;
     let first = RECENT.with(|recent| {
         let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
@@ -3626,6 +3630,11 @@ pub(crate) fn thin_submitted(lists: &[This]) -> (Vec<This>, thin::Placing) {
     thin::submitted_held(lists)
 }
 
+/// Whether the submitting thread of the layer translates lists itself.
+pub(crate) fn thin_submit_helps() -> bool {
+    thin::submit_helps()
+}
+
 /// A submission's turn among the others, taken before its lists are given
 /// to `crate::queue::ThinBatch::defer` and kept until it is in the line of
 /// submissions that are finished one after the other (`thin::Order`).
@@ -3633,8 +3642,17 @@ pub(crate) fn thin_order() -> thin::Order {
     thin::order()
 }
 
+/// `LARP_GLOBAL_TABLES_APART` (on; `=0`: one at a time): rewrites of different global
+/// blocks' tables run beside each other, as the title makes them. One at a
+/// time, its recording threads slept 2.8 ms a frame in 16 waits for rewrites
+/// of other blocks (traced at 2.3 GHz), and spun some 1.5 ms more.
+pub fn global_tables_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_GLOBAL_TABLES_APART").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
-/// rewrite run at a time): while the returned guard lives, the persistent
+/// rewrite run at a time, or one of each block): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless
 /// lists are written down).
 pub fn thin_drain() -> Option<impl Sized> {

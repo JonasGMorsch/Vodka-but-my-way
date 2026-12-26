@@ -173,7 +173,7 @@ extern "system" fn license_for_durables_async(
 ) -> HRESULT {
     let id = text(store_id).unwrap_or_default();
     let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
-    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static SAID: larp_core::sync::Mutex<Vec<String>> = larp_core::sync::Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
         said.push(id.to_string());

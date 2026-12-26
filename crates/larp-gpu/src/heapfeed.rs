@@ -52,7 +52,7 @@
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -63,6 +63,12 @@ use crate::staging::{Made, Piece, Staging, Want};
 mod compact;
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
+/// Where the card wrote not long ago.
+mod cardlast;
+/// `LARP_HEAP_PULL`: the copy queue reads title memory where it lies.
+mod pull;
+/// `LARP_HEAP_UNCHANGED`: large write-backs against what they last sent.
+mod unchanged;
 
 // Most announcements cover a single range. Spill only when the card's
 // own ranges split a write into more than four pieces.
@@ -967,7 +973,7 @@ fn trim_unlocked<P, B>(pool: &Mutex<P>, trim: impl FnOnce(&mut P) -> Vec<B>) -> 
 #[cfg(test)]
 mod trim_tests {
     use super::trim_unlocked;
-    use std::sync::{Arc, Mutex, Weak};
+    use larp_core::sync::{Arc, Mutex, Weak};
 
     /// An arena that fails its test if it is let go while its pool is locked.
     struct Arena(Weak<Mutex<Vec<Arena>>>);
@@ -1466,8 +1472,23 @@ fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge
 // ranges a frame do not all contend on one global lock, and copies happen
 // outside the shard lock.
 // ---------------------------------------------------------------------------
-const SHARDS_MADE: usize = 8;
+const SHARDS_MADE: usize = 32;
 
+/// `LARP_FEED_SHARDS` (32, as many as there are): how many of the shards the
+/// threads are spread over. With 8 some 30 threads of the title shared them,
+/// and three quarters of an announcement's time went to their locks, whose
+/// memory went from core to core.
+fn shards_used() -> usize {
+    static USED: OnceLock<usize> = OnceLock::new();
+    *USED.get_or_init(|| shards_asked(std::env::var("LARP_FEED_SHARDS").ok().as_deref()))
+}
+
+fn shards_asked(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=SHARDS_MADE).contains(n)).unwrap_or(SHARDS_MADE)
+}
+
+// (On lines of its own: the locks lie in one array.)
+#[repr(align(128))]
 struct Shard {
     staging: Staging,
     queued: Vec<Queued>,
@@ -2159,13 +2180,18 @@ fn shards() -> &'static Shards {
     const { assert!(SHARDS_MADE > 0 && SHARDS_MADE <= MAX_SHARDS); }
     static SHARDS: OnceLock<Shards> = OnceLock::new();
     SHARDS.get_or_init(|| {
-        tracing::info!(shards = SHARDS_MADE, "the fed graphics heap: announcements through shards of their own");
+        tracing::info!(shards = shards_used(), "the fed graphics heap: announcements through shards of their own");
         std::array::from_fn(|_| Mutex::new(Shard::new()))
     })
 }
 
-/// This thread's shard, and its index.
-fn my_shard(shards: &'static Shards) -> (usize, &'static Mutex<Shard>) {
+/// The shards that also take what is not `small`, straight into upload memory:
+/// each of these keeps 16 MB of it a submission in the air.
+const SHARDS_LARGE: usize = 8;
+
+/// This thread's shard, and its index. (Its small and its large announcements
+/// may go to two: copies go by their numbers, whichever shard has them.)
+fn my_shard(shards: &'static Shards, small: bool) -> (usize, &'static Mutex<Shard>) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -2176,12 +2202,12 @@ fn my_shard(shards: &'static Shards) -> (usize, &'static Mutex<Shard>) {
         }
         m.get()
     });
-    let i = i % shards.len();
+    let i = i % if small { shards_used() } else { shards_used().min(SHARDS_LARGE) };
     (i, &shards[i])
 }
 
 /// The card's own ranges as last told ([`cards_own`]), read without the feed's lock.
-static CARDS_OWN: std::sync::RwLock<Option<Arc<Vec<(usize, usize)>>>> = std::sync::RwLock::new(None);
+static CARDS_OWN: larp_core::sync::RwLock<Option<Arc<Vec<(usize, usize)>>>> = larp_core::sync::RwLock::new(None);
 
 /// Moved each time [`CARDS_OWN`] changes (after it and [`CARDS_OWN_ANY`] are written).
 static CARDS_OWN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2222,31 +2248,55 @@ fn count_refused(bytes: usize) {
 
 /// `LARP_HEAP_EARLY_IDLE=1`: while no host submission is in the air, let an
 /// announcing thread send queued heap copies ahead of the next submission.
+/// `2`: also with submissions in the air, between two of them ([`early_in_flight`]).
 fn early_idle_feed_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_HEAP_EARLY_IDLE")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "2"))
+    })
+}
+
+/// `LARP_HEAP_EARLY_IDLE=2`: the copies go out with older submissions still
+/// running, as those of an ordinary submission do (the copy queue runs beside
+/// the graphics queue and waits for none of them).
+pub(crate) fn early_in_flight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_EARLY_IDLE").is_ok_and(|v| v.trim() == "2"))
+}
+
+/// `LARP_HEAP_EARLY_KB`: how much the title's threads announce together before
+/// one of them sends the queued copies early (1 MiB by default).
+fn early_idle_each() -> usize {
+    static EACH: OnceLock<usize> = OnceLock::new();
+    *EACH.get_or_init(|| {
+        std::env::var("LARP_HEAP_EARLY_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&kb| kb > 0)
+            .map_or(1 << 20, |kb| kb << 10)
     })
 }
 
 fn early_idle_announced(bytes: usize) {
+    // A thread adds its bytes to the shared sum in steps, so that the small
+    // announcements do not all write one cache line.
+    const STEP: usize = 64 << 10;
+    static TOGETHER: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static ANNOUNCED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    const EACH: usize = 256 << 10;
-    let due = ANNOUNCED.with(|since| {
-        let next = since.get().saturating_add(bytes);
-        if next >= EACH {
-            since.set(0);
-            true
-        } else {
-            since.set(next);
-            false
-        }
-    });
-    if due {
+    let mine = ANNOUNCED.with(|since| since.replace(0)).saturating_add(bytes);
+    if mine < STEP {
+        ANNOUNCED.with(|since| since.set(mine));
+        return;
+    }
+    let each = early_idle_each();
+    if TOGETHER.fetch_add(mine, Ordering::Relaxed).saturating_add(mine) < each {
+        return;
+    }
+    if TOGETHER.swap(0, Ordering::Relaxed) >= each {
         crate::host::try_early_heap_feed();
     }
 }
@@ -2269,8 +2319,8 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     if from >= to {
         return true;
     }
-    let (index, shard) = my_shard(shards);
     let limit = if coalesce_on() { scratch_limit(heap_scatter_enabled()) } else { 0 };
+    let (index, shard) = my_shard(shards, to - from <= limit);
     if in_place {
         count_refused(written_in_place(shard, index, start, (from, to), event, limit));
         return true;
@@ -2350,7 +2400,7 @@ fn put_outside<W, M>(
 /// `LARP_HEAP_DIRECT`: the announced `range` but for the card's own ranges,
 /// whose bytes in it are returned. Each range between those goes into the card
 /// buffer in place, or as one copy through this thread's shard where a stripe
-/// of it may not be written now ([`direct`]). The stripes' locks are never held
+/// of it may not be written now ([`direct`]). No blocks are held
 /// while upload memory is made, nor while a large copy's bytes are taken:
 /// those may be newer than its number says, never older.
 ///
@@ -2809,6 +2859,8 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
                 "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT)"
             );
         }
+        cardlast::open(start, end - start);
+        pull::open(start, end - start);
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -2834,6 +2886,24 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+}
+
+/// A list being recorded writes `[at, at + len)` of title memory on the card.
+pub(crate) fn card_will_write(at: usize, len: usize) {
+    cardlast::wrote(at, at.saturating_add(len));
+}
+
+/// Whether the card wrote in `[at, at + len)` not long ago, or a list
+/// recorded lately will: title memory does not say what is there.
+pub(crate) fn card_wrote_lately(at: u64, len: u64) -> bool {
+    cardlast::touches(at as usize, at.saturating_add(len) as usize)
+}
+
+/// Whether the mesh record at title address `at` is the title's own
+/// processor's and asks for no group: its draw shows nothing.
+#[inline]
+pub fn empty_mesh(at: u64) -> bool {
+    crate::draw::told_groups(at, 12).is_some_and(|groups| groups.contains(&0))
 }
 
 /// Frame heaps 4 and 5 are GPU-written. Until the first flip publishes their
@@ -2869,6 +2939,14 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
         return None;
     }
     FED.get()
+}
+
+/// Makes `copy` the fed heap's, of the title's `start..end`.
+#[cfg(any(test, feature = "replay"))]
+pub(crate) fn fed_for_test(copy: Arc<Shadow>, start: u64, end: u64) {
+    assert!(FED.set(copy).is_ok());
+    RANGE[0].store(start, Ordering::Release);
+    RANGE[1].store(end, Ordering::Release);
 }
 
 /// The card buffer, with the title range it is of (start, bytes), once it
@@ -2972,6 +3050,29 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     let end = address.saturating_add(len);
+    if !unchanged::on() || pull::takes_all() {
+        return written_all(address, end, event);
+    }
+    unchanged::announced((address, end), published_range(&RANGE), event == Event::WriteBack, |a, b| written_all(a, b, event));
+}
+
+/// The card itself writes `ranges` of title memory in a submission whose
+/// uploads are taken ([`unchanged`]).
+pub(crate) fn card_wrote(ranges: &[(usize, usize)]) {
+    if unchanged::on() && !pull::takes_all() {
+        unchanged::card_wrote(ranges, published_range(&RANGE));
+    }
+}
+
+/// [`written`], for bytes that go up whatever the card holds.
+fn written_all(address: usize, end: usize, event: Event) {
+    // (Once the range is known: before, the first fill has yet to be queued.)
+    if published_range(&RANGE).1 != 0 && pull::announced(address, end) {
+        // (Behind the marks' locked steps: a drain that cleared this before
+        // them finds them.)
+        publish_queued();
+        return;
+    }
     let sharded = |start, stop| written_sharded(address, end, start, stop, event);
     let Some(held) = route(&RANGE, address, end, sharded, feed) else {
         return;
@@ -2994,7 +3095,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             drop(feed);
             drop(made);
             count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
+            count(DROPPED + 1, (end - address) as u64);
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
@@ -3154,6 +3255,7 @@ pub(crate) fn cards_own_summary() -> (usize, usize) {
 }
 
 pub fn flipped() {
+    cardlast::frame();
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
@@ -4086,6 +4188,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    unchanged::line(frames);
     direct::line(frames);
 }
 
@@ -4200,6 +4303,17 @@ pub(crate) fn send_early(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource
     send_with(number, Some(number), send);
 }
 
+/// The copies of what was marked ([`pull`]), one a run, behind those queued:
+/// only the first fill is queued then, and what it brought is no newer.
+fn pull_copies<'a>(
+    from: Option<&'a pull::Source>, to: &'a ID3D12Resource, runs: &[(usize, usize)], copies: &mut Vec<CopyUp<&'a ID3D12Resource>>,
+) {
+    let Some(from) = from else { return };
+    from.parts(runs, |at, from, offset, len| {
+        copies.push(CopyUp { class: CopyClass::Heap, to, from, offset: offset as u64, at: at as u64, len: len as u64 });
+    });
+}
+
 fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
@@ -4208,6 +4322,7 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
         static CHUNKS: std::cell::RefCell<Vec<Piece>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PULLED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut queued = SPARE.take();
     let takeq_prof = crate::prefprof::T::new(crate::prefprof::HEAP_TAKE_QUEUED);
@@ -4232,7 +4347,16 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
         }
     };
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
-    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+    // (A locked step, before the marks are taken: `written_all`.)
+    QUEUED.swap(!guard.pending_small.is_empty(), Ordering::AcqRel);
+    let mut pulled = PULLED.take();
+    pulled.clear();
+    let title = {
+        let cards = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let cards = cards.as_deref().map_or(&[][..], Vec::as_slice);
+        let gap = if cards.is_empty() && !gap_when_empty() { 0 } else { coalesce_gap() };
+        pull::take(gap as usize, cards, &mut pulled)
+    };
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     drop(takeq_prof);
@@ -4249,6 +4373,12 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
         drop(made);
         writers_done(generation);
         SPARE.set(queued);
+        if let Some(fed) = FED.get().filter(|_| title.is_some()) {
+            let mut copies = Vec::with_capacity(pulled.len());
+            pull_copies(title, &fed.buffer, &pulled, &mut copies);
+            send(&copies);
+        }
+        PULLED.set(pulled);
         return;
     };
     let mut chunks = CHUNKS.take();
@@ -4385,7 +4515,7 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
     drop(sc);
     drop(made);
     writers_done(generation);
-    if queued.is_empty() {
+    if queued.is_empty() && pulled.is_empty() {
         CHUNKS.set(chunks);
         SPARE.set(queued);
         return;
@@ -4395,7 +4525,7 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
         lie(&queued, &chunks);
     }
     const STACK_COPIES: usize = 128;
-    if queued.len() <= STACK_COPIES {
+    if queued.len() <= STACK_COPIES && pulled.is_empty() {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
         let mut stack = [const { std::mem::MaybeUninit::<CopyUp<&ID3D12Resource>>::uninit() }; STACK_COPIES];
         for (dst, q) in stack.iter_mut().zip(queued.iter()) {
@@ -4415,7 +4545,7 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
         };
         send(copies);
     } else {
-        let copies: Vec<_> = queued
+        let mut copies: Vec<_> = queued
             .iter()
             .map(|q| CopyUp {
                 class: CopyClass::Heap,
@@ -4426,8 +4556,10 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
                 len: q.len,
             })
             .collect();
+        pull_copies(title, &buffer, &pulled, &mut copies);
         send(&copies);
     }
+    PULLED.set(pulled);
     drop(lie_prof);
     let retire_prof = crate::prefprof::T::new(crate::prefprof::HEAP_RETIRE);
     // A buffer of its own is kept until this submission has finished (its
@@ -6351,7 +6483,7 @@ mod tests {
                 for t in 0..THREADS {
                     let title = &title;
                     s.spawn(move || {
-                        let (index, shard) = my_shard(shards());
+                        let (index, shard) = my_shard(shards(), true);
                         for i in 0..24 {
                             let from = (t * 7919 + i * 104_729 + number as usize * 15_485_863) % (HEAP / 8 - 1);
                             let most = [1, 64, 512, 513, 9_000, 70_000][i % 6];

@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 /// When the title's render phases were first built (the end of the launch's pipeline compile);
 /// `LARP_AUTO_ENTER` in the input layer presses A once after it.
@@ -1518,7 +1518,7 @@ pub(crate) mod inline_cs {
         #[test]
         #[ignore = "requires a local created-shaders.bin, D3D12 device and DXIL validator"]
         fn inline_compute_offline_native_corpus() {
-            use std::sync::{Mutex, Once};
+            use larp_core::sync::{Mutex, Once};
 
             #[derive(Default, Debug)]
             struct Report {

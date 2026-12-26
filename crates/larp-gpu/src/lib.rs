@@ -17,8 +17,10 @@
 
 mod submitzones;
 mod submitahead;
+mod submitearly;
 pub mod framewaits;
 mod prefprof;
+mod abtest;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -26,6 +28,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod ownviews;
 mod cullfirst;
 pub mod nvprofile;
 mod pix;
@@ -37,6 +40,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+pub(crate) mod delay;
 mod directslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -45,7 +49,9 @@ mod passes;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
+pub mod later;
 pub mod mips;
+mod cardtruth;
 mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -86,6 +92,8 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+#[cfg(all(windows, feature = "replay"))]
+pub use draw::tablebench;
 mod drivercache;
 pub mod dxgi;
 pub mod fence;

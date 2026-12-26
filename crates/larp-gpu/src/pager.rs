@@ -90,9 +90,11 @@
 //! slots all handed out), and one that does not match is refused and said
 //! loudly ([`breach`]).
 
+mod lives;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
-use std::sync::{Condvar, Mutex, OnceLock};
+use larp_core::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The pager's page and a small page's slot.
@@ -843,6 +845,27 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
     Some(categories)
 }
 
+/// `LARP_STREAM_CATEGORIES=<percent>`: the texture categories' budgets raised
+/// to that share of the console's (over 100, at most 400), for a PC whose card
+/// has room for more than the console's memory. Off: as the title set them.
+fn raise_categories() {
+    let asked = std::env::var("LARP_STREAM_CATEGORIES").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let Some(percent) = asked.filter(|p| (101..=400).contains(p)) else { return };
+    let t = title();
+    let mut now = Vec::with_capacity(CATEGORIES);
+    for i in 0..CATEGORIES {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: init is paused in the pager's open; the category's budget
+        // is live title memory.
+        unsafe {
+            let raised = (at.read_volatile().saturating_mul(percent) / 100) & !0xFFFF;
+            at.write_volatile(raised.max(at.read_volatile()));
+            now.push(at.read_volatile() >> 20);
+        }
+    }
+    tracing::info!(percent, mb = ?now, "streamed memory: the texture categories' budgets raised (LARP_STREAM_CATEGORIES)");
+}
+
 /// Whole 64 KiB pages for a non-empty arena reservation that fits `u32` page indices.
 fn arena_pages(len: usize) -> Option<u32> {
     let pages = u32::try_from(len / PAGE).ok()?;
@@ -888,6 +911,8 @@ pub fn open(base: usize, len: usize) {
     }
     drop(lifecycle);
     lower_categories();
+    raise_categories();
+    lives::watch();
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -2258,6 +2283,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         drop(g);
         drop(t);
         finish_decommits(pending);
+        if !matches!(result, Handed::ReclaimAndRetry(_)) {
+            // SAFETY: the caller's map.
+            unsafe { lives::handed(map, matches!(result, Handed::Done)) };
+        }
         match result {
             Handed::Done => {
                 reset_refusal_spin();
@@ -2397,6 +2426,8 @@ pub unsafe fn free_map(map: *mut u8) {
     // warm reuse, notify staged views and retire only after both unlocks.
     let mut placed = crate::resource::PlacedEvicted::new();
     let caps = cached_caps();
+    // SAFETY: the caller's map.
+    unsafe { lives::given_back(map) };
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -2603,6 +2634,24 @@ fn title_use() -> (u64, u64) {
     let t = title();
     // SAFETY: the title's counters, eight bytes each in its image.
     unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) }
+}
+
+/// Copies title memory at `from`, which need not be there: whether it was.
+pub fn try_read(from: usize, to: &mut [u8]) -> bool {
+    from >= 1 << 16 && crate::safecopy::read(from as *const u8, to.as_mut_ptr(), to.len())
+}
+
+/// How much room there is for keeping what the title no longer uses: 1 with
+/// the pool (of the title's own budget) under 60% and the card under 80%, 0
+/// from 85% and 92% on, or while the PC is short of memory.
+pub fn spare() -> f64 {
+    let base = ELASTIC_BASE.load(Relaxed);
+    if base == 0 || ARENA.arena().1 == 0 || crate::heaps::low_ram() {
+        return 0.0;
+    }
+    let left = |used: u64, of: u64, from: f64, to: f64| ((to - used as f64 / of.max(1) as f64) / (to - from)).clamp(0.0, 1.0);
+    let card = crate::cardmem::figures().map_or(1.0, |f| left(f.used, f.budget, 0.80, 0.92));
+    left(title_use().0, base, 0.60, 0.85).min(card)
 }
 
 pub(crate) fn total_refusals() -> u64 {
@@ -3440,6 +3489,12 @@ mod tests {
     /// Everything kept, at most 16 blocks a call, with the cap left as it is.
     fn sweep_all() {
         sweep_to(|_| 0);
+    }
+
+    /// One step of what [`super::reclaim_kept`] has its own thread do while
+    /// memory is short, done here.
+    fn reclaim_kept() {
+        sweep_kept(cached_caps());
     }
 
     #[test]

@@ -44,7 +44,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 
 use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;

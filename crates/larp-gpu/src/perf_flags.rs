@@ -24,11 +24,12 @@ pub(crate) fn env_default_on(var: &str, label: &str) -> bool {
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
+    let on = *cell.get_or_init(|| {
         let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
-    })
+    });
+    crate::abtest::pick(var, on)
 }
 
 /// Whether a flag's value leaves its optimization on: unset, or anything but

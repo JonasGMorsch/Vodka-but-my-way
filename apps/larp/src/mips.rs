@@ -66,7 +66,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use larp_core::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
 use larp_hle::mips::{self as layer, Kind, Range};
@@ -565,6 +565,36 @@ fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, h
     handle
 }
 
+thread_local! {
+    /// The handles a residency update released, while one runs on this
+    /// thread with `LARP_MIPS_LATER=1`.
+    static RELEASED: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The layer's release of `handle`: at the end of the residency update that
+/// runs on this thread, off it (`larp_gpu::later`), else at once.
+fn let_go(handle: u64) {
+    let kept = RELEASED.with_borrow_mut(|r| r.as_mut().map(|r| r.push(handle)).is_some());
+    if !kept {
+        layer::release(handle);
+    }
+}
+
+/// [`residency_update_now`] with its releases handed over once it is done.
+extern "system" fn residency_update(job: u64) -> u64 {
+    if !larp_hle::later::on() {
+        return residency_update_now(job);
+    }
+    RELEASED.set(Some(Vec::new()));
+    let seq = residency_update_now(job);
+    if let Some(handles) = RELEASED.take()
+        && !handles.is_empty()
+    {
+        larp_hle::later::run(move || handles.into_iter().for_each(layer::release));
+    }
+    seq
+}
+
 /// Releases `handle`, a whole range the title gives back at `size`
 /// (rounded) bytes: the bytes it was counted at if it is small, None if
 /// not.
@@ -575,7 +605,7 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
     }
     let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    layer::release(handle);
+    let_go(handle);
     match counted {
         Some(bytes) if bytes != size => {
             warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was counted at {bytes:#x}"));
@@ -597,7 +627,7 @@ fn release_in_place(handle: u64) {
         return;
     }
     CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    layer::release(handle);
+    let_go(handle);
 }
 
 /// The in-place handle `handle` holds the levels from entry `first` on.
@@ -614,7 +644,7 @@ fn set_levels(handle: u64, first: u32) {
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
-extern "system" fn residency_update(job: u64) -> u64 {
+fn residency_update_now(job: u64) -> u64 {
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -2212,7 +2242,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
 
 /// The colour ramp's plain images, by handle, from the first sample of a
 /// texture to its release ([`release`]).
-static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+static RAMP_IMAGES: LazyLock<larp_core::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.

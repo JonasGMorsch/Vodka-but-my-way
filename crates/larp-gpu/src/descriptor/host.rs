@@ -8,7 +8,7 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1842,6 +1842,13 @@ impl HostHeap {
         within(from, end)
     }
 
+    /// Says that the heap view shows `start..end`, with none made.
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn heap_view_for_test(&self, start: u64, end: u64) {
+        self.heap_view.0[0].store(start, std::sync::atomic::Ordering::Release);
+        self.heap_view.0[1].store(end, std::sync::atomic::Ordering::Release);
+    }
+
     /// The null slot that ends the title's slots in a view heap, what a
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {
@@ -2490,7 +2497,7 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer. Returns false on refusal.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
-        self.raw_at_fast(index, buffer, offset, len, true, true)
+        self.raw_at_fast(index, buffer, offset, len, true, true, None)
     }
 
     /// For a freshly allocated dynamic view slot. A direct write leaves the
@@ -2507,6 +2514,7 @@ impl HostHeap {
         len: u64,
         write_shadow: bool,
         keep_in_slot: bool,
+        own: Option<&mut crate::ownviews::OwnViews>,
     ) -> bool {
         let Some(host) = host() else { return false };
         debug_assert!(!self.sampler && index.wrapping_sub(self.dynamic_base) < self.dynamic);
@@ -2529,7 +2537,12 @@ impl HostHeap {
         let made = write_raw_srv(
             self.cpu(index),
             self.shadow.as_ref().filter(|_| write_shadow).map(|s| s.at(index)),
-            |at| crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
+            |at| match own {
+                Some(own) if elements <= u32::MAX / 4 => {
+                    own.raw(&host.device, buffer, offset & !3, elements * 4, &desc, at)
+                }
+                _ => crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
+            },
             publish_view_descriptor,
             || self.null_raw_at(index),
         );
@@ -4459,6 +4472,15 @@ pub(super) enum NotFed {
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
+    let read = bytes_read(desc).ok_or(NotFed::Typed)?;
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    fed_read(base, width, read).ok_or(NotFed::Outside)
+}
+
+/// The bytes a shader's view of a buffer reads, from where in the buffer and
+/// how many, if it is a view of bytes: raw or of structures.
+pub(super) fn bytes_read(desc: &[u32; 16]) -> Option<(u64, u64)> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
     let desc_host = srv_desc(words);
     // SAFETY: a buffer view's union member.
@@ -4467,22 +4489,25 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let raw = desc_host.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let structured = desc_host.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0;
     if !raw && !structured {
-        return Err(NotFed::Typed);
+        return None;
     }
-    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
-    let bytes = u64::from(b.NumElements) * element;
+    Some((b.FirstElement.saturating_mul(element), u64::from(b.NumElements) * element))
+}
+
+/// The bytes `(from, bytes)` of the buffer of `width` at `base`, as address
+/// and length, if the fed heap holds them.
+pub(super) fn fed_read(base: u64, width: u64, (from, bytes): (u64, u64)) -> Option<(u64, u32)> {
+    let read = base.checked_add(from).unwrap_or(u64::MAX);
     match u32::try_from(bytes) {
         Ok(len)
             if len > 0
                 && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
                 && crate::heapfeed::holds(read, bytes) =>
         {
-            Ok((read, len))
+            Some((read, len))
         }
-        _ => Err(NotFed::Outside),
+        _ => None,
     }
 }
 
@@ -4552,6 +4577,8 @@ fn buffer_srv_on(
                 once!(
                     offset,
                     element,
+                    fed = shadow.fed(),
+                    has_grids = shadow.has_grids(),
                     "buffer view: not on an element of its host copy, left null"
                 );
                 let why = match () {
@@ -4623,6 +4650,29 @@ fn buffer_srv_on(
     );
     let shape = srv_desc_shape(Some(&desc), None);
     Some((on_grid, shift, shape))
+}
+
+#[cfg(test)]
+pub(crate) fn check_rgb32_view(shadow: &crate::shadow::Shadow, address: u64) {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT;
+    let device = &host().expect("host").device;
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    // SAFETY: the descriptor heap owns one CPU slot until the check finishes.
+    let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&heap_desc) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32G32B32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        ..Default::default()
+    };
+    desc.Anonymous.Buffer = D3D12_BUFFER_SRV { NumElements: 1, ..Default::default() };
+    let (resource, shift, _) = buffer_srv_on(shadow, address, 12, desc, at).expect("RGB32 SRV");
+    assert!(resource.is_some(), "expected a placed alias");
+    assert_eq!(shift, 0);
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -5899,7 +5949,7 @@ impl NullTemplates {
 
 fn null_templates() -> Option<&'static NullTemplates> {
     static TEMPLATES: std::sync::OnceLock<NullTemplates> = std::sync::OnceLock::new();
-    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static INIT_LOCK: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
     if let Some(tpl) = TEMPLATES.get() {
         return Some(tpl);
     }
@@ -6526,8 +6576,8 @@ mod tests {
             assert_eq!(marked, kept.is_some());
             kept.as_ref().is_some_and(|k| k.matches(buffer, None))
         };
-        host.raw_at_fast(first, buffer, 0, 16, false, false);
-        host.raw_at_fast(first + 1, buffer, 16, 16, true, false);
+        host.raw_at_fast(first, buffer, 0, 16, false, false, None);
+        host.raw_at_fast(first + 1, buffer, 16, 16, true, false, None);
         assert!(host.raw_at(first + 2, buffer, 32, 16));
         assert!(!held(first) && !held(first + 1) && held(first + 2));
         host.copy_bundle(first + 3, &[first + 1, first + 2]);

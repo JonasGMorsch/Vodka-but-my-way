@@ -7,7 +7,9 @@
 //!   the word (shared), divides again, then swaps it (a second trip for the
 //!   same line). Here: no division for powers of two, and the first read
 //!   already takes the line for writing. Same results; what does not fit the
-//!   quick way (heap full included) runs the title's own code.
+//!   quick way (heap full included) runs the title's own code. With
+//!   `LARP_FRAME_BLOCKS=<KB>` (16; 0 is off) each thread gives out of a block
+//!   of its own: 4.0 -> 1.0 ms a frame.
 //! - `0x02` `4d9edf0`, marks an asset as used this frame: no locked write
 //!   when the mark is there already.
 //! - `0x04` `4f2ad75`, the same for a draw's visible bit.
@@ -47,6 +49,13 @@
 //!   sixteen places' marks at once, and on to the next with that number.
 //! - `0x8000` `4de9760`, triangles that hide things: which face away, for
 //!   eight at once (see `occluders`).
+//! - `0x40000` `47dc0`, `0x80000` `54c03e0`, `0x100000` `55ae100`: a key's
+//!   place in a table, spheres near a point, a table emptied (see `lookups`).
+//! - `0x200000` `555e800`, a mesh drawn by a record of how many groups it has:
+//!   95 of 100 such records have none, some 1,700 a frame on a fast drive. The
+//!   title fills the draw's tables and sends it all the same; here such a draw
+//!   ends before its first step. What it would have set stays marked as
+//!   changed, for the next draw to set.
 //!
 //! Found by processor counters on the fast drive (12/23): these are where
 //! the title's own threads wait most for memory. What each saves in the
@@ -71,6 +80,12 @@ const SKIN: u32 = 0x1000;
 const TWICE: u32 = 0x2000;
 const WALK: u32 = 0x4000;
 const OCCLUDERS: u32 = 0x8000;
+const FILTERS: u32 = 0x1_0000;
+const FIND: u32 = 0x2_0000;
+const PLACE: u32 = 0x4_0000;
+const NEAR: u32 = 0x8_0000;
+const EMPTY: u32 = 0x10_0000;
+const NO_GROUPS: u32 = 0x20_0000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_AS_WAS: AtomicUsize = AtomicUsize::new(0);
@@ -151,6 +166,144 @@ unsafe extern "win64" fn alloc(size: u64, top: u8, alignment: u32, stride: u64, 
         let title: Alloc = std::mem::transmute(ALLOC_AS_WAS.load(Ordering::Relaxed));
         title(size, top, alignment, stride, heap)
     }
+}
+
+// The same frame memory, each thread from a block of its own -----------------
+//
+// Every worker moves the one shared word for each piece it takes, several a
+// draw: the line goes from core to core, 3.9 ms a frame on a fast drive
+// (12/26). Here a thread takes 16 KB at once and gives out of that. Each heap
+// has a few buffers in turn; `26784b0` goes on to the next at a frame's start
+// and sets the words, and all blocks end there (`cc8170` makes the heaps, once).
+//
+// Only what is given out from a heap's top (three quarters of it: what the
+// draws are built from, for the processor alone). What is given out from the
+// bottom goes to the card in two parts, up to where the heap was used when a
+// job wrote it back (`2678250`) and from there on (`heap_events`' flip): a
+// piece of a block taken before that job would be in neither.
+
+/// `LARP_FRAME_BLOCKS`: bytes a thread takes at once, in KB (16; 0: off).
+fn block_bytes() -> u32 {
+    static KB: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *KB.get_or_init(|| std::env::var("LARP_FRAME_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16).min(256)) * 1024
+}
+
+/// Heaps there are.
+const HEAPS: usize = 6;
+/// Blocks are taken only while a heap has room for this many more.
+const SPARE: u32 = 64;
+
+/// Moves when the words are set anew; 0 until they were first. (Alone on its
+/// lines: every piece given out reads it.)
+#[repr(align(128))]
+struct Epoch(AtomicU32);
+static EPOCH: Epoch = Epoch(AtomicU32::new(0));
+
+/// What is left of a thread's block, as [`room`] has a heap, and where the
+/// heap was when it was taken.
+#[derive(Clone, Copy)]
+struct Block {
+    epoch: u32,
+    word: u64,
+    start: u64,
+    base: u64,
+}
+
+thread_local! {
+    static BLOCKS: std::cell::UnsafeCell<[Block; HEAPS]> =
+        const { std::cell::UnsafeCell::new([Block { epoch: 0, word: 0, start: 0, base: 0 }; HEAPS]) };
+}
+
+/// Takes `size` bytes on 128 from the heap's top for a thread.
+///
+/// # Safety
+/// `word` is the heap's; `base` as in [`alloc`].
+#[cold]
+#[inline(never)]
+unsafe fn take_block(word: *mut u64, size: u32, base: u64) -> Option<u64> {
+    // SAFETY: the caller's.
+    unsafe {
+        let mut old = read_to_write(word);
+        loop {
+            let left = ((old >> 32) as u32).checked_sub(old as u32)?;
+            if left / SPARE < size {
+                return None;
+            }
+            let (from, new) = room(old, size, true, base, 127)?;
+            match AtomicU64::from_ptr(word).compare_exchange(old, new, Ordering::SeqCst, Ordering::Relaxed) {
+                Ok(_) => return Some(u64::from(from + size) << 32 | u64::from(from)),
+                Err(now) => old = now,
+            }
+        }
+    }
+}
+
+unsafe extern "win64" fn alloc_own(size: u64, top: u8, alignment: u32, stride: u64, heap: u32) -> u64 {
+    // SAFETY: as `alloc`; the thread's blocks are used by nothing below this.
+    unsafe {
+        let epoch = EPOCH.0.load(Ordering::Acquire);
+        let h = heap as usize;
+        let whole = block_bytes();
+        let align = *(at(ALIGNMENTS) as *const u64).add(alignment as usize);
+        let mask = align.max(stride).wrapping_sub(1);
+        // (`size` is 32 bits to the title too.)
+        if epoch != 0 && top != 0 && h < HEAPS && size as u32 <= whole / 4 && mask < 1024 && align.is_power_of_two() && stride.is_power_of_two() {
+            let own = BLOCKS.with(|b| b.get().cast::<Block>().add(h));
+            for _ in 0..2 {
+                let block = &mut *own;
+                if block.epoch == epoch
+                    && let Some((from, left)) = room(block.word, size as u32, true, block.base, mask)
+                {
+                    block.word = left;
+                    return block.start.wrapping_add(from.into());
+                }
+                let start = *(at(HEAP_BASES) as *const u64).add(h);
+                let base = u64::from(*(at(HEAP_OFFSETS) as *const u32).add(h))
+                    .wrapping_add(start)
+                    .wrapping_sub(*(at(HEAP_ORIGINS) as *const u64).add(3 * h));
+                let Some(word) = take_block((at(HEAP_WORDS) as *mut u64).add(h), whole, base) else { break };
+                *own = Block { epoch, word, start, base };
+            }
+        }
+        alloc(size, top, alignment, stride, heap)
+    }
+}
+
+/// Around the title's `26784b0`, where each heap goes on to its next buffer,
+/// all of it free (`heap_events` has that function's hook): blocks end before
+/// it and after, as one taken in between is of neither frame. Without that
+/// hook no block is ever given out.
+pub(crate) fn frame_heaps_flip<R>(flip: impl FnOnce() -> R) -> R {
+    // The least room any frame left in each heap: full, the title stops.
+    static LEAST: [AtomicU32; HEAPS] = [const { AtomicU32::new(u32::MAX) }; HEAPS];
+    static FRAMES: AtomicU32 = AtomicU32::new(0);
+    let next = || {
+        if EPOCH.0.fetch_add(1, Ordering::SeqCst) == u32::MAX {
+            EPOCH.0.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    if BASE.load(Ordering::Acquire) != 0 {
+        for (h, least) in LEAST.iter().enumerate() {
+            // SAFETY: the title's word, aligned, as `alloc` uses it.
+            let word = unsafe { AtomicU64::from_ptr((at(HEAP_WORDS) as *mut u64).add(h)) }.load(Ordering::Relaxed);
+            let left = ((word >> 32) as u32).saturating_sub(word as u32);
+            if word != 0 && left < least.load(Ordering::Relaxed) {
+                least.store(left, Ordering::Relaxed);
+                if left < 512 << 10 && h < 4 {
+                    tracing::info!(heap = h, left_kb = left / 1024, bottom_kb = word as u32 / 1024, top_from_kb = (word >> 32) / 1024, "a frame memory heap was nearly full");
+                }
+            }
+        }
+        let frames = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if frames == 100 || frames.is_multiple_of(1000) {
+            let least = LEAST.each_ref().map(|l| l.load(Ordering::Relaxed) / 1024);
+            tracing::info!(frames, blocks_kb = block_bytes() / 1024, least_left_kb = ?least, "frame memory (LARP_FRAME_BLOCKS)");
+        }
+    }
+    next();
+    let out = flip();
+    next();
+    out
 }
 
 // 4d9edf0 and 4e51f40 -------------------------------------------------------
@@ -258,6 +411,88 @@ unsafe extern "win64" fn counters_down(graph: *mut u8, row: i16) {
 }
 
 // 4da0750 -------------------------------------------------------------------
+
+static MESH_DRAW_AS_WAS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `555e800(context, record)`.
+///
+/// # Safety
+/// As the title calls it.
+unsafe extern "win64" fn mesh_draw(context: usize, record: usize) -> u64 {
+    if larp_hle::heapfeed::empty_mesh(record as u64) {
+        return 0;
+    }
+    // SAFETY: the function as it was, with what it was called with.
+    unsafe {
+        let was: unsafe extern "win64" fn(usize, usize) -> u64 = std::mem::transmute(MESH_DRAW_AS_WAS.load(Ordering::Relaxed));
+        was(context, record)
+    }
+}
+
+static PART_AS_WAS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `6b210(part, draw, _, _)`, which draws one part of a model: its
+/// constants, its state and its mesh record ([`mesh_draw`]). A part whose
+/// record asks for no group leaves as one does while the title draws nothing
+/// (`6b8d0`), with none of that made.
+///
+/// # Safety
+/// As the title calls it.
+unsafe extern "win64" fn model_part(part: usize, draw: usize, c: usize, d: usize) {
+    // SAFETY: the title's part and draw, which the function reads the same
+    // fields of; and the function as it was.
+    unsafe {
+        if let Some(record) = record_of(part, draw)
+            && larp_hle::heapfeed::empty_mesh(record as u64)
+        {
+            // (Only a part drawn by mesh shaders has such a record.)
+            let kind: unsafe extern "win64" fn(usize) -> u32 = std::mem::transmute(at(0x4e34030));
+            if kind(part) == 2 {
+                return;
+            }
+        }
+        let was: unsafe extern "win64" fn(usize, usize, usize, usize) = std::mem::transmute(PART_AS_WAS.load(Ordering::Relaxed));
+        was(part, draw, c, d);
+    }
+}
+
+/// Where the mesh record of a part drawn lies, as `6b2e4`..`6b7cc` works it
+/// out; `None` where it draws without one.
+///
+/// # Safety
+/// As [`model_part`].
+#[inline]
+unsafe fn record_of(part: usize, draw: usize) -> Option<usize> {
+    // SAFETY: as the caller's.
+    unsafe {
+        let word = |at: usize| (at as *const u32).read_unaligned();
+        let long = |at: usize| (at as *const usize).read_unaligned();
+        if long(part + 8) == 0 {
+            return None;
+        }
+        let held = long(draw);
+        let kind = long(held);
+        if word(kind + 0x88) & 2 == 0 || word(held + 0xa0) & 0x40_0000 == 0 {
+            return None;
+        }
+        let level = word(draw + 8) as i32 as isize;
+        let index = word(draw + 0x10)
+            .wrapping_mul(word(kind + 0x40))
+            .wrapping_add(word((kind + 0x50).wrapping_add_signed(4 * level)))
+            .wrapping_add(word(draw + 0x14))
+            .wrapping_add(word(draw + 0x18));
+        let records = if word(held + 0xa4) & 4 != 0 {
+            long(held + 0x88)
+        } else {
+            let set = long(held + 0x80);
+            if set == 0 {
+                return None;
+            }
+            long(set + 0x38).wrapping_add(16 * word(held + 0x74) as usize)
+        };
+        (records != 0).then(|| records.wrapping_add(16 * index as usize))
+    }
+}
 
 static BLEND_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 
@@ -826,12 +1061,12 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 16] {
+fn sites() -> [Site; 24] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
         s(ALLOC, "frame memory", 0x31e30, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57],
-            New::Around(alloc as *const () as usize, &ALLOC_AS_WAS)),
+            New::Around(if block_bytes() != 0 { alloc_own as *const () } else { alloc as *const () } as usize, &ALLOC_AS_WAS)),
         // and edx, 0xfffffff; cmp edx, 0xfffffff; je
         s(MARK, "mark", 0x4d9edf0,
             &[0x81, 0xe2, 0xff, 0xff, 0xff, 0x0f, 0x81, 0xfa, 0xff, 0xff, 0xff, 0x0f, 0x74, 0x3c],
@@ -877,6 +1112,38 @@ fn sites() -> [Site; 16] {
         s(OCCLUDERS, "occluders", 0x4de9760,
             &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
             New::Around(super::occluders::occluders as *const () as usize, &super::occluders::AS_WAS)),
+        // push rsi; push rdi; sub rsp, 0x68; vmovaps [rsp + 0x50], xmm11
+        s(FIND, "point in triangles", 0x4da09d0,
+            &[0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50],
+            New::Around(super::triangles::find as *const () as usize, &super::triangles::AS_WAS)),
+        // sub rsp, 0x68; vmovaps [rsp + 0x50], xmm11; vmovaps [rsp + 0x40], xmm10
+        s(FILTERS, "filter twice", 0x4dccdd0,
+            &[0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50, 0xc5, 0x78, 0x29, 0x54, 0x24, 0x40],
+            New::Instead(super::filters::twice as *const () as usize)),
+        // push rbp; push rsi; push rdi; push rbx; sub rsp, 0x5b8; lea rbp, [rsp + 0x80]
+        s(FILTERS, "filter once", 0x4dcd7d0,
+            &[0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xb8, 0x05, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00],
+            New::Instead(super::filters::once as *const () as usize)),
+        // push rsi; cmp [rcx + 0x1c], 0; je; cmp edx, -1; je
+        s(PLACE, "place of a key", 0x47dc0,
+            &[0x56, 0x83, 0x79, 0x1c, 0x00, 0x74, 0x6a, 0x83, 0xfa, 0xff, 0x0f, 0x84, 0x84, 0x00, 0x00, 0x00],
+            New::Instead(super::lookups::place as *const () as usize)),
+        // push rsi; push rdi; sub rsp, 0x48; vmovaps [rsp + 0x30], xmm9; vmovaps [rsp + 0x20], xmm8
+        s(NEAR, "spheres near", 0x54c03e0,
+            &[0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30, 0xc5, 0x78, 0x29, 0x44, 0x24, 0x20],
+            New::Instead(super::lookups::near as *const () as usize)),
+        // push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp, 0x38
+        s(NO_GROUPS, "meshes of no groups", 0x555e800,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38],
+            New::Around(mesh_draw as *const () as usize, &MESH_DRAW_AS_WAS)),
+        // push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x28
+        s(NO_GROUPS, "parts of no groups", 0x6b210,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28],
+            New::Around(model_part as *const () as usize, &PART_AS_WAS)),
+        // push rsi; mov rax, [rcx + 0xf0010]; mov edx, [rax + 8]; test rdx, rdx
+        s(EMPTY, "table emptied", 0x55ae100,
+            &[0x56, 0x48, 0x8b, 0x81, 0x10, 0x00, 0x0f, 0x00, 0x8b, 0x50, 0x08, 0x48, 0x85, 0xd2],
+            New::Instead(super::lookups::empty as *const () as usize)),
         // mov eax, r14d; cmp esi, r14d; je; inc esi
         s(WALK, "table walk", 0x2363235, &[0x44, 0x89, 0xf0, 0x44, 0x39, 0xf6, 0x74, 0x2f, 0xff, 0xc6],
             New::Loop(&raw const larp_cut_walk, &raw const larp_cut_walk_end, 0x236326c)),
@@ -935,7 +1202,7 @@ unsafe fn put(base: usize, site: &Site) -> Result<(), larp_loader::DetourError> 
 }
 
 pub(super) fn install(base: usize, info: &larp_pe::ImageInfo, wanted: u32) {
-    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS | TRIANGLES | SKIN | TWICE | WALK | OCCLUDERS) };
+    let wanted = if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") { wanted } else { wanted & !(COUNTERS | LIGHTS | TRIANGLES | SKIN | TWICE | WALK | OCCLUDERS | NEAR | EMPTY) };
     let sites: Vec<Site> = sites().into_iter().filter(|s| wanted & s.bit != 0).collect();
     let mut spans: Vec<_> = sites.iter().map(|s| (s.rva as u64, (s.rva + s.old.len()) as u64, None)).collect();
     if let Err(e) = verify_image_spans(base, info, &mut spans) {
@@ -1106,6 +1373,451 @@ larp_test_walk:
 
     /// The title's loop, asked again until what it finds has the number (what
     /// it does with others is nothing), and ours.
+    /// Coefficients of a real filter: low, high or band pass, notch, peak, shelf-like.
+    fn coefficients(rng: &mut Rng) -> [f32; 5] {
+        let mut unit = || (rng.next() >> 11) as f64 / (1u64 << 53) as f64;
+        let w = std::f64::consts::TAU * 20.0 * (900.0f64).powf(unit()) / 48000.0;
+        let (sin, cos) = w.sin_cos();
+        let alpha = sin / (2.0 * 0.3 * (40.0f64).powf(unit()));
+        let gain = 10.0f64.powf(unit() - 0.5);
+        let b = match (unit() * 5.0) as u32 {
+            0 => [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0],
+            1 => [(1.0 + cos) / 2.0, -1.0 - cos, (1.0 + cos) / 2.0],
+            2 => [alpha, 0.0, -alpha],
+            3 => [1.0, -2.0 * cos, 1.0],
+            _ => [1.0 + alpha * gain, -2.0 * cos, 1.0 - alpha * gain],
+        };
+        let a0 = 1.0 + alpha;
+        [b[0] / a0, b[1] / a0, b[2] / a0, -2.0 * cos / a0, (1.0 - alpha) / a0].map(|v| v as f32)
+    }
+
+    /// The exact answer, near enough: the filter in f64, once or two times.
+    fn exact(samples: &[f32], c: [f32; 5], state: [f32; 4], twice: bool) -> Vec<f64> {
+        let [b0, b1, b2, a1, a2] = c.map(f64::from);
+        let mut s = state.map(f64::from);
+        samples
+            .iter()
+            .map(|&x| {
+                let mut x = f64::from(x);
+                if twice {
+                    for s in s.chunks_mut(2) {
+                        let y = b0 * x + s[0];
+                        (s[0], s[1]) = (s[1] + b1 * x - a1 * y, b2 * x - a2 * y);
+                        x = y;
+                    }
+                    x
+                } else {
+                    let y = b0 * x + b1 * s[2] + b2 * s[3] - a1 * s[0] - a2 * s[1];
+                    s = [y, s[0], x, s[2]];
+                    y
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn filters_sound_the_same() {
+        use super::super::filters::{self, Filter};
+        let Some(base) = image() else { return };
+        #[repr(align(32))]
+        struct Sound([f32; 256]);
+        #[repr(align(32))]
+        struct State([f32; 4]);
+        let mut rng = Rng(0x5eed_f117);
+        for (rva, ours, two) in [(0x4dccdd0usize, filters::twice as Filter, true), (0x4dcd7d0, filters::once as Filter, false)] {
+            // SAFETY: the title's leaf function, on sounds made for it.
+            let theirs: Filter = unsafe { std::mem::transmute(base + rva) };
+            let (mut worst, mut sum) = ([0.0f64; 2], [0.0f64; 2]);
+            let mut most_worse = 0.0f64;
+            for _ in 0..3000 {
+                let c = coefficients(&mut rng);
+                // Ten blocks one after the other: each goes on from its own state.
+                let mut states = [State([0.0; 4]), State([0.0; 4])];
+                let (mut whole, mut out) = (Vec::new(), [Vec::new(), Vec::new()]);
+                let (kind, tone) = (rng.below(3), rng.below(1000) as f32 / 1000.0);
+                for block in 0..10 {
+                    let mut sound = Sound([0.0; 256]);
+                    for (n, v) in sound.0.iter_mut().enumerate() {
+                        let noise = (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                        *v = match kind {
+                            0 => noise,
+                            1 => ((block * 256 + n) as f32 * tone).sin(),
+                            _ => if block == 0 { noise * 0.1 } else { 0.0 },
+                        };
+                    }
+                    whole.extend_from_slice(&sound.0);
+                    for (i, f) in [theirs, ours].into_iter().enumerate() {
+                        let mut sound = Sound(sound.0);
+                        // SAFETY: as above.
+                        unsafe { f(sound.0.as_mut_ptr(), c[0], c[1], c[2], c[3], c[4], &mut states[i].0) };
+                        out[i].extend_from_slice(&sound.0);
+                    }
+                }
+                let exact = exact(&whole, c, [0.0; 4], two);
+                let loud = exact.iter().fold(1e-6f64, |m, v| m.max(v.abs()));
+                let off = [0, 1].map(|i| out[i].iter().zip(&exact).fold(0.0f64, |m, (a, b)| m.max((f64::from(*a) - b).abs())) / loud);
+                for i in 0..2 {
+                    worst[i] = worst[i].max(off[i]);
+                    sum[i] += off[i] / 3000.0;
+                }
+                most_worse = most_worse.max(off[1] / off[0].max(1e-7));
+            }
+            eprintln!("{rva:x}: furthest from exact, title {:.2e} ours {:.2e}; mean {:.2e} {:.2e}; ours at most {most_worse:.1} times the title's", worst[0], worst[1], sum[0], sum[1]);
+            assert!(worst[1] <= worst[0] * 2.0 && sum[1] <= sum[0] * 1.5, "ours is further off");
+
+            // A state put in is taken up as the title takes it, and what is left behind too.
+            for _ in 0..2000 {
+                let c = coefficients(&mut rng);
+                let mut some = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                let start: [f32; 4] = std::array::from_fn(|_| some());
+                let sound: [f32; 256] = std::array::from_fn(|_| some());
+                let [(a, sa), (b, sb)] = [theirs, ours].map(|f| {
+                    let (mut sound, mut state) = (Sound(sound), State(start));
+                    // SAFETY: as above.
+                    unsafe { f(sound.0.as_mut_ptr(), c[0], c[1], c[2], c[3], c[4], &mut state.0) };
+                    (sound.0, state.0)
+                });
+                let loud = a.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+                let right = exact(&sound, c, start, two);
+                assert!(right.iter().zip(&b).all(|(a, b)| (a - f64::from(*b)).abs() < f64::from(loud) * 2e-3), "{c:?} {start:?}");
+                // (Of the first time the sound is not seen: by its own numbers.)
+                for (sa, sb) in sa.chunks(2).zip(sb.chunks(2)) {
+                    let loud = sa.iter().fold(loud, |m, v| m.max(v.abs()));
+                    assert!(sa.iter().zip(sb).all(|(a, b)| (a - b).abs() < loud * 3e-2), "{c:?} {sa:?} {sb:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn filters_cost() {
+        use super::super::filters::{self, Filter};
+        let Some(base) = image() else { return };
+        #[repr(align(32))]
+        struct Both([f32; 256], [f32; 4]);
+        let mut rng = Rng(77);
+        for (rva, ours) in [(0x4dccdd0usize, filters::twice as Filter), (0x4dcd7d0, filters::once as Filter)] {
+            // SAFETY: as in `filters_sound_the_same`.
+            let theirs: Filter = unsafe { std::mem::transmute(base + rva) };
+            let sets: Vec<_> = (0..64).map(|_| coefficients(&mut rng)).collect();
+            let noise: [f32; 256] = std::array::from_fn(|_| (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0);
+            let mut b = Both([0.0; 256], [0.0; 4]);
+            let mut best = [f64::MAX; 2];
+            for _ in 0..200 {
+                for (i, f) in [theirs, ours].into_iter().enumerate() {
+                    b.1 = [0.0; 4];
+                    let t = std::time::Instant::now();
+                    for c in &sets {
+                        b.0.copy_from_slice(&noise);
+                        // SAFETY: as above.
+                        unsafe { f(b.0.as_mut_ptr(), c[0], c[1], c[2], c[3], c[4], &mut b.1) };
+                    }
+                    best[i] = best[i].min(t.elapsed().as_nanos() as f64 / 64.0);
+                }
+            }
+            eprintln!("{rva:x}: title {:.0} ns, ours {:.0} ns a call", best[0], best[1]);
+        }
+    }
+
+    #[test]
+    fn a_point_is_found_in_the_same_triangle() {
+        use super::super::triangles::{self, Find};
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with triangles made for it.
+        unsafe {
+            let theirs: Find = std::mem::transmute(base + 0x4da09d0);
+            triangles::AS_WAS.store(base + 0x4da09d0, Ordering::Release);
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
+            struct Row([[f32; 4]; 3]);
+            let mut rng = Rng(0xf17d);
+            let mut found = 0;
+            for round in 0..200_000 {
+                let count = rng.below(70) as usize;
+                let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                let mut rows: Vec<Row> = (0..count.max(1)).map(|_| {
+                    let (a, b) = ([unit() * 4.0, unit() * 4.0, unit()], [unit() * 4.0, unit() * 4.0, unit()]);
+                    Row([[a[0], a[1], a[2], unit()], [b[0], b[1], b[2], unit()], [-a[0] - b[0], -a[1] - b[1], 1.0 - a[2] - b[2], unit()]])
+                }).collect();
+                let mut point = Row([[unit(), unit(), 1.0, unit()]; 3]);
+                if round % 2 == 0 {
+                    let odd = [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, f32::MIN, 1e38];
+                    for _ in 0..rng.below(8) {
+                        rows[rng.below(count.max(1) as u64) as usize].0[rng.below(3) as usize][rng.below(3) as usize] = odd[rng.below(8) as usize];
+                    }
+                    if rng.below(12) == 0 {
+                        point.0[0][rng.below(3) as usize] = odd[rng.below(8) as usize];
+                    }
+                    let (i, j) = (rng.below(rows.len() as u64) as usize, rng.below(rows.len() as u64) as usize);
+                    rows[i] = rows[j];
+                }
+                let mut of = [0u64; 2];
+                of[0] = (count as u64) << 32;
+                of[1] = rows.as_ptr() as u64;
+                let kind = rng.below(2) as u32 * 2;
+                let [a, b] = [theirs, triangles::find as Find].map(|f| {
+                    let mut out = Row([[7.0; 4]; 3]);
+                    let which = f(kind, point.0.as_ptr(), of.as_ptr().cast(), out.0.as_mut_ptr());
+                    (which, out.0[0].map(|w| if w.is_nan() { 1 } else { w.to_bits() }))
+                });
+                assert_eq!(a, b, "{count} triangles, round {round}");
+                found += u32::from(a.0 != u32::MAX);
+            }
+            assert!(found > 150_000, "{found}");
+            for count in [2usize, 4, 6, 8, 12, 24, 64, 200] {
+                let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                let rows: Vec<Row> = (0..count).map(|_| {
+                    let (a, b) = ([unit() * 4.0, unit() * 4.0, unit()], [unit() * 4.0, unit() * 4.0, unit()]);
+                    Row([[a[0], a[1], a[2], 0.0], [b[0], b[1], b[2], 0.0], [-a[0] - b[0], -a[1] - b[1], 1.0 - a[2] - b[2], 0.0]])
+                }).collect();
+                let points: Vec<Row> = (0..256).map(|_| Row([[unit(), unit(), 1.0, 0.0]; 3])).collect();
+                let of = [(count as u64) << 32, rows.as_ptr() as u64];
+                let mut best = [f64::MAX; 2];
+                for _ in 0..100 {
+                    for (i, f) in [theirs, triangles::find as Find].into_iter().enumerate() {
+                        let mut out = Row([[0.0; 4]; 3]);
+                        let t = std::time::Instant::now();
+                        for p in &points {
+                            std::hint::black_box(f(0, p.0.as_ptr(), of.as_ptr().cast(), out.0.as_mut_ptr()));
+                        }
+                        best[i] = best[i].min(t.elapsed().as_nanos() as f64 / 256.0);
+                    }
+                }
+                println!("one point in {count} triangles: {:.0} -> {:.0} ns a point", best[0], best[1]);
+            }
+        }
+    }
+
+    /// The bytes the sites are found by, in the image itself.
+    #[test]
+    fn every_site_is_there() {
+        let Some(base) = image() else { return };
+        for site in sites() {
+            // SAFETY: inside the mapped image.
+            let there = unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, site.old.len()) };
+            assert_eq!(there, site.old, "{}", site.name);
+        }
+    }
+
+    #[test]
+    fn places_of_keys_are_the_same() {
+        use super::super::lookups::{Place, place};
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with tables made for it.
+        let theirs: Place = unsafe { std::mem::transmute(base + 0x47dc0) };
+        let mut rng = Rng(0x9_1ace);
+        let mut found = 0u32;
+        for round in 0..300_000 {
+            let mut of = [0u64; 16];
+            let size = [0u32, 1, 2, 8, 64, 256][rng.below(6) as usize];
+            let mut pairs = vec![[u32::MAX, 0xdead_beef]; size.max(1) as usize];
+            let mut keys = vec![0, 1, u32::MAX, 0xffff];
+            for _ in 0..rng.below(u64::from(size).max(1)) {
+                let key = [rng.below(300) as u32, rng.next() as u32][rng.below(2) as usize];
+                let mut at = key as usize & (size.max(1) as usize - 1);
+                while pairs[at][0] != u32::MAX && pairs[at][0] != key {
+                    at = (at + 1) & (pairs.len() - 1);
+                }
+                pairs[at] = [key, rng.next() as u32];
+                keys.push(key);
+            }
+            // (The title goes round for ever in a table without a free place.)
+            if size != 0 && pairs.iter().all(|p| p[0] != u32::MAX) {
+                pairs[0][0] = u32::MAX;
+            }
+            let mut item = [0u32; 8];
+            item[7] = [0, 1, 77, u32::MAX][rng.below(4) as usize];
+            keys.push(77);
+            of[3] = u64::from(size) | u64::from(rng.below(3) != 0) << 32;
+            of[4] = pairs.as_ptr() as u64;
+            of[5] = item.as_ptr() as u64;
+            of[13] = [0u64, 1, 2, 300, 0xffff][rng.below(5) as usize] << 32;
+            for _ in 0..4 {
+                let key = match rng.below(3) {
+                    0 => rng.below(320) as u32,
+                    _ => keys[rng.below(keys.len() as u64) as usize],
+                };
+                let [a, b] = [theirs, place as Place].map(|f| {
+                    let mut to = 0x5555_5555u32;
+                    // SAFETY: as above.
+                    let is = unsafe { f(of.as_ptr().cast(), key, &mut to) } & 0xff;
+                    (is, to)
+                });
+                assert_eq!(a, b, "key {key:#x}, size {size}, round {round}");
+                found += a.0;
+            }
+        }
+        assert!(found > 200_000, "{found}");
+    }
+
+    #[test]
+    fn the_same_spheres_are_near() {
+        use super::super::lookups::{Near, near};
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with spheres made for it.
+        let theirs: Near = unsafe { std::mem::transmute(base + 0x54c03e0) };
+        #[repr(align(32))]
+        struct Lanes([f32; 256]);
+        let mut rng = Rng(0x5_9e4e);
+        let mut found = 0u32;
+        for round in 0..100_000 {
+            let wide = [0.02f32, 0.3, 1.0, 3.0][rng.below(4) as usize];
+            let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, f32::MAX, 0.0];
+            let mut lanes = |scale: f32, off: f32| {
+                let mut v = Lanes(std::array::from_fn(|_| ((rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale + off));
+                if round % 3 == 0 {
+                    for _ in 0..4 {
+                        v.0[rng.below(256) as usize] = odd[rng.below(6) as usize];
+                    }
+                }
+                v
+            };
+            let (x, y, z, radii) = (lanes(1.0, 0.0), lanes(1.0, 0.0), lanes(1.0, 0.0), lanes(wide, 0.0));
+            let there = rng.below(257);
+            let spheres = [there, x.0.as_ptr() as u64, y.0.as_ptr() as u64, z.0.as_ptr() as u64, radii.0.as_ptr() as u64];
+            let point: [f32; 3] = std::array::from_fn(|_| rng.below(100) as f32 / 50.0 - 1.0);
+            let (first, end, had) = (rng.below(33) as u32, rng.below(33) as u32, rng.below(5) as u32);
+            let [a, b] = [theirs, near as Near].map(|f| {
+                let (mut n, mut d) = (vec![9u32; 280], vec![9f32; 280]);
+                // SAFETY: as above; room for eight behind the last.
+                let count = unsafe { f(n.as_mut_ptr(), d.as_mut_ptr(), had, spheres.as_ptr().cast(), first, end, &point) };
+                n.truncate(count as usize);
+                (count, n, d[..count as usize].iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+            });
+            assert_eq!(a, b, "round {round}: {first}..{end} of {there}");
+            found += a.0;
+        }
+        assert!(found > 100_000, "{found}");
+    }
+
+    #[test]
+    fn a_table_is_emptied_the_same() {
+        use super::super::lookups::{Empty, empty};
+        let Some(base) = image() else { return };
+        // SAFETY: the title's leaf function, with a table made for it.
+        let theirs: Empty = unsafe { std::mem::transmute(base + 0x55ae100) };
+        let mut rng = Rng(0xe_3911);
+        let mut owner = vec![0u64; 0xf0020 / 8];
+        for round in 0..30_000 {
+            let chains = rng.below(100) as usize;
+            let count = rng.below(60) as usize;
+            // Which chain each node is in; the count is sometimes not theirs.
+            let of: Vec<usize> = (0..count).map(|_| rng.below(chains.max(1) as u64) as usize).collect();
+            let said = if rng.below(4) == 0 { rng.below(70) as u32 } else if chains == 0 { 0 } else { count as u32 };
+            let mut nodes = vec![[0u64; 6]; count];
+            let mut heads = vec![0u64; chains.max(1)];
+            let mut results = Vec::new();
+            for f in [theirs, empty as Empty] {
+                heads.fill(0);
+                nodes.fill([0x77; 6]);
+                for i in 0..if chains == 0 { 0 } else { count } {
+                    nodes[i][4] = heads[of[i]];
+                    heads[of[i]] = &raw const nodes[i] as u64;
+                }
+                let mut table = [0u64; 8];
+                table[0] = heads.as_ptr() as u64;
+                table[1] = chains as u64;
+                table[2] = u64::from(said);
+                table[5] = 0x1234;
+                owner[0xf0010 / 8] = table.as_mut_ptr() as u64;
+                owner[0xf0018 / 8] = 0xaaaa_aaaa_bbbb_bbbb;
+                // SAFETY: as above.
+                let back = unsafe { f(owner.as_mut_ptr().cast()) } as u64;
+                assert_eq!(back, table.as_ptr() as u64);
+                results.push((table[1..].to_vec(), heads.clone(), nodes.clone(), owner[0xf0018 / 8]));
+            }
+            assert!(results[0] == results[1], "round {round}: {chains} chains, {count} nodes, {said} said");
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn lookups_cost() {
+        use super::super::lookups::{Empty, Near, Place, empty, near, place};
+        let Some(base) = image() else { return };
+        let mut rng = Rng(0xc057);
+        let best = |mut run: Box<dyn FnMut(usize) + '_>, calls: f64| {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..300 {
+                for (i, best) in best.iter_mut().enumerate() {
+                    let t = std::time::Instant::now();
+                    run(i);
+                    *best = best.min(t.elapsed().as_nanos() as f64 / calls);
+                }
+            }
+            best
+        };
+        // SAFETY: the title's leaf functions, with what is made for them here.
+        unsafe {
+            let of: [Place; 2] = [std::mem::transmute::<usize, Place>(base + 0x47dc0), place];
+            for size in [256u32, 1 << 20] {
+                let mut pairs = vec![[u32::MAX, 0]; size as usize];
+                let keys: Vec<u32> = (0..size / 2).map(|i| {
+                    let key = rng.next() as u32 >> 1;
+                    let mut at = (key & (size - 1)) as usize;
+                    while pairs[at][0] != u32::MAX {
+                        at = (at + 1) & (size as usize - 1);
+                    }
+                    pairs[at] = [key, i];
+                    key
+                }).collect();
+                let asked: Vec<u32> = (0..4096).map(|_| if rng.below(4) == 0 { rng.next() as u32 | 1 << 31 } else { keys[rng.below(keys.len() as u64) as usize] }).collect();
+                let mut index = [0u64; 16];
+                index[3] = u64::from(size) | 1 << 32;
+                index[4] = pairs.as_ptr() as u64;
+                let b = best(Box::new(|i| for &key in &asked {
+                    let mut to = 0;
+                    std::hint::black_box((of[i](index.as_ptr().cast(), key, &mut to), to));
+                }), 4096.0);
+                eprintln!("a key in {size}: {:.1} -> {:.1} ns", b[0], b[1]);
+            }
+            let of: [Near; 2] = [std::mem::transmute::<usize, Near>(base + 0x54c03e0), near];
+            #[repr(align(32))]
+            struct Lanes([f32; 4096]);
+            for wide in [0.0f32, 0.05, 0.3, 1.0, 3.0] {
+                let mut lanes = |scale: f32| Lanes(std::array::from_fn(|_| ((rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale));
+                let (x, y, z, mut radii) = (lanes(1.0), lanes(1.0), lanes(1.0), lanes(wide));
+                radii.0.iter_mut().for_each(|r| *r = r.abs());
+                let spheres = [4096, x.0.as_ptr() as u64, y.0.as_ptr() as u64, z.0.as_ptr() as u64, radii.0.as_ptr() as u64];
+                let (mut n, mut d) = (vec![0u32; 4200], vec![0f32; 4200]);
+                let hits = near(n.as_mut_ptr(), d.as_mut_ptr(), 0, spheres.as_ptr().cast(), 0, 512, &[0.1, 0.2, 0.3]);
+                for step in [1u32, 4, 512] {
+                    let b = best(Box::new(|i| {
+                        let mut count = 0;
+                        for first in (0..512).step_by(step as usize) {
+                            count = of[i](n.as_mut_ptr(), d.as_mut_ptr(), count, spheres.as_ptr().cast(), first, first + step, &[0.1, 0.2, 0.3]);
+                        }
+                        std::hint::black_box(count);
+                    }), 512.0);
+                    eprintln!("spheres, {:.1}% near, {step} at a time: {:.2} -> {:.2} ns for eight", f64::from(hits) / 40.96, b[0], b[1]);
+                }
+            }
+            let of: [Empty; 2] = [std::mem::transmute::<usize, Empty>(base + 0x55ae100), empty];
+            let mut owner = vec![0u64; 0xf0020 / 8];
+            for (chains, count) in [(1024usize, 20usize), (1024, 300), (8192, 300)] {
+                let mut heads = vec![0u64; chains];
+                let mut nodes = vec![[0u64; 6]; count];
+                let at: Vec<usize> = (0..count).map(|_| rng.below(chains as u64) as usize).collect();
+                let mut spent = [f64::MAX; 2];
+                for _ in 0..300 {
+                    for i in 0..2 {
+                        for (n, &c) in at.iter().enumerate() {
+                            nodes[n][4] = heads[c];
+                            heads[c] = &raw const nodes[n] as u64;
+                        }
+                        let mut table = [heads.as_ptr() as u64, chains as u64, count as u64, 0, 0, 0, 0, 0];
+                        owner[0xf0010 / 8] = table.as_mut_ptr() as u64;
+                        let t = std::time::Instant::now();
+                        of[i](owner.as_mut_ptr().cast());
+                        spent[i] = spent[i].min(t.elapsed().as_nanos() as f64);
+                    }
+                }
+                eprintln!("{count} in {chains} chains emptied: {:.0} -> {:.0} ns", spent[0], spent[1]);
+            }
+        }
+    }
+
     #[test]
     fn walks_find_the_same() {
         let Some(base) = image() else { return };
@@ -1531,6 +2243,9 @@ larp_test_walk:
     }
 
     /// The title's image (its path in `LARP_TITLE_IMAGE`), mapped but not started.
+    /// The tests that set the title's memory words take turns.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn image() -> Option<usize> {
         let path: Vec<u16> = std::env::var("LARP_TITLE_IMAGE").ok()?.encode_utf16().chain([0]).collect();
         // SAFETY: maps the file; no code of it runs from this.
@@ -1550,6 +2265,7 @@ larp_test_walk:
     #[test]
     fn title_cuts_do_what_the_titles_code_does() {
         let Some(base) = image() else { return };
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         BASE.store(base, Ordering::Release);
         let mut rng = Rng(0x1234_5678_9abc_def1);
         // SAFETY: calls the title's leaf code with data set up for it here.
@@ -1737,6 +2453,93 @@ larp_test_walk:
                 mark(table.as_ptr().cast(), handle);
                 assert_eq!(cell.read_volatile(), after, "{handle:#x}");
                 cell.write_volatile(0);
+            }
+        }
+    }
+
+    /// Pieces from threads' own blocks: aligned as asked, inside the heap,
+    /// none over another, none of a frame before; and what one costs.
+    #[test]
+    fn frame_blocks_never_overlap() {
+        let Some(base) = image() else { return };
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        BASE.store(base, Ordering::Release);
+        // SAFETY: the title's leaf code with data set up for it here.
+        unsafe {
+            // (Set before anything reads it; only this test does.)
+            std::env::set_var("LARP_FRAME_BLOCKS", "16");
+            open(at(HEAP_ORIGINS), 0x200);
+            // (The title's own code stops the program where a heap is full.)
+            unsafe extern "win64" fn full(_: u64, _: u8, _: u32, _: u64, _: u32) -> u64 {
+                0
+            }
+            ALLOC_AS_WAS.store(full as *const () as usize, Ordering::Release);
+            const H: usize = 5;
+            const HEAP_SIZES: usize = 0x077ae260;
+            const HEAP_BUFFERS: usize = 0x077ae280;
+            const HEAP_TURNS: usize = 0x077ae304;
+            const FLIP: usize = 0x0267_84b0;
+            // (Every heap has a buffer at least: the title divides by that.)
+            for h in 0..HEAPS {
+                (at(HEAP_BUFFERS) as *mut u32).add(h).write(1);
+            }
+            let title_flip: unsafe extern "win64" fn() = std::mem::transmute(at(FLIP));
+            let frame_begins = || frame_heaps_flip(|| title_flip());
+            // Workers that stay, some of them idle for whole rounds of the
+            // heap's buffers: what they held of one is not of a later frame.
+            for frame in 1..=40u64 {
+                // Every third frame the heap is nearly too small.
+                let len = if frame % 3 == 0 { 0x18_0000 } else { 0x400_0000u64 };
+                for b in 0..3 {
+                    (at(HEAP_ORIGINS) as *mut u64).add(3 * H + b).write(0x2_0000_0000 + b as u64 * 0x1000_0000);
+                }
+                (at(HEAP_OFFSETS) as *mut u32).add(H).write(0x40);
+                (at(HEAP_BUFFERS) as *mut u32).add(H).write(3);
+                (at(HEAP_SIZES) as *mut u32).add(H).write(len as u32);
+                frame_begins();
+                let start = (at(HEAP_BASES) as *const u64).add(H).read();
+                assert_eq!((start - 0x2_0000_0000) / 0x1000_0000, (at(HEAP_TURNS) as *const u8).add(H).read() as u64);
+                let mut all: Vec<(u64, u64)> = std::thread::scope(|s| {
+                    let runs: Vec<_> = (0..12u64).map(|t| s.spawn(move || {
+                        let (mut rng, mut out) = (Rng(0x9e37_79b9_7f4a_7c15 ^ (frame << 8 | t)), Vec::new());
+                        for _ in 0..1500 {
+                            let size = if rng.below(50) == 0 { rng.below(0x3000) } else { rng.below(600) } + 1;
+                            let (top, alignment, stride) = (rng.below(2) as u8, rng.below(8) as u32, 1u64 << rng.below(8));
+                            let a = alloc_own(size, top, alignment, stride, H as u32);
+                            if a == 0 { continue; }
+                            assert!(a >= start && a + size <= start + len, "{a:#x} of frame {frame}");
+                            let align = *(at(ALIGNMENTS) as *const u64).add(alignment as usize);
+                            assert_eq!((a - 0x2_0000_0000 + 0x40) % align.max(stride), 0);
+                            out.push((a, a + size));
+                        }
+                        out
+                    })).collect();
+                    runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+                });
+                all.sort_unstable();
+                assert!(all.len() > if frame % 3 == 0 { 2000 } else { 17_000 }, "{} in frame {frame}", all.len());
+                assert!(all.windows(2).all(|w| w[0].1 <= w[1].0), "two pieces overlap in frame {frame}");
+            }
+            // This very thread through many frames, taking little: with blocks
+            // kept over a round of the three buffers it would get old memory.
+            let mut last = [0u64; 3];
+            for frame in 0..600usize {
+                (at(HEAP_SIZES) as *mut u32).add(H).write(0x400_0000);
+                frame_begins();
+                if frame % 7 < 3 { continue; }
+                let a = alloc_own(256, 1, 0, 16, H as u32);
+                let turn = usize::from((at(HEAP_TURNS) as *const u8).add(H).read());
+                assert_eq!((a - 0x2_0000_0000) / 0x1000_0000, turn as u64);
+                // The first piece of a frame lies at the buffer's very end.
+                assert!(last[turn] == 0 || last[turn] == a, "{a:#x} after {:#x}", last[turn]);
+                last[turn] = a;
+            }
+            for (name, f) in [("shared", alloc as Alloc), ("own", alloc_own as Alloc)] {
+                (at(HEAP_WORDS) as *mut u64).add(H).write(0x7fff_ff00 << 32);
+                EPOCH.0.fetch_add(2, Ordering::SeqCst);
+                let (n, t) = (100_000u64, std::time::Instant::now());
+                std::thread::scope(|s| (0..12).for_each(|_| { s.spawn(move || (0..n).for_each(|_| { f(64, 1, 0, 16, H as u32); })); }));
+                println!("frame memory, {name}: 12 threads, {:.1} ns a piece", t.elapsed().as_nanos() as f64 / n as f64);
             }
         }
     }

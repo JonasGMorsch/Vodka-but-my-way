@@ -5,7 +5,7 @@
 use super::{Destination, Job, set_worker_priority};
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use larp_core::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{
@@ -122,7 +122,33 @@ fn try_protected<'a, T>(mutex: &'a Mutex<T>, guard: &mut Option<Guard>) -> Optio
 }
 
 pub(super) fn lock<'a, T>(mutex: &'a Mutex<T>, guard: &mut Option<Guard>) -> MutexGuard<'a, T> {
-    try_protected(mutex, guard).unwrap_or_else(|| mutex.lock().unwrap_or_else(|e| e.into_inner()))
+    try_protected(mutex, guard).unwrap_or_else(|| soon(mutex, spin()))
+}
+
+/// `LARP_DSTORAGE_SPIN_US` (0, off, by default; 100 at most): how long a
+/// worker looks for the lanes before it sleeps for them, some 40 times a frame
+/// on a fast drive, for a lock held a few microseconds.
+fn spin() -> Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_micros(*US.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(100)
+    }))
+}
+
+/// `mutex`, looked for at most `most` before sleeping for it.
+fn soon<T>(mutex: &Mutex<T>, most: Duration) -> MutexGuard<'_, T> {
+    if !most.is_zero() {
+        let until = Instant::now() + most;
+        while Instant::now() < until {
+            // Few tries, each a write to the lock's line, with pauses between.
+            match mutex.try_lock() {
+                Ok(locked) => return locked,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => (0..32).for_each(|_| std::hint::spin_loop()),
+            }
+        }
+    }
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // A transient resource failure can require a long explicit sleep. End
@@ -159,6 +185,17 @@ impl Drop for Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_looked_for_is_held_by_one_at_a_time() {
+        let mutex = Mutex::new(0u32);
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| (0..2000).for_each(|i| *soon(&mutex, Duration::from_micros(i % 3 * 5)) += 1));
+            }
+        });
+        assert_eq!(*soon(&mutex, Duration::ZERO), 12_000);
+    }
 
     #[test]
     fn one_raise_covers_file_and_restores_on_errors_backoff_and_unwind() {

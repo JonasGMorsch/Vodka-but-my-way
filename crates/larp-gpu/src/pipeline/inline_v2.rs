@@ -7,7 +7,7 @@ use larp_shader::{
     Container, FourCC, HwStage, RootType,
     emit::{self, HostShader, UserData},
 };
-use std::sync::{
+use larp_core::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
 };
@@ -789,7 +789,7 @@ mod tests {
         assert_eq!(
             legacy_pass().to_hex().as_str(),
             if include_str!("../pipeline.rs").contains("\r\n") {
-                "878a5e31ab1fa197aaad6581673a2033e6249bb0e9706ba4d7e34f30105a67d7"
+                "cc53076df170afb40748ed4c9f6da9ddc0d4de3282e830dfc79a5e24adad2a49"
             } else {
                 "5ec02b84d0b59a8e0801bb11f1811f1b1e83e1470281b6c66764b31e751b2e7b"
             }

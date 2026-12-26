@@ -6,7 +6,7 @@
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use smallvec::SmallVec;
 

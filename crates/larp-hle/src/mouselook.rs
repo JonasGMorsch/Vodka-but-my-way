@@ -159,7 +159,7 @@ static STICK_DELTA: AtomicPair = AtomicPair::new();
 /// and counts it took: a second camera blending in during the same engine tick
 /// (or within 1.5 ms) gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-static LATCH: std::sync::Mutex<(usize, u64, u32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
+static LATCH: larp_core::sync::Mutex<(usize, u64, u32, i32, i32)> = larp_core::sync::Mutex::new((0, 0, 0, 0, 0));
 /// Most recent title window seen by [`window_message`] (the hooked game `WndProc`)
 /// or a captured [`set_captured`] (`on == true`) call, so uncaptured `set_captured`
 /// calls during focus loss cannot record a foreign foreground window.
@@ -408,7 +408,7 @@ struct TickLock {
     locked: bool,
 }
 
-static TICK_LOCK: std::sync::Mutex<TickLock> = std::sync::Mutex::new(TickLock::NEW);
+static TICK_LOCK: larp_core::sync::Mutex<TickLock> = larp_core::sync::Mutex::new(TickLock::NEW);
 
 impl TickLock {
     const NEW: Self = Self { start_us: 0, start_ms: 0, all_locked: false, locked: false };
@@ -2667,7 +2667,7 @@ mod tests {
     }
 
     /// Raw-input registration is process-wide: the live tests take turns.
-    static RAW_INPUT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static RAW_INPUT_SERIAL: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
     /// A message-only window of a system class (destroy with `DestroyWindow`).
     fn message_window() -> *mut std::ffi::c_void {

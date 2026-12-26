@@ -1,7 +1,7 @@
 //! The settings menu's share of the window's mouse messages.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use larp_core::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;

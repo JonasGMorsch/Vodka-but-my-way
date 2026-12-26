@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use larp_core::sync::{Arc, Condvar, Mutex};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -212,7 +212,7 @@ fn address_wait() -> &'static AddressWait {
     })
 }
 
-pub(crate) fn wake_address(addr: *const c_void) {
+pub fn wake_address(addr: *const c_void) {
     if let Some(wake) = address_wait().wake {
         // SAFETY: the live address is a key for waking blocked threads.
         unsafe { wake(addr) };

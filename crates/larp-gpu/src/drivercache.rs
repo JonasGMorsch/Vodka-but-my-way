@@ -1,6 +1,6 @@
 //! Trims cold NVIDIA DXCache mappings from the Windows working set.
 
-use std::sync::{Mutex, Once, OnceLock};
+use larp_core::sync::{Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;

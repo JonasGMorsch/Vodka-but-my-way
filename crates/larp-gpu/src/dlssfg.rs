@@ -75,7 +75,7 @@
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use larp_core::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -1095,6 +1095,8 @@ pub(crate) struct XefgInputs {
     pub(crate) vectors_jittered: bool,
     pub(crate) vectors_at_output: bool,
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+    /// Held, no later frame's inputs are copied into `depth` and `vectors`.
+    pub(crate) pair: Box<dyn std::any::Any + Send>,
 }
 
 /// What neural rendering ([`crate::dlss::nr`]) reads of the frame the title
@@ -1178,6 +1180,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_jittered: i.vectors_jittered,
         vectors_at_output: i.vectors_at_output,
         camera,
+        pair: Box::new(i.copies.clone()),
     })
 }
 
@@ -3302,7 +3305,7 @@ mod tests {
     #[test]
     fn stopped_lists_drain_once_before_nonblocking_pool_trim() {
         use super::{completion, next_signal, retire_completed, trim_copies, Relaxed};
-        use std::sync::Mutex;
+        use larp_core::sync::Mutex;
         let retry = AtomicBool::new(true);
         let pair = Arc::new(7);
         let pool = Mutex::new(vec![pair.clone()]);
@@ -3351,7 +3354,7 @@ mod tests {
     #[test]
     fn stale_success_or_miss_cannot_overwrite_a_new_pose() {
         use super::{AtomicU64, Publication, Release, current_inputs, publish_current};
-        use std::sync::Mutex;
+        use larp_core::sync::Mutex;
         let epoch = AtomicU64::new(7);
         let pending = Mutex::new((None, None));
         let pool = Mutex::new(Vec::<u8>::new());
@@ -3776,7 +3779,7 @@ mod tests {
     }
 
     // Serialize the two tests that write the shared observation and reserve.
-    static STREAMLINE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static STREAMLINE_TEST: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
     #[test]
     fn streamline_reserve_survives_a_pause() {

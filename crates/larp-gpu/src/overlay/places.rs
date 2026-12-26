@@ -2,7 +2,7 @@
 //! and a cached result (including "does not fit"). Only presents request
 //! redraws, so input polls between two frames coalesce.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use larp_core::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 

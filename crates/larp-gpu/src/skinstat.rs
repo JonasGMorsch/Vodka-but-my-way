@@ -12,7 +12,7 @@
 //! frame, to set beside saved frames); reads before any write.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,

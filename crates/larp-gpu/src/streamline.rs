@@ -37,7 +37,7 @@
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -1011,7 +1011,7 @@ fn viewport() -> Viewport {
 
 /// Results other than success, said once each per call.
 fn said(call: &'static str, result: i32) {
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     static SAID: Mutex<Vec<(&str, i32)>> = Mutex::new(Vec::new());
     if result == 0 {
         return;

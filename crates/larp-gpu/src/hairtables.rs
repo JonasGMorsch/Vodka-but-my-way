@@ -8,7 +8,7 @@
 //! The hair resolve's descriptor table identifies the two textures ([`note_with`]).
 //! Subsequent uploads to either texture are read at recording in `crate::list`.
 
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use crate::descriptor::View;

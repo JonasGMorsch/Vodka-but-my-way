@@ -100,7 +100,7 @@ mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -754,6 +754,61 @@ enum TransientKind {
     Scratch,
     Decoded,
     Instances,
+    /// Scratch beyond [`POOLED_MOST`], up to [`BIG_MOST`]: no heap of ours
+    /// holds such a buffer, so each was one the host made and let go again.
+    BigScratch,
+}
+const TRANSIENT_KINDS: usize = 4;
+const POOLED_MOST: u64 = 32 << 20;
+const BIG_STEP: u64 = 64 << 20;
+const BIG_MOST: u64 = 128 << 20;
+
+/// `LARP_RT_BIG_SCRATCH` (on unless `0`): two large scratch buffers are kept,
+/// made on a thread of their own while the first structures are built. A drive
+/// made four in 16 s on a thread of the title, 4 to 5 ms each and one 22.6 ms:
+/// a frame of 53 ms.
+fn big_scratch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_default_on(std::env::var("LARP_RT_BIG_SCRATCH").ok().as_deref()))
+}
+
+/// The kind whose spares hold `need` bytes, what they may hold in all, and the
+/// size to make; zero for a buffer nobody keeps.
+fn transient_class(kind: TransientKind, need: u64, limit: u64, big: bool) -> (TransientKind, u64, u64) {
+    if need <= limit.min(POOLED_MOST) {
+        (kind, limit, need.next_multiple_of(64 << 10))
+    } else if big && matches!(kind, TransientKind::Scratch) && limit >= BIG_STEP && (POOLED_MOST + 1..=BIG_MOST).contains(&need) {
+        (TransientKind::BigScratch, 2 * BIG_STEP, need.next_multiple_of(BIG_STEP))
+    } else {
+        (kind, 0, 0)
+    }
+}
+
+/// Once, at the first scratch taken: both large buffers, off the caller's thread.
+fn make_big_scratch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let work = || {
+            let from = std::time::Instant::now();
+            let mut made = 0;
+            for _ in 0..2 {
+                if trim_transients() < BIG_STEP {
+                    break;
+                }
+                let Some(resource) = buffer(BIG_STEP, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else { break };
+                let buffer = TransientBuffer { resource, _bytes: CountedBytes::new(&TRANSIENT, BIG_STEP) };
+                let left = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[TransientKind::BigScratch as usize]
+                    .put(BIG_STEP, buffer, 2 * BIG_STEP);
+                if let Some(buffer) = left {
+                    crate::host::release_later(vec![buffer], BIG_STEP);
+                    break;
+                }
+                made += 1;
+            }
+            tracing::info!(made, ms = from.elapsed().as_millis() as u64, "large ray-tracing scratch made ready (LARP_RT_BIG_SCRATCH)");
+        };
+        let _ = std::thread::Builder::new().name("larp-rt-scratch".into()).spawn(work);
+    });
 }
 
 fn transient_pool_enabled() -> bool {
@@ -810,8 +865,8 @@ struct TransientBuffer {
     _bytes: CountedBytes,
 }
 
-type TransientPools<T> = [TransientSpares<T>; 3];
-static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> = Mutex::new([const { TransientSpares::new() }; 3]);
+type TransientPools<T> = [TransientSpares<T>; TRANSIENT_KINDS];
+static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> = Mutex::new([const { TransientSpares::new() }; TRANSIENT_KINDS]);
 
 fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64, mut release: impl FnMut(Vec<(u64, T)>, u64)) {
     if limit != 0 {
@@ -819,7 +874,7 @@ fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64, mut release
     }
     let drained = {
         let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *pools, [const { TransientSpares::new() }; 3])
+        std::mem::replace(&mut *pools, [const { TransientSpares::new() }; TRANSIENT_KINDS])
     };
     // Each kind has its own capacity limit. Offer them separately so
     // a combined drain above the queue limit needn't all fall back.
@@ -852,23 +907,28 @@ impl TransientUav {
     fn take(kind: TransientKind, size: u64) -> Option<Self> {
         let need = size.max(256).checked_next_multiple_of(256)?;
         let limit = trim_transients();
-        let poolable = need <= limit.min(32 << 20);
+        if matches!(kind, TransientKind::Scratch) && big_scratch_on() && limit >= BIG_STEP {
+            make_big_scratch();
+        }
+        // Round only to the placement granularity already paid by heaps::buffer
+        // (a large one to what the next will fit in).
+        let (kind, _, rounded) = transient_class(kind, need, limit, big_scratch_on());
+        let poolable = rounded != 0;
         if poolable {
             let mut pools = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cap, buffer)) = pools[kind as usize].take(need) {
                 return Some(Self { kind, cap, buffer: Some(buffer) });
             }
         }
-        // Round only to the placement granularity already paid by heaps::buffer.
-        let cap = if poolable { need.next_multiple_of(64 << 10) } else { need };
+        let cap = if poolable { rounded } else { need };
         let what = match kind {
-            TransientKind::Scratch => "ray tracing scratch",
+            TransientKind::Scratch | TransientKind::BigScratch => "ray tracing scratch",
             TransientKind::Decoded => "ray tracing decoded inputs",
             TransientKind::Instances => "ray tracing instances",
         };
         // Inputs decay to COMMON after execution and promote on the next
         // UAV write. Scratch never gets the inputs' UAV-to-SRV transition.
-        let state = if poolable && !matches!(kind, TransientKind::Scratch) {
+        let state = if poolable && !matches!(kind, TransientKind::Scratch | TransientKind::BigScratch) {
             D3D12_RESOURCE_STATE_COMMON
         } else {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS
@@ -898,6 +958,11 @@ impl Drop for TransientUav {
         let excess = if limit == 0 {
             Some(buffer)
         } else {
+            let limit = match self.kind {
+                TransientKind::BigScratch if limit >= BIG_STEP => 2 * BIG_STEP,
+                TransientKind::BigScratch => 0,
+                _ => limit,
+            };
             TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize]
                 .put(self.cap, buffer, limit)
         };
@@ -1163,6 +1228,8 @@ struct Structure {
     refitted: bool,
     /// An updated structure: where its newest update's compacted size is written.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// What it was built from ([`twin_key`]), 0 for one no other may be copied from.
+    twin: u64,
 }
 
 impl Structure {
@@ -1993,7 +2060,7 @@ mod generation_tests {
 /// title allocates, a title address of streamed memory for a prebuilt one (the two never meet:
 /// [`structure_buffer`]). A range of streamed memory taken back finds the prebuilt structures
 /// named in it ([`released`]); a block released, the structures in it ([`freed`]).
-static MAP: std::sync::RwLock<Option<Structures>> = std::sync::RwLock::new(None);
+static MAP: larp_core::sync::RwLock<Option<Structures>> = larp_core::sync::RwLock::new(None);
 
 /// Exact submitted membership under MAP. Pending writes and active claims
 /// temporarily block copies without changing membership. Never sample the
@@ -2514,14 +2581,14 @@ impl<T> LiveCache<T> {
 }
 
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
-static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
+static LIVE: larp_core::sync::RwLock<LiveCache<Live>> = larp_core::sync::RwLock::new(LiveCache::new());
 
 /// A change of bottom levels can be followed by a long gap with no top-level
 /// builds. No list can reuse the old tables then, but the cache still holds
 /// their position ranges, slab leases and sparse spans. Retire them only if
 /// already obsolete at the previous sweep, letting normal rebuilds evict them.
 fn take_stale_tables<T>(
-    cache: &std::sync::RwLock<LiveCache<T>>,
+    cache: &larp_core::sync::RwLock<LiveCache<T>>,
     current: u64,
     previous: &AtomicU64,
 ) -> Option<LiveCache<T>> {
@@ -2621,7 +2688,7 @@ impl Outside {
 
 fn live_with(
     list: u64,
-    cache: &std::sync::RwLock<LiveCache<Live>>,
+    cache: &larp_core::sync::RwLock<LiveCache<Live>>,
     upload: impl FnOnce(&[u64], &[u32]) -> Option<LiveGpu>,
 ) -> Arc<Live> {
     let current = BOTTOMS.load(Ordering::Acquire);
@@ -4077,6 +4144,8 @@ struct Job {
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` uses private scratch for rehydrates or a short TLAS range.
     scratch: Option<(u64, u64, ID3D12Resource)>,
+    /// What the structure is built from ([`twin_key`]), 0 for none.
+    twin: u64,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -4154,6 +4223,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
             job.scratch = scratch;
+            if job.twin != 0 && job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+                twins::built(job.twin, dest);
+            }
             jobs.push(job);
         }
     }
@@ -4339,7 +4411,18 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        let read = COPIES.with(|c| c.borrow().len());
         if let Some(mut job) = job(dest, d + 8) {
+            if twins::on() && !job.top && let Some(source) = twins::of(job.twin, dest) {
+                const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
+                if copy_made(list, dest, source, COMPACT, true) {
+                    twins::count(twins::COPIED);
+                    // Nothing reads the geometry then.
+                    COPIES.with(|c| c.borrow_mut().truncate(read));
+                    continue;
+                }
+                twins::count(twins::REFUSED);
+            }
             job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -4437,6 +4520,7 @@ impl Drop for Landed {
                     compacted: None,
                     refitted: false,
                     updated: None,
+                    twin: g.twin,
                 };
                 let old = v.land(c.from_build, data).expect("same standing build under MAP");
                 change_uncompacted(Some(&old), v.submitted.as_deref());
@@ -4667,6 +4751,18 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
 /// The copy is made at its destination, in its block, when
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+    copy_made(list, dest, source, mode, false);
+}
+
+/// [`copied`]; whether the copy was made. A `prebuilt` one stands in for an unpack: in a
+/// slab, as its build would.
+fn copy_made(list: usize, dest: u64, source: u64, mode: u32, prebuilt: bool) -> bool {
+    let made = std::cell::Cell::new(false);
+    copy_into(list, dest, source, mode, prebuilt, &made);
+    made.get()
+}
+
+fn copy_into(list: usize, dest: u64, source: u64, mode: u32, prebuilt: bool, made: &std::cell::Cell<bool>) {
     if off() {
         ready();
         return;
@@ -4722,13 +4818,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some(placement) = placed(dest, size, from.top, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
-        return;
+    let placement = if prebuilt {
+        Placement::Slab
+    } else {
+        let what = if compact.is_some() { "a compaction copy" } else { "a copy" };
+        let Some(placement) = placed(dest, size, from.top, what) else { return };
+        placement
     };
     let (resource, gpu, span, lease) = match placement {
         Placement::Block { resource, span, .. } => (resource, dest, span, None),
         Placement::Slab => {
-            let Some(lease) = Lease::take(size, true, compact.is_some() || from.auto_compacted).map(Arc::new) else {
+            let Some(lease) = Lease::take(size, !prebuilt, compact.is_some() || from.auto_compacted).map(Arc::new) else {
                 discard(dest);
                 return;
             };
@@ -4820,7 +4920,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 refitted: from.refitted,
                 updated,
+                twin: from.twin,
             });
+        }
+        if from.twin != 0 && !prebuilt {
+            twins::built(from.twin, dest);
         }
         l.hold(Box::new(access));
         let how = if compact.is_some() {
@@ -4844,6 +4948,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // live while the list holds them.
         l.flush_pending_barriers();
         l.note_rt_write();
+        crate::cardzones::own(l, "layer: ray-tracing structures copied");
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             structure_copies(crate::vendor::rtas_copy_barrier(), |wait| crate::barriers::wait(l, wait), || {
@@ -4900,6 +5005,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
+        made.set(true);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -4948,6 +5054,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         placement: Placement::Slab,
         reuse_slab: false,
         scratch: None,
+        twin: 0,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
@@ -5012,7 +5119,107 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         }
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
+    if twins::on() {
+        job.twin = twin_key(&job);
+    }
     Some(job)
+}
+
+/// What a bottom level is built from: every geometry's memory, counts, formats and flags as
+/// the title names them. Two builds of one key have the same triangles; the build flags
+/// (how much care the driver takes) are left out. 0 for a structure none may be copied from:
+/// no geometry, or one with a transform that moves it.
+fn twin_key(job: &Job) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // 3x4, by rows.
+    const ONE: u32 = 1f32.to_bits();
+    const STAYS: [u32; 12] = [ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0];
+    if job.top || job.geometries.is_empty() || job.transforms.iter().any(|t| t.2 != STAYS) {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    job.count.hash(&mut h);
+    for g in &job.geometries {
+        // SAFETY: triangle descriptions (`geometry` makes only those).
+        let t = unsafe { &g.Anonymous.Triangles };
+        (g.Type.0, g.Flags.0, t.IndexFormat.0, t.VertexFormat.0, t.IndexCount, t.VertexCount).hash(&mut h);
+        (t.IndexBuffer, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes).hash(&mut h);
+    }
+    job.decodes.hash(&mut h);
+    job.positions.hash(&mut h);
+    h.finish().max(1)
+}
+
+/// The title builds a mesh it has just loaded at once and again some frames later, when the
+/// structure its data brings along is there to unpack. Here an unpack is a build too, of the
+/// same triangles, after decoding them again. While the first one stands the second is a copy
+/// of it with `LARP_RT_ONE_BUILD=1` (off by default: 0.17 ms of the card's frame, not yet
+/// shown in a whole sweep). An unpack turned by a transform is always built.
+mod twins {
+    use super::{AtomicU64, Mutex, OnceLock, Ordering, map_read};
+    use std::collections::HashMap;
+
+    /// Frames after its build a structure may be copied from: the unpack comes after 3 to 10.
+    const FRAMES: u64 = 240;
+    const MOST: usize = 4096;
+    /// By what it was built from: the newest structure's name, and the frame.
+    static BUILT: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+    static SEEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    pub(super) const COPIED: usize = 0;
+    pub(super) const REFUSED: usize = 1;
+    const MOVED: usize = 2;
+    const NONE: usize = 3;
+    const GONE: usize = 4;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_RT_ONE_BUILD").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(super) fn built(key: u64, dest: u64) {
+        let now = crate::frame::current();
+        let mut guard = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+        let m = guard.get_or_insert_default();
+        if m.len() >= MOST {
+            m.retain(|_, v| now.saturating_sub(v.1) < FRAMES);
+        }
+        if m.len() < MOST {
+            m.insert(key, (dest, now));
+        }
+    }
+
+    /// The structure an unpack of `key` to `dest` may be copied from: built from the same, on
+    /// a list already handed in, nothing else on its way to its place.
+    pub(super) fn of(key: u64, dest: u64) -> Option<u64> {
+        if key == 0 {
+            count(MOVED);
+            return None;
+        }
+        let found = BUILT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied());
+        let Some((source, frame)) = found else {
+            count(NONE);
+            return None;
+        };
+        let stands = source != dest
+            && crate::frame::current().saturating_sub(frame) < FRAMES
+            && map_read().as_ref().and_then(|m| m.get(&source)).and_then(|v| v.standing()).is_some_and(|s| s.twin == key);
+        if !stands {
+            count(GONE);
+        }
+        stands.then_some(source)
+    }
+
+    pub(super) fn count(what: usize) {
+        SEEN[what].fetch_add(1, Ordering::Relaxed);
+        let n = |i: usize| SEEN[i].load(Ordering::Relaxed);
+        let all: u64 = (0..SEEN.len()).map(n).sum();
+        if all.is_multiple_of(2000) {
+            tracing::info!(
+                copied = n(COPIED), refused = n(REFUSED), moved = n(MOVED), no_first = n(NONE), first_gone = n(GONE),
+                "host ray tracing: unpacks answered by a copy of the build before them (LARP_RT_ONE_BUILD)"
+            );
+        }
+    }
 }
 
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
@@ -6543,6 +6750,7 @@ fn record_jobs(
                     compacted: None,
                     refitted: updating,
                     updated: None,
+                    twin: if updatable || updating { 0 } else { job.twin },
                 },
             });
         }
@@ -6708,7 +6916,18 @@ fn record_jobs(
         // SAFETY: an open list, after the position copies and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    crate::cardzones::own(l, {
+        let has = |f: fn(&Job) -> bool| descs.iter().any(|&(_, k, _)| f(&jobs[k]));
+        let update = |j: &Job| !j.top && j.flags & PERFORM_UPDATE != 0;
+        match (rehydrate, has(|j| j.top), has(update), has(|j| !j.top && j.flags & PERFORM_UPDATE == 0)) {
+            (true, ..) => "layer: ray-tracing structures unpacked (built)",
+            (_, true, false, false) => "layer: ray-tracing top levels",
+            (_, false, true, false) => "layer: ray-tracing structures updated",
+            (_, false, false, true) => "layer: ray-tracing structures built",
+            (_, false, true, true) => "layer: ray-tracing structures built and updated",
+            _ => "layer: ray-tracing structures and top levels",
+        }
+    });
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -9694,7 +9913,7 @@ mod triangles_shader_tests {
 mod prebuilt_tests {
     use super::*;
     use super::cpu_overhaul_tests::{structure, warp_buffer_of, warp_device};
-    use std::sync::{Barrier, RwLock};
+    use larp_core::sync::{Barrier, RwLock};
 
     const NAME: u64 = 0x7A5E_CA00_0000;
     static SLAB_TEST: Mutex<()> = Mutex::new(());
@@ -9877,6 +10096,32 @@ mod prebuilt_tests {
     }
 
     #[test]
+    fn large_scratch_goes_to_spares_of_its_own() {
+        const MB: u64 = 1 << 20;
+        let class = |need, limit, big| {
+            let (kind, most, cap) = transient_class(TransientKind::Scratch, need, limit, big);
+            (kind as usize, most, cap)
+        };
+        let (small, large) = (TransientKind::Scratch as usize, TransientKind::BigScratch as usize);
+        assert_eq!(class(MB + 256, 64 * MB, true), (small, 64 * MB, MB + (64 << 10)));
+        assert_eq!(class(32 * MB, 64 * MB, true), (small, 64 * MB, 32 * MB));
+        // The one the title's log names: 47.4 MB.
+        assert_eq!(class(47_448_064, 64 * MB, true), (large, 128 * MB, 64 * MB));
+        assert_eq!(class(65 * MB, 64 * MB, true), (large, 128 * MB, 128 * MB));
+        // Too large, turned off, a tight card, none to keep: made and let go.
+        assert_eq!(class(129 * MB, 64 * MB, true).2, 0);
+        assert_eq!(class(47_448_064, 64 * MB, false).2, 0);
+        assert_eq!(class(47_448_064, 16 * MB, true).2, 0);
+        assert_eq!(class(256, 0, true).2, 0);
+        assert_eq!(transient_class(TransientKind::Decoded, 40 * MB, 64 * MB, true).2, 0);
+        // Two of 64 MB are kept, a third is not.
+        let mut spares = TransientSpares::new();
+        assert!(spares.put(64 * MB, 1, 128 * MB).is_none() && spares.put(64 * MB, 2, 128 * MB).is_none());
+        assert_eq!(spares.put(64 * MB, 3, 128 * MB), Some(3));
+        assert!(spares.take(47_448_064).is_some());
+    }
+
+    #[test]
     fn pressure_or_reaching_the_reserve_drains_all_transient_kinds_and_blocks_returns() {
         let mut f = crate::cardmem::Figures { budget: 0, system: 0, used: 1 };
         assert_eq!(transient_limit(true, 0, Some(f)), 16 << 20);
@@ -9884,7 +10129,7 @@ mod prebuilt_tests {
         f.used = f.target() - f.reserve() - 1;
         let limit = transient_limit(true, 0, Some(f));
         assert_eq!(limit, 16 << 20);
-        let pools = Mutex::new([const { TransientSpares::new() }; 3]);
+        let pools = Mutex::new([const { TransientSpares::new() }; TRANSIENT_KINDS]);
         for pool in pools.lock().unwrap().iter_mut() {
             assert_eq!(pool.put(limit, (), limit), None);
         }
@@ -9901,7 +10146,7 @@ mod prebuilt_tests {
             assert_eq!(bytes, limit);
             batches += 1;
         });
-        assert_eq!(batches, 3);
+        assert_eq!(batches, TRANSIENT_KINDS);
         for pool in pools.lock().unwrap().iter_mut() {
             assert!(pool.buffers.is_empty());
             assert_eq!(pool.bytes, 0);
@@ -10615,7 +10860,7 @@ mod cpu_overhaul_tests {
 
     #[test]
     fn stale_tables_retire_together_without_releasing_recorded_owners() {
-        let cache = std::sync::RwLock::new(LiveCache::new());
+        let cache = larp_core::sync::RwLock::new(LiveCache::new());
         let previous = std::sync::atomic::AtomicU64::new(0);
         let sweep = |current| super::take_stale_tables(&cache, current, &previous);
         let tables: Vec<_> = (0..super::LIVE_SCOPED as u64)
@@ -10656,7 +10901,7 @@ mod cpu_overhaul_tests {
 
     #[test]
     fn rebuild_between_sweeps_keeps_the_new_table() {
-        let cache = std::sync::RwLock::new(LiveCache::new());
+        let cache = larp_core::sync::RwLock::new(LiveCache::new());
         let previous = std::sync::atomic::AtomicU64::new(0);
         let sweep = |current| super::take_stale_tables(&cache, current, &previous);
         cache.write().unwrap().put(5, None, Arc::new(50));
@@ -10694,6 +10939,7 @@ mod cpu_overhaul_tests {
             compacted: None,
             refitted: false,
             updated: None,
+            twin: 0,
         }
     }
 

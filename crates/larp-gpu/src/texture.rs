@@ -468,7 +468,7 @@ struct HostWrittenState {
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format), paired with a reverse index by resource for O(1) removal.
 #[cfg(feature = "diagnostics")]
-static HOST_WRITTEN_AT: std::sync::Mutex<HostWrittenState> = std::sync::Mutex::new(HostWrittenState {
+static HOST_WRITTEN_AT: larp_core::sync::Mutex<HostWrittenState> = larp_core::sync::Mutex::new(HostWrittenState {
     by_addr: std::collections::BTreeMap::new(),
     by_resource: crate::host::FastMap::with_hasher(crate::host::FastHash::new()),
 });
@@ -566,7 +566,7 @@ pub(crate) fn used(resource: This) {
     for n in &UNFED {
         n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: larp_core::sync::Mutex<Vec<String>> = larp_core::sync::Mutex::new(Vec::new());
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     let (width, height, slices, levels, format) = desc.brief();
     let shape = format!("{width}x{height}x{slices}, {levels} levels, format {format}");

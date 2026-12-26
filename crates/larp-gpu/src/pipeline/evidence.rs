@@ -9,7 +9,7 @@ use larp_shader::emit::{
     self,
     key::{self, Covered, Expected},
 };
-use std::sync::{
+use larp_core::sync::{
     Mutex, OnceLock,
     atomic::{AtomicU64, Ordering::Relaxed},
 };

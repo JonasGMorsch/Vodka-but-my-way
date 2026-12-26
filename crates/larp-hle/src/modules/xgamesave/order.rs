@@ -2,7 +2,7 @@
 //! The mutex protects admission and turn changes only, never disk I/O.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use larp_core::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::xasync::{self, Background as Task};

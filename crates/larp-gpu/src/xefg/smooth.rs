@@ -29,6 +29,14 @@ struct Beat {
     /// The last frames' lengths, the oldest overwritten first.
     lengths: [Duration; FRAMES],
     seen: usize,
+    /// What the beat is quicker than the frames, in thousandths ([`lead`]).
+    lead: u32,
+}
+
+/// `LARP_XEFG_SMOOTH_LEAD`, in thousandths of the beat, 0 unless set. On a beat of the frames' average a hold
+/// taken behind a quick frame goes back as that frame leaves the average; on a quicker beat it goes back sooner.
+fn lead() -> u32 {
+    std::env::var("LARP_XEFG_SMOOTH_LEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(200)
 }
 
 impl Beat {
@@ -40,13 +48,13 @@ impl Beat {
         };
         let length = done.saturating_duration_since(before);
         if length > PAUSE {
-            *self = Self { last: Some((done, done)), ..Self::default() };
+            *self = Self { last: Some((done, done)), lead: self.lead, ..Self::default() };
             return done;
         }
         self.lengths[self.seen % FRAMES] = length;
         self.seen += 1;
         let n = self.seen.min(FRAMES);
-        let beat = self.lengths[..n].iter().sum::<Duration>() / n as u32;
+        let beat = self.lengths[..n].iter().sum::<Duration>() / n as u32 * (1000 - self.lead) / 1000;
         let at = (released + beat).clamp(done, done + most);
         self.last = Some((done, at));
         at
@@ -67,7 +75,7 @@ fn holder(like: &ID3D12Fence) -> Option<&'static Holder> {
     HOLDER
         .get_or_init(|| {
             let most = parse(std::env::var("LARP_XEFG_SMOOTH_MS").ok().as_deref());
-            if most.is_zero() {
+            if most.is_zero() && !crate::delay::said() {
                 return None;
             }
             let mut device: Option<ID3D12Device> = None;
@@ -87,25 +95,28 @@ fn holder(like: &ID3D12Fence) -> Option<&'static Holder> {
                         use windows_sys::Win32::System::Threading::*;
                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                     }
-                    let mut beat = Beat::default();
+                    let lead = lead();
+                    let mut beat = Beat { lead, ..Beat::default() };
                     for (frame, value) in asked {
                         // SAFETY: live fences. Without an event the call returns once the value is reached; a lost
                         // device reaches every value.
                         let reached = unsafe { frame.SetEventOnCompletion(value, HANDLE::default()) }.is_ok();
-                        if reached && super::SHOWN_EACH.load(Relaxed) > 1 {
-                            let at = beat.release(Instant::now(), most);
+                        let done = Instant::now();
+                        if reached && !most.is_zero() && super::SHOWN_EACH.load(Relaxed) > 1 {
+                            let at = beat.release(done, most);
                             std::thread::sleep(at.saturating_duration_since(Instant::now()));
                         } else {
-                            beat = Beat::default();
+                            beat = Beat { lead, ..Beat::default() };
                         }
                         // SAFETY: as above.
                         if let Err(error) = unsafe { release.Signal(value) } {
                             tracing::warn!(%error, "XeFG: a held frame could not be let go");
                         }
+                        crate::delay::let_go(value, done);
                     }
                 })
                 .ok()?;
-            tracing::info!(most_ms = most.as_millis() as u64, "XeFG: finished frames are let go on a steady beat (LARP_XEFG_SMOOTH_MS)");
+            tracing::info!(most_ms = most.as_millis() as u64, lead = lead(), "XeFG: finished frames are let go on a steady beat (LARP_XEFG_SMOOTH_MS)");
             Some(Holder { fence, ask })
         })
         .as_ref()
@@ -146,6 +157,19 @@ mod tests {
             let gap = pair[1] - pair[0];
             assert!(gap > ms(27) && gap < ms(29), "{gap:?}");
         }
+    }
+
+    #[test]
+    fn with_a_lead_the_hold_behind_a_quick_frame_goes_back_sooner() {
+        let held = |lead: u32| {
+            let (mut beat, mut done) = (Beat { lead, ..Beat::default() }, Instant::now());
+            for n in [30, 30, 30, 30, 22, 30, 30, 30] {
+                done += ms(n);
+                beat.release(done, MOST);
+            }
+            beat.last.unwrap().1 - done
+        };
+        assert!(held(0) > ms(1) && held(40) < ms(1), "{:?} {:?}", held(0), held(40));
     }
 
     #[test]

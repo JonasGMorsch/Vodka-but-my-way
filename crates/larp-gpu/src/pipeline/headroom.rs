@@ -5,7 +5,7 @@
 //! once (`crate::drivercache`) calls [`invalidate`]: the generation tells a
 //! paused consumer to look again now, not at its next interval.
 
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 

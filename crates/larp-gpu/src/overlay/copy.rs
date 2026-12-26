@@ -1,7 +1,7 @@
 //! Upload each redraw once, then blend the same texture on every present.
 
 use std::mem::MaybeUninit;
-use std::sync::{Arc, Mutex, Weak};
+use larp_core::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU8, Ordering};
 use larp_overlay::Picture;
 use windows::Win32::Graphics::Direct3D12::*;

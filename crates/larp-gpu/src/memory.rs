@@ -38,7 +38,7 @@
 //! view): a dirty-page mask written by the shader would bound both.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
 use windows::Win32::Graphics::Direct3D12::*;

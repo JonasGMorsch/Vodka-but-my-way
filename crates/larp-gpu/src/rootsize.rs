@@ -58,7 +58,7 @@ use std::cell::Cell;
 #[cfg(feature = "diagnostics")]
 use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

@@ -1,4 +1,6 @@
-//! A mapped title image moved onto 2 MiB pages (`LARP_LARGE_CODE_PAGES=1`).
+//! A mapped title image moved onto 2 MiB pages: its data only
+//! (`LARP_LARGE_CODE_PAGES=data`, the default), its code as well (`=1`), or
+//! nothing (`=0`).
 //!
 //! The title's code (95 MB) and globals (68 MB) are spread over some forty
 //! thousand 4 KiB pages, far more than a core's page-lookup caches hold; the
@@ -45,17 +47,32 @@ pub(crate) fn moved(at: usize) -> bool {
     MOVED.get().is_some_and(|r| r.contains(&at))
 }
 
-/// Whether the switch is on.
-pub(crate) fn wanted() -> bool {
-    std::env::var("LARP_LARGE_CODE_PAGES").is_ok_and(|v| v.trim() == "1")
+/// What of an image gets large pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Large {
+    /// Its writable data. A core keeps 32 large pages for data at hand, and
+    /// 1,024 more behind them, against 8 for code (Haswell, Zen 2 is wider).
+    Data,
+    /// Its code too.
+    CodeAndData,
 }
 
-/// The whole 2 MiB blocks of the sections that hold code or writable data,
-/// with the protection each gets for good.
-fn blocks(base: usize, info: &ImageInfo) -> Vec<(Range<usize>, u32)> {
+/// What the switch asks for, if anything.
+pub(crate) fn wanted() -> Option<Large> {
+    match std::env::var("LARP_LARGE_CODE_PAGES").as_deref().map(str::trim) {
+        Ok("1") => Some(Large::CodeAndData),
+        Ok("0" | "off") => None,
+        _ => Some(Large::Data),
+    }
+}
+
+/// The whole 2 MiB blocks of the sections that hold writable data (and
+/// code, if `what` says so), with the protection each gets for good.
+fn blocks(base: usize, info: &ImageInfo, what: Large) -> Vec<(Range<usize>, u32)> {
     let mut out: Vec<(Range<usize>, u32)> = Vec::new();
     for s in &info.sections {
         let protect = match (s.characteristics & EXECUTE != 0, s.characteristics & WRITE != 0) {
+            (true, _) if what == Large::Data => continue,
             (true, _) => PAGE_EXECUTE_READWRITE,
             (false, true) => PAGE_READWRITE,
             _ => continue,
@@ -147,13 +164,13 @@ pub fn large_memory(mb: usize) -> Option<(usize, usize)> {
 /// # Safety
 /// No thread runs the image's code or uses its memory during the call, and
 /// nothing has taken its view apart.
-pub(crate) unsafe fn move_image(base: usize, info: &ImageInfo) -> Result<()> {
+pub(crate) unsafe fn move_image(base: usize, info: &ImageInfo, what: Large) -> Result<()> {
     if !lock_pages_allowed() {
-        tracing::warn!("large code pages: this user may not lock pages in memory; the title keeps 4 KiB pages");
+        tracing::info!("large code pages: this user may not lock pages in memory; the title keeps 4 KiB pages");
         return Ok(());
     }
     let (parts, end) = parts(base);
-    let blocks = blocks(base, info);
+    let blocks = blocks(base, info, what);
     // The title has two marker sections (`.retplne`, `.voltbl`) without any
     // access: made readable for the copy, and closed again after the move.
     let readable = parts.iter().all(|(r, p)| {
@@ -276,7 +293,7 @@ mod tests {
         };
         let (bytes_before, export_before) = (read(), export());
         // SAFETY: no thread uses the library.
-        unsafe { move_image(base as usize, &info) }.unwrap();
+        unsafe { move_image(base as usize, &info, Large::CodeAndData) }.unwrap();
         assert!(bytes_before == read(), "the bytes changed");
         assert_eq!(export(), export_before);
         if !moved(base as usize) {
@@ -290,7 +307,7 @@ mod tests {
                 i.Protect
             }
         };
-        let blocks = blocks(base as usize, &info);
+        let blocks = blocks(base as usize, &info, Large::CodeAndData);
         assert!(!blocks.is_empty());
         for (part, protect) in &before {
             for at in part.clone().step_by(4096) {

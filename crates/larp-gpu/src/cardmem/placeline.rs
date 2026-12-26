@@ -2,7 +2,7 @@
 //! under the VRAM placement line or the shadow pools' caps.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use larp_core::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::askwhy::Who;
 use crate::shadow::Shadow;

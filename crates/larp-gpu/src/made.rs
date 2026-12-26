@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::panic::Location;
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 
 type Site = (&'static str, &'static Location<'static>);
 

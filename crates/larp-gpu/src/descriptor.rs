@@ -10,12 +10,13 @@
 use std::mem::MaybeUninit;
 use std::time::{Duration, Instant};
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex, Weak};
+use larp_core::sync::{Arc, Mutex, Weak};
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+mod known;
 mod setnames;
 pub(crate) mod stage;
 
@@ -213,11 +214,19 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "replay"))]
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
+}
+
+/// A view heap of `count` slots whose title memory begins at `start`.
+#[cfg(any(test, feature = "replay"))]
+pub(crate) fn test_view_heap_over(start: u64, count: u32) -> Box<Heap> {
+    let mut heap = test_view_heap();
+    (heap.start, heap.desc.count) = (start, count);
+    heap
 }
 
 #[cfg(test)]
@@ -232,7 +241,7 @@ pub(crate) fn test_sampler_heap(start: u64) -> Box<Heap> {
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
 static SHADER_HEAPS: ShaderHeaps = ShaderHeaps {
-    ranges: std::sync::RwLock::new(Vec::new()),
+    ranges: larp_core::sync::RwLock::new(Vec::new()),
     generation: std::sync::atomic::AtomicU64::new(0),
 };
 
@@ -240,7 +249,7 @@ type HeapRanges = Vec<(u64, u64, usize)>;
 
 #[derive(Default)]
 struct ShaderHeaps {
-    ranges: std::sync::RwLock<HeapRanges>,
+    ranges: larp_core::sync::RwLock<HeapRanges>,
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -578,7 +587,7 @@ struct RemakeJob {
 }
 
 struct RemakeOffload {
-    state: std::sync::Mutex<RemakeOffloadState>,
+    state: larp_core::sync::Mutex<RemakeOffloadState>,
     work: std::sync::Condvar,
     done: std::sync::Condvar,
 }
@@ -615,7 +624,7 @@ fn remake_offload() -> Option<&'static RemakeOffload> {
     OFFLOAD
         .get_or_init(|| {
             let offload = std::sync::Arc::new(RemakeOffload {
-                state: std::sync::Mutex::new(RemakeOffloadState::default()),
+                state: larp_core::sync::Mutex::new(RemakeOffloadState::default()),
                 work: std::sync::Condvar::new(),
                 done: std::sync::Condvar::new(),
             });
@@ -1260,7 +1269,7 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: larp_core::sync::Mutex<Views> = larp_core::sync::Mutex::new(Views {
     live: Some(&LIVE_VIEWS),
     mirror: Some(&VIEW_MIRROR),
     list: Vec::new(),
@@ -1270,7 +1279,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1328,12 +1337,65 @@ fn shape_hash(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     #[cfg(test)]
     HASH_CALLS.set(HASH_CALLS.get() + 1);
+    #[cfg(target_arch = "x86_64")]
+    if shape_slim() {
+        // SAFETY: `shape_slim` is on only where the processor has AES.
+        return unsafe { shape_mark(shape) }[0];
+    }
     for pair in shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2)) {
         let words = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
         h = (h ^ words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
+}
+
+/// `LARP_SHAPE_SLIM` (on; `=0`: whole shapes): shapes are hashed by the processor's AES unit, and a
+/// thread's own list ([`SHAPE_SLIM`]) keeps their marks ([`shape_mark`]), not whole shapes. Fixed
+/// for the run: the numbers in [`SHAPE_INDEX`] lie where the hash says.
+#[inline]
+fn shape_slim() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !std::env::var("LARP_SHAPE_SLIM").is_ok_and(|v| v.trim() == "0")
+                && std::arch::is_x86_feature_detected!("aes")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// 128 bits that tell a shape from others by AES rounds, all parts side by
+/// side: each 16 bytes take two rounds of their own, so that a small
+/// difference has reached every byte before the parts meet. Different shapes
+/// have the same bits with a chance of about one in 2^128 (no defence against
+/// shapes made to collide).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+fn shape_mark(shape: &Shape) -> [u64; 2] {
+    use std::arch::x86_64::*;
+    // SAFETY: each load lies in its array of 56 bytes (the last two of an
+    // array overlap).
+    let at = |words: &[u32; 14], byte: usize| unsafe {
+        _mm_loadu_si128(words.as_ptr().cast::<u8>().add(byte).cast())
+    };
+    let key = |n: i64| _mm_set_epi64x((0x9E37_79B9_7F4A_7C15u64 as i64).wrapping_mul(2 * n + 1), 0xD6E8_FEB8_6659_FD93u64 as i64 ^ n);
+    let part = |b, n| _mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(b, key(n)), key(n + 8)), key(n + 16));
+    let pair = |a, b| _mm_aesenc_si128(a, b);
+    let (w, d) = (&shape.1, &shape.2);
+    let a = pair(part(at(w, 0), 0), part(at(w, 16), 1));
+    let b = pair(part(at(w, 32), 2), part(at(w, 40), 3));
+    let c = pair(part(at(d, 0), 4), part(at(d, 16), 5));
+    let e = pair(part(at(d, 32), 6), part(at(d, 40), 7));
+    let h = pair(pair(a, b), pair(c, e));
+    let h = _mm_aesenc_si128(h, _mm_xor_si128(key(24), _mm_set_epi64x(0, i64::from(shape.0))));
+    let h = _mm_aesenc_si128(_mm_aesenc_si128(h, key(25)), key(26));
+    let mut out = [0u64; 2];
+    // SAFETY: 16 bytes of `out`.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), h) };
+    out
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
@@ -1406,6 +1468,52 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A shape's mark, and its number and one (0: none). Two to a line of memory.
+#[derive(Clone, Copy, Default)]
+#[repr(align(32))]
+struct SlimShape {
+    mark: [u64; 2],
+    number: u32,
+}
+
+/// The two ways of a set, on one line.
+#[derive(Clone, Copy, Default)]
+#[repr(align(64))]
+struct SlimSet([SlimShape; 2]);
+
+thread_local! {
+    /// As [`SHAPE_NUMBERS`] with [`shape_slim`], a quarter of its size and one
+    /// line of memory a look-up.
+    static SHAPE_SLIM: std::cell::RefCell<Vec<SlimSet>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn slim_lookup(mark: [u64; 2]) -> Option<u32> {
+    let set = (mark[0] as usize) & (SHAPE_NUMBERS_SETS - 1);
+    SHAPE_SLIM.with_borrow(|kept| {
+        let SlimSet([a, b]) = kept.get(set)?;
+        if a.mark == mark {
+            a.number.checked_sub(1)
+        } else if b.mark == mark {
+            b.number.checked_sub(1)
+        } else {
+            None
+        }
+    })
+}
+
+fn slim_keep(mark: [u64; 2], n: u32) {
+    let set = (mark[0] as usize) & (SHAPE_NUMBERS_SETS - 1);
+    SHAPE_SLIM.with_borrow_mut(|kept| {
+        if kept.is_empty() {
+            kept.resize(SHAPE_NUMBERS_SETS, SlimSet::default());
+        }
+        let SlimSet(ways) = &mut kept[set];
+        ways[1] = ways[0];
+        ways[0] = SlimShape { mark, number: n + 1 };
+    });
+}
+
 #[cfg(test)]
 thread_local! {
     static HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1429,6 +1537,21 @@ fn shape_number(shape: Shape) -> Option<u32> {
 // Only append-only permanent numbers enter the cache. A hit also rules
 // out a ring name, without probing the global index.
 fn shape_lookup(shape: &Shape) -> ShapeFound {
+    #[cfg(target_arch = "x86_64")]
+    if shape_slim() {
+        #[cfg(test)]
+        HASH_CALLS.set(HASH_CALLS.get() + 1);
+        // SAFETY: `shape_slim` is on only where the processor has AES.
+        let mark = unsafe { shape_mark(shape) };
+        if let Some(n) = slim_lookup(mark) {
+            return ShapeFound::Number(n);
+        }
+        let Ok(n) = shape_indexed(shape, mark[0]) else {
+            return ShapeFound::Unnumbered(mark[0]);
+        };
+        slim_keep(mark, n);
+        return ShapeFound::Number(n);
+    }
     let h = shape_hash(shape);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1466,6 +1589,10 @@ fn number_new_shape(shape: Shape, h: u64) -> Option<u32> {
 }
 
 fn cache_shape(shape: Shape, h: u64, n: u32) {
+    if shape_slim() {
+        // The thread's own list takes it at its next look-up.
+        return;
+    }
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
@@ -1851,16 +1978,16 @@ impl View {
 /// view's write if the statement stands (`host::HostHeap::mirror_by`), at
 /// the statement if slots wait (`crate::texevents` `feed`). With no
 /// statement its slots stay null, which read the zeros its copy would hold.
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static WAITING: larp_core::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Textures given their host copy since [`make_waiting`] last ran.
-static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static MADE_LATE: larp_core::sync::Mutex<Vec<usize>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
 /// ([`stated_late`]): the next submission makes their copies.
-static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static STATED_LATE: larp_core::sync::Mutex<Vec<usize>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// A slot made inside a submission's drain holds a view of `resource`, a
 /// texture the title fills and has stated written, which has no host copy.
@@ -2313,8 +2440,8 @@ pub(crate) fn records_line(frames: f64) {
 /// slot's view reads without a draw naming the slot (`crate::draw`'s pass
 /// over the buffer views shaders pick by index): it hears of a release
 /// here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static ENDED: larp_core::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
+    larp_core::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
@@ -2620,6 +2747,38 @@ pub(crate) fn read_records_handles_uninit(handles: &[u64], out: &mut [MaybeUnini
     read_records_batch(handles, out, |&handle| handle, read_words_4u64, MaybeUninit::new);
 }
 
+/// `LARP_TABLE_READS_PLAIN` (on; `=0`: as every other record): the records of
+/// a table the title filled for a draw ([`read_records_filled`]) are read
+/// without the counts of the layer's writes.
+pub(crate) fn filled_reads_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TABLE_READS_PLAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The records at `handles`, of a table the title's fill wrote for the draw
+/// being translated: into `out`, in order, zeros for no slot.
+///
+/// Only the title's fill writes such a table, whole and with stores of its
+/// own, which the stripes never counted ([`Stripe`]); it is done before the
+/// draw is recorded, and the reader has the draw from there. The next to write
+/// here is a fill after the card is through with the list. So the stripes tell
+/// a reader nothing, and they are 512 KB that all recording threads read and
+/// the title's threads write for other descriptors meanwhile.
+#[inline]
+pub(crate) fn read_records_filled(handles: impl Iterator<Item = u64>, out: &mut Vec<[u64; 4]>) {
+    out.clear();
+    out.extend(handles.map(|handle| if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { read_words_4u64(handle) }));
+}
+
+/// [`read_records_filled`], each of `out` written.
+#[inline]
+pub(crate) fn read_records_filled_uninit(handles: &[u64], out: &mut [MaybeUninit<[u64; 4]>]) {
+    assert_eq!(handles.len(), out.len());
+    for (&handle, out) in handles.iter().zip(out) {
+        out.write(if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { read_words_4u64(handle) });
+    }
+}
+
 /// Validate each record in place, without a scratch array or a second
 /// traversal. On x86 the per-record acquire fence is a compiler barrier.
 /// Use the same aligned payload loads and retry/park protocol as a scalar
@@ -2663,65 +2822,6 @@ fn read_records_single_pass<T, O>(
     }
 }
 
-static READ_RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// As the loop of [`read_records_batch`], but entries one after the other in
-/// one group of slots ([`stripe_shift`]) are read under one look at their
-/// stripe before and one after. (A table's entries mostly are neighbours.)
-/// Where a writer came between, each of the run is read again by itself.
-#[inline]
-fn read_records_runs<T, O>(
-    entries: &[T],
-    out: &mut [O],
-    handle_of: impl Fn(&T) -> u64,
-    mut read: impl FnMut(u64) -> [u64; 4],
-    pack: impl Fn([u64; 4]) -> O,
-) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    const CHUNK: usize = 32;
-    let shift = 5 + stripe_shift();
-    let mut runs: [MaybeUninit<(&'static AtomicU64, u64, usize)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
-    for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
-        let mut count = 0;
-        // (No handle has this group: `shift` is 5 at least.)
-        let mut group = u64::MAX;
-        let mut open = false;
-        for (i, (entry, words)) in entries.iter().zip(out.iter_mut()).enumerate() {
-            let handle = handle_of(entry);
-            if handle == 0 || handle > u64::MAX - 31 {
-                *words = pack([0; 4]);
-                continue;
-            }
-            if handle >> shift != group {
-                group = handle >> shift;
-                let counter = stripe(handle);
-                let before = counter.load(Ordering::Acquire);
-                open = before & STRIPE_WRITERS == 0;
-                runs[count].write((counter, before, i));
-                count += 1;
-            }
-            if open {
-                *words = pack(read(handle));
-            }
-        }
-        std::sync::atomic::fence(Ordering::Acquire);
-        let mut end = entries.len();
-        for run in runs[..count].iter().rev() {
-            // SAFETY: the loop above wrote the first `count`.
-            let (counter, before, start) = unsafe { run.assume_init() };
-            if before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before {
-                for (entry, words) in entries[start..end].iter().zip(&mut out[start..end]) {
-                    let handle = handle_of(entry);
-                    if handle != 0 && handle <= u64::MAX - 31 {
-                        *words = pack(read_striped(handle, || read(handle)));
-                    }
-                }
-            }
-            end = start;
-        }
-    }
-}
-
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
@@ -2730,9 +2830,11 @@ fn read_records_batch<T, O>(
     entries: &[T],
     out: &mut [O],
     handle_of: impl Fn(&T) -> u64,
-    read: impl FnMut(u64) -> [u64; 4],
+    mut read: impl FnMut(u64) -> [u64; 4],
     pack: impl Fn([u64; 4]) -> O,
 ) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const CHUNK: usize = 32;
     assert_eq!(entries.len(), out.len());
     static SINGLE_PASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if entries.len() <= 1 || *SINGLE_PASS.get_or_init(|| {
@@ -2740,22 +2842,6 @@ fn read_records_batch<T, O>(
     }) {
         return read_records_single_pass(entries, out, handle_of, read, pack);
     }
-    if *READ_RUNS.get_or_init(|| crate::perf_flags::env_default_on("LARP_DESC_RUNS", "read neighbouring descriptors under one check")) {
-        return read_records_runs(entries, out, handle_of, read, pack);
-    }
-    read_records_each(entries, out, handle_of, read, pack);
-}
-
-#[inline]
-fn read_records_each<T, O>(
-    entries: &[T],
-    out: &mut [O],
-    handle_of: impl Fn(&T) -> u64,
-    mut read: impl FnMut(u64) -> [u64; 4],
-    pack: impl Fn([u64; 4]) -> O,
-) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    const CHUNK: usize = 32;
     let mut pending: [MaybeUninit<(*const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
@@ -2861,6 +2947,20 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
+    // A buffer of a kind this thread made before, in memory the layer feeds
+    // to the card. (Texture events take textures alone.)
+    if known::on() && handle != 0 && !resource.is_null() && !desc.is_null()
+        // SAFETY: the title's descriptions.
+        && let Some(view) = unsafe { known::find(resource, desc) }
+        && let Some(carried) = view.carried()
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        write_words(handle, view.words[0], view.words[1], Some(carried));
+        // (As in [`placed_record`].)
+        remake(handle, host::By::Write);
+        return;
+    }
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
@@ -3583,6 +3683,84 @@ mod placed_view_tests {
     }
 
     #[test]
+    #[ignore = "a measurement"]
+    fn filled_table_reads_cost() {
+        // Tables of eight all over 64 MB, as a frame's are; two threads write
+        // other descriptors meanwhile, as the title's do.
+        #[repr(align(32))]
+        #[derive(Clone, Copy)]
+        struct Slot([u64; 4]);
+        let slots = vec![Slot([1, 2, 3, 4]); 64 << 15];
+        let others = vec![Slot([0; 4]); 1 << 16];
+        let (base, elsewhere) = (slots.as_ptr() as u64, others.as_ptr() as u64);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut at = 12345u64;
+        let tables: Vec<u64> = (0..8000)
+            .map(|_| {
+                at = at.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                base + (at >> 40) % (slots.len() as u64 / 8) * 256
+            })
+            .collect();
+        let entries: Vec<u32> = (0..8).collect();
+        std::thread::scope(|scope| {
+            for thread in 0..2u64 {
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut i = thread * 7919;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        i = i.wrapping_add(8);
+                        drop(writing(elsewhere + (i % (1 << 16)) * 32));
+                        // (A write each 100 ns or so, as in the game.)
+                        for _ in 0..12 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                });
+            }
+            let mut best = [f64::MAX; 2];
+            let mut out = vec![[0u64; 4]; 8];
+            for _ in 0..60 {
+                for (i, best) in best.iter_mut().enumerate() {
+                    let t = std::time::Instant::now();
+                    for &table in &tables {
+                        if i == 0 {
+                            out.resize(8, [0; 4]);
+                            read_records_single_pass(&entries, &mut out, |&e| table + u64::from(e) * 32, read_words_4u64, std::convert::identity);
+                        } else {
+                            read_records_filled(entries.iter().map(|&e| table + u64::from(e) * 32), &mut out);
+                        }
+                        std::hint::black_box(&out);
+                    }
+                    *best = best.min(t.elapsed().as_nanos() as f64 / tables.len() as f64);
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("a table of eight: {:.0} -> {:.0} ns", best[0], best[1]);
+        });
+    }
+
+    #[test]
+    fn records_of_a_filled_table_are_the_same() {
+        #[repr(align(32))]
+        struct Table([[u64; 4]; 65]);
+        let slots = Table(std::array::from_fn(|i| std::array::from_fn(|j| (4 * i + j) as u64)));
+        let table = slots.0.as_ptr() as u64;
+        let mut handles: Vec<u64> = [64u64, 0, 17, 1, 17, 12, 64].iter().map(|i| table + i * 32).collect();
+        handles.extend([0, u64::MAX - 30, u64::MAX]);
+        let mut expected = vec![[7u64; 4]; handles.len()];
+        read_records_handles(&handles, &mut expected);
+        for before in [0usize, 3, 40] {
+            let mut out = vec![[9u64; 4]; before];
+            read_records_filled(handles.iter().copied(), &mut out);
+            assert_eq!(out, expected);
+            let mut out = vec![MaybeUninit::uninit(); handles.len()];
+            read_records_filled_uninit(&handles, &mut out);
+            // SAFETY: each of them was written.
+            assert!(out.iter().zip(&expected).all(|(a, b)| unsafe { a.assume_init() } == *b));
+        }
+    }
+
+    #[test]
     fn batch_records_match_striped_reads_for_repeats_masked_indices_and_chunk_boundaries() {
         #[repr(align(32))]
         struct Table([[u64; 4]; 65]);
@@ -3728,53 +3906,6 @@ mod placed_view_tests {
                 }
             }
         });
-    }
-
-    /// Tables, holes, repeats and single slots: both ways of reading.
-    #[test]
-    fn runs_read_what_single_slots_do() {
-        let slots: Vec<[u64; 4]> = (0..4096u64).map(|i| [i * 4 + 1, i * 4 + 2, i * 4 + 3, i * 4 + 4]).collect();
-        let mut seed = 0x9e37_79b9u64;
-        let mut next = move |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % n
-        };
-        let lists: Vec<Vec<u64>> = (0..3000)
-            .map(|_| {
-                let most = if next(9) == 0 { 90 } else { 18 }; let (at, n) = (next(3900), 2 + next(most));
-                (0..n).map(|i| match next(24) {
-                    0 => 0,
-                    1 => u64::MAX - next(31),
-                    2 => slots[next(4096) as usize].as_ptr() as u64,
-                    _ => slots[(at + i) as usize].as_ptr() as u64,
-                }).collect()
-            })
-            .collect();
-        let mut out = vec![[0; 4]; 100];
-        let mut best = [std::time::Duration::MAX; 2];
-        for _ in 0..40 {
-            let start = std::time::Instant::now();
-            for list in &lists {
-                read_records_each(list, &mut out[..list.len()], |&h| h, read_words_4u64, std::convert::identity);
-            }
-            best[0] = best[0].min(start.elapsed());
-            let start = std::time::Instant::now();
-            for list in &lists {
-                read_records_runs(list, &mut out[..list.len()], |&h| h, read_words_4u64, std::convert::identity);
-            }
-            best[1] = best[1].min(start.elapsed());
-        }
-        let records: usize = lists.iter().map(Vec::len).sum();
-        for list in &lists {
-            out.fill([7; 4]);
-            read_records_runs(list, &mut out[..list.len()], |&h| h, read_words_4u64, std::convert::identity);
-            for (&handle, &words) in list.iter().zip(&out) {
-                assert_eq!(words, if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { record_words(handle) });
-            }
-        }
-        println!("records: {:.1} -> {:.1} ns each", best[0].as_nanos() as f64 / records as f64, best[1].as_nanos() as f64 / records as f64);
     }
 
     #[test]
@@ -4129,6 +4260,93 @@ mod placed_view_tests {
         VIEWS.lock().unwrap().shapes = SHAPES;
         assert_eq!(compare(placed_sample(false, false, BASE, 20), false), 0);
         assert_eq!(compare(placed_sample(true, true, 0x10000, 21), false), 0);
+    }
+
+    /// Every word and bit of a shape tells in the AES hash, and shapes that
+    /// differ little spread over the sets of a thread's list.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn aes_shape_hash_tells_shapes_apart() {
+        if !std::arch::is_x86_feature_detected!("aes") {
+            return;
+        }
+        // SAFETY: the processor has AES.
+        let hash = |s: &Shape| unsafe { shape_mark(s) }[0];
+        let mut seen = std::collections::HashSet::new();
+        for base in [(false, [0; 14], [0; 14]), (true, [7; 14], [0x1000; 14])] {
+            assert!(seen.insert(hash(&base)));
+            assert!(seen.insert(hash(&(!base.0, base.1, base.2))));
+            for word in 0..28 {
+                for bit in 0..32 {
+                    let mut s = base;
+                    if word < 14 { s.1[word] ^= 1 << bit } else { s.2[word - 14] ^= 1 << bit }
+                    assert!(seen.insert(hash(&s)), "word {word} bit {bit}");
+                }
+            }
+        }
+        // As the title's buffers: only a size and a count of elements move.
+        let mut sets = vec![0u32; SHAPE_NUMBERS_SETS];
+        for i in 1..=4 * SHAPE_NUMBERS_SETS as u32 {
+            let mut s: Shape = (false, [0; 14], [0; 14]);
+            (s.1[4], s.2[6]) = (i * 16, i);
+            assert!(seen.insert(hash(&s)));
+            sets[hash(&s) as usize & (SHAPE_NUMBERS_SETS - 1)] += 1;
+        }
+        assert!(*sets.iter().max().unwrap() < 20);
+    }
+
+    /// Time of a look-up in a thread's own list, 12 threads over 3000 shapes.
+    #[test]
+    #[ignore = "a measurement; run with LARP_SHAPE_SLIM=0 and 1"]
+    fn shape_lookup_time() {
+        let shapes: Vec<Shape> = (0..3000u32)
+            .map(|i| {
+                let mut s: Shape = (false, [3; 14], [9; 14]);
+                (s.1[4], s.2[6]) = (i * 64, i * 4);
+                s
+            })
+            .collect();
+        shapes.iter().for_each(|s| assert!(shape_number(*s).is_some()));
+        // Other work of the thread between two look-ups, as in a recording.
+        let ns = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..12u64)
+                .map(|t| {
+                    let shapes = &shapes;
+                    scope.spawn(move || {
+                        let mut other = vec![1u8; 256 << 10];
+                        let (mut x, mut spent, mut sum) = (t + 1, std::time::Duration::ZERO, 0u64);
+                        for _ in 0..4000 {
+                            for i in (0..other.len()).step_by(64) {
+                                other[i] = other[i].wrapping_add(1);
+                            }
+                            let at = std::time::Instant::now();
+                            for _ in 0..64 {
+                                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                sum += u64::from(shape_number(shapes[(x >> 33) as usize % 3000]).unwrap());
+                            }
+                            spent += at.elapsed();
+                        }
+                        std::hint::black_box((sum, &other));
+                        spent.as_nanos() as f64 / (4000.0 * 64.0)
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).sum::<f64>() / 12.0
+        });
+        println!("slim {}: {ns:.1} ns a look-up", shape_slim());
+    }
+
+    #[test]
+    fn slim_list_returns_only_the_shape_asked_for() {
+        let set = SHAPE_NUMBERS_SETS as u64;
+        slim_keep([42, 1], 5);
+        assert_eq!(slim_lookup([42, 1]), Some(5));
+        assert_eq!(slim_lookup([42, 2]), None);
+        assert_eq!(slim_lookup([42 + set, 1]), None);
+        slim_keep([42 + set, 1], 6);
+        assert_eq!((slim_lookup([42, 1]), slim_lookup([42 + set, 1])), (Some(5), Some(6)));
+        // An empty place is no shape's, even one whose mark is zero.
+        assert_eq!(slim_lookup([0, 0]), None);
     }
 
     #[test]

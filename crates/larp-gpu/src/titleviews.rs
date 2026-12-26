@@ -8,7 +8,7 @@
 //! Adapted from Mae McConigly and vanya890, larpcity/larp#1260 (d1393cc2).
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use larp_core::sync::RwLock;
 use std::sync::atomic::{
     AtomicBool, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},

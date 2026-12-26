@@ -15,6 +15,8 @@
     (0x13f18b271bfdaca6, OptProfile::AggressiveRemat),
     (0x18406421ee8b6e8f, OptProfile::AggressiveSinkRemat),
     (0x1ac5f63486c4698b, OptProfile::AggressiveRemat),
+    // Tiled lighting: 0.08 ms a frame less at 4K for the two, picked in the installed driver.
+    (0x1cd9bc634417a981, OptProfile::AggressiveSinkRemat),
     (0x208e39fafbdf639d, OptProfile::BalancedRemat),
     (0x20ab5ea44cad8dca, OptProfile::AggressiveRemat),
     (0x26cf79a814c4a7c8, OptProfile::Auto),
@@ -26,6 +28,7 @@
     (0x3e7e04c03727b40c, OptProfile::AggressiveSinkRemat),
     (0x46539424133f9b74, OptProfile::AggressiveSinkRemat),
     (0x481d8caa494c661c, OptProfile::AggressiveSinkRemat),
+    (0x48e74d16cbfa45e3, OptProfile::AggressiveSinkRemat),
     (0x4c97c2ac777ebc3c, OptProfile::AggressiveRemat),
     (0x4c9cd93d98b9347f, OptProfile::AggressiveRemat),
     (0x4e69dc8770bf27fc, OptProfile::AggressiveSinkRemat),
@@ -66,6 +69,10 @@
     (0xce30cb330ef34306, OptProfile::AggressiveSinkRemat),
     (0xcf4ce294accdd428, OptProfile::Aggressive),
     (0xd1934235b4c1a802, OptProfile::AggressiveSinkRemat),
+    // 86 -> 64 registers (16 waves for 11): 0.45-0.58 -> under 0.17 ms a frame at 4K. Checked by
+    // the validator, by pictures of a drive, and on the card with made-up inputs: 67 million
+    // values, five apart, by the last bit (in the game its output is empty by night and day).
+    (0xd894b34b80070ea1, OptProfile::BalancedWide),
     (0xdafaedf3b3cf3c09, OptProfile::AggressiveRemat),
     (0xdb18772fff8e2c62, OptProfile::AggressiveSinkRemat),
     (0xdbdad6ff83aadb1c, OptProfile::AggressiveSinkRemat),

@@ -413,6 +413,11 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Whether all of `texture` is in the common layout behind the lists submitted.
+pub(crate) fn rests_in_common(texture: &crate::resource::HostTexture) -> bool {
+    texture.layouts().iter().all(|(_, layout)| *layout == LAYOUT_COMMON)
+}
+
 /// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
 /// Keep the experiment outside the pipeline manifest's LARP_/VKD3D_ inputs.
 pub(crate) fn scoped_barriers() -> bool {
@@ -2208,7 +2213,7 @@ pub(crate) mod tally {
     use super::{Global, Texture};
 
     type Key = ([u32; 2], [u32; 2], bool);
-    static CALLS: std::sync::Mutex<Option<std::collections::HashMap<Key, (u64, u64)>>> = std::sync::Mutex::new(None);
+    static CALLS: larp_core::sync::Mutex<Option<std::collections::HashMap<Key, (u64, u64)>>> = larp_core::sync::Mutex::new(None);
 
     pub(super) fn add(globals: &[Global], textures: &[Texture]) {
         let (mut sync, mut access) = ([0; 2], [0; 2]);
@@ -2488,6 +2493,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
             list.stated(&read.copies[at], sub, layout, written);
+            // Draws may write it from here without naming it once more.
+            if written && layout != LAYOUT_UNORDERED_ACCESS {
+                list.stencil_changed();
+            }
         });
         if invalidates_twin {
             list.invalidate_twin_contents();
@@ -2887,7 +2896,7 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::Global;
