@@ -8,7 +8,8 @@
 //!   same line). Here: no division for powers of two, and the first read
 //!   already takes the line for writing. Same results; what does not fit the
 //!   quick way (heap full included) runs the title's own code. With
-//!   `LARP_FRAME_BLOCKS=<KB>` each thread gives out of a block of its own.
+//!   `LARP_FRAME_BLOCKS=<KB>` (16; 0 is off) each thread gives out of a block
+//!   of its own: 4.0 -> 1.0 ms a frame.
 //! - `0x02` `4d9edf0`, marks an asset as used this frame: no locked write
 //!   when the mark is there already.
 //! - `0x04` `4f2ad75`, the same for a draw's visible bit.
@@ -181,10 +182,10 @@ unsafe extern "win64" fn alloc(size: u64, top: u8, alignment: u32, stride: u64, 
 // job wrote it back (`2678250`) and from there on (`heap_events`' flip): a
 // piece of a block taken before that job would be in neither.
 
-/// `LARP_FRAME_BLOCKS`: bytes a thread takes at once, in KB (0: off).
+/// `LARP_FRAME_BLOCKS`: bytes a thread takes at once, in KB (16; 0: off).
 fn block_bytes() -> u32 {
     static KB: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *KB.get_or_init(|| std::env::var("LARP_FRAME_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(256)) * 1024
+    *KB.get_or_init(|| std::env::var("LARP_FRAME_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16).min(256)) * 1024
 }
 
 /// Heaps there are.
@@ -288,7 +289,7 @@ pub(crate) fn frame_heaps_flip<R>(flip: impl FnOnce() -> R) -> R {
             let left = ((word >> 32) as u32).saturating_sub(word as u32);
             if word != 0 && left < least.load(Ordering::Relaxed) {
                 least.store(left, Ordering::Relaxed);
-                if left < 2 << 20 && h < 4 {
+                if left < 512 << 10 && h < 4 {
                     tracing::info!(heap = h, left_kb = left / 1024, bottom_kb = word as u32 / 1024, top_from_kb = (word >> 32) / 1024, "a frame memory heap was nearly full");
                 }
             }
