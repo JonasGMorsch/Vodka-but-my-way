@@ -306,6 +306,20 @@ struct Loc {
 }
 
 impl Loc {
+    /// Whether `bytes`, just read, are the ones stored: checked at the
+    /// first read of a record, and known from then on.
+    fn holds(&self, bytes: &[u8]) -> bool {
+        let checked = self.segment.as_ref().and_then(|s| s.checked.as_ref());
+        if checked.is_some_and(|c| c.has(self.offset, self.len, self.crc)) {
+            return true;
+        }
+        let right = zlib_rs::crc32::crc32(0, bytes) == self.crc;
+        if right && let Some(checked) = checked {
+            checked.passed(self.offset, self.len, self.crc);
+        }
+        right
+    }
+
     fn record_len(&self) -> u64 {
         (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
     }
@@ -503,6 +517,7 @@ struct SegmentReader {
     data: std::fs::File,
     slots: OnceLock<Box<[OnceLock<Option<std::fs::File>>]>>,
     last_used: AtomicU64,
+    checked: Option<super::checked::Checked>,
 }
 
 impl PartialEq for SegmentReader {
@@ -860,6 +875,7 @@ fn open_segment(dir: &Path, id: u64, header: &[u8]) -> std::io::Result<Segment> 
     let (data, index) = segment_paths(dir, id);
     let pair = open_pair(&data, &index, header)?;
     let reader = Arc::new(SegmentReader {
+        checked: super::checked::Checked::of(&data),
         data: OpenOptions::new()
             .read(true)
             .share_mode(SEGMENT_SHARE)
@@ -1044,6 +1060,7 @@ fn restore_segment(
 }
 
 fn remove_pair(data: &Path, index: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(super::checked::path_of(data));
     for path in [index, data] {
         if let Err(error) = std::fs::remove_file(path)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -1881,7 +1898,7 @@ impl Wanted<'_> {
             unsafe { read_all_to(file, to, found.len(), at) }.map_err(|_| Unread::Bad)?;
             // SAFETY: all of them were just written.
             let bytes = unsafe { std::slice::from_raw_parts(to, found.len()) };
-            if zlib_rs::crc32::crc32(0, bytes) == loc.crc { Ok(()) } else { Err(Unread::Bad) }
+            if loc.holds(bytes) { Ok(()) } else { Err(Unread::Bad) }
         });
         match read {
             Ok(()) => {
@@ -1923,7 +1940,7 @@ impl Wanted<'_> {
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
+            && loc.holds(&slice[start..]);
         if ok {
             if let Some(segment) = &loc.segment {
                 segment.touch(store);

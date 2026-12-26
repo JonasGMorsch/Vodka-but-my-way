@@ -36,6 +36,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 
+mod checked;
 mod inflate_cache;
 mod notice;
 mod scratch;
