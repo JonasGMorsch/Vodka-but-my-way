@@ -38,9 +38,17 @@ pub(crate) fn watched() -> bool {
     kept()[0]
 }
 
+/// (`0`, `off` and nothing are off, as in V7's own layer, which reads the same switch: "0" had it all kept, at 9 ms of processor time a frame.)
+fn kept_by(what: Option<&str>) -> [bool; 2] {
+    match what.map(str::trim) {
+        None | Some("" | "0" | "off") => [false; 2],
+        Some(what) => [true, what != "faults"],
+    }
+}
+
 fn kept() -> [bool; 2] {
     static KEPT: OnceLock<[bool; 2]> = OnceLock::new();
-    *KEPT.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").map_or([false; 2], |what| [true, what != "faults"]))
+    *KEPT.get_or_init(|| kept_by(std::env::var("LARP_D3D12_DRED").ok().as_deref()))
 }
 
 /// What follows in the list is this.

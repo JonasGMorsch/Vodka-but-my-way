@@ -15,7 +15,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device13, ID3D12Heap, ID3D12Pageable};
 use windows::core::Interface;
 
-use super::memory::{PAGE, commit, range};
+use super::memory::{PAGE, commit, end, large as large_pages, range};
 use crate::d3d::err;
 use crate::render::slow::{self, On};
 
@@ -49,6 +49,29 @@ pub(crate) fn around(address: usize) -> Option<Piece> {
 pub(crate) fn new(bytes: usize, align: usize) -> Option<usize> {
     let bytes = bytes.next_multiple_of(PAGE);
     range(bytes, align, false).filter(|&at| fill(at, bytes))
+}
+
+/// The same in pages of 2 MiB, for a heap that is large and wanted on such: the game's three general ones. Its own code then finds its addresses in
+/// the processor's cache for them far more often (V7 measured 1.5 to 3 % less processor time a frame). `LARP_LARGE_TITLE_HEAPS=0`: never. None:
+/// Windows has no such memory for us, or the card does not take it.
+pub(crate) fn large(bytes: usize, align: usize) -> Option<usize> {
+    const LEAST: usize = 64 << 20;
+    if bytes < LEAST || align != 2 << 20 || std::env::var("LARP_LARGE_TITLE_HEAPS").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    let (bytes, began) = (bytes.next_multiple_of(2 << 20), Instant::now());
+    let at = large_pages(bytes)?;
+    let heap = match CARD.get().map(|card| opened(card, at, bytes)).transpose() {
+        Ok(heap) => heap,
+        Err(e) => {
+            tracing::warn!("memory: the card is not shown {} MiB in pages of 2 MiB ({e}); ordinary ones instead", bytes >> 20);
+            end(at);
+            return None;
+        }
+    };
+    tracing::info!("memory: {} MiB at {at:#x} in pages of 2 MiB, after {} ms", bytes >> 20, began.elapsed().as_millis());
+    PIECES.write().unwrap_or_else(PoisonError::into_inner).insert(at, Piece { from: at, to: at + bytes, heap });
+    Some(at)
 }
 
 /// Memory in one piece behind whole pages of a range that have none.
@@ -96,6 +119,35 @@ mod tests {
             assert_eq!(last.read(), 0);
             last.write(5);
         }
+    }
+
+    /// The card reads what lies in pages of 2 MiB where it lies.
+    #[test]
+    fn the_card_sees_large_pages() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        open_with(&gpu.device).unwrap();
+        let bytes = 66u64 << 20;
+        let Some(at) = large(bytes as usize - 5, 2 << 20) else {
+            println!("no pages of 2 MiB for this account, or the card does not take them");
+            return;
+        };
+        let piece = around(at + bytes as usize - 1).unwrap();
+        assert_eq!((piece.from, piece.to), (at, at + bytes as usize));
+        let heap = piece.heap.expect("a heap of the card's");
+        let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        // SAFETY: memory of this test's, a buffer over it that goes first, and the card is through with it after each reading.
+        unsafe {
+            gpu.device.MakeResident(&[Some(heap.cast::<ID3D12Pageable>().unwrap())]).unwrap();
+            let mut over: Option<ID3D12Resource> = None;
+            gpu.device.CreatePlacedResource(&heap, 0, &crate::render::space::buffer_desc(bytes, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut over).unwrap();
+            let over = over.unwrap();
+            for (off, value) in [(0usize, 7u32), ((35 << 20) + 12, 8), (bytes as usize - 4, 9)] {
+                ((at + off) as *mut u32).write_volatile(value);
+                assert_eq!(gpu.read_buffer(&over, off as u64, 4), value.to_le_bytes());
+            }
+        }
+        println!("the card has a heap over 66 MiB of large pages");
     }
 
     #[test]

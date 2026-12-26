@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::System::Memory::{
-    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree,
 };
 use windows::core::HRESULT;
@@ -39,7 +39,7 @@ fn addresses(bytes: usize, align: usize, kind: VIRTUAL_ALLOCATION_TYPE) -> Optio
     let access = if kind.contains(MEM_COMMIT) { PAGE_READWRITE } else { PAGE_NOACCESS };
     // SAFETY: new addresses of Windows' choice; the limits live through the call.
     let at = unsafe { VirtualAlloc2(None, None, bytes, kind, access.0, Some(&mut [parameter])) } as usize;
-    if at == 0 {
+    if at == 0 && !kind.contains(MEM_LARGE_PAGES) {
         tracing::error!("memory: Windows gave no range of {bytes:#x} bytes: {}", windows::core::Error::from_thread());
     }
     (at != 0).then_some(at)
@@ -48,6 +48,19 @@ fn addresses(bytes: usize, align: usize, kind: VIRTUAL_ALLOCATION_TYPE) -> Optio
 /// A range of addresses that begins on `align` (0: on a page of 64 KiB), with memory behind all of it or none.
 pub(super) fn range(bytes: usize, align: usize, memory: bool) -> Option<usize> {
     addresses(bytes, align, if memory { MEM_RESERVE | MEM_COMMIT } else { MEM_RESERVE })
+}
+
+/// New memory in pages of 2 MiB, whole ones, which Windows never takes away meanwhile. None where this account may not have such, or there are not
+/// that many in a row now.
+pub(super) fn large(bytes: usize) -> Option<usize> {
+    let whole = bytes.is_multiple_of(2 << 20) && larp_loader::lock_pages_allowed();
+    whole.then(|| addresses(bytes, 2 << 20, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES)).flatten()
+}
+
+/// Gives a whole range back.
+pub(super) fn end(at: usize) {
+    // SAFETY: a range of ours that nobody uses.
+    _ = unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
 }
 
 /// Memory behind whole pages of a range; what is there stays as it is.
@@ -90,7 +103,7 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
     let align = if kind & (LARGE | MIDDLE) == LARGE { 2 << 20 } else { 0 };
     let new = match (by, access) {
         SHARED => Heap::new(bytes, align).map(|heap| HEAP.get_or_init(|| heap).at),
-        OTHERS => pieces::new(bytes, align),
+        OTHERS => pieces::large(bytes, align).or_else(|| pieces::new(bytes, align)),
         _ => range(bytes, align, kind & MEM_COMMIT.0 != 0),
     };
     new.unwrap_or(0)
