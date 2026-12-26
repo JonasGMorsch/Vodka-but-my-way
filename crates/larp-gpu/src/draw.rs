@@ -1126,8 +1126,6 @@ struct DrawFlags {
     transient_keep_on_stream: bool,
     /// `LARP_DEFER_UNREAD` (default on): see [`State::defer_unread`].
     defer_unread: bool,
-    #[cfg(target_arch = "x86_64")]
-    stand_prefetch: bool,
     promoted_stage_cache: bool,
     bundle_record_cache: bool,
     bundle_runs: bool,
@@ -1145,8 +1143,6 @@ impl Default for DrawFlags {
         static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static KEEP_ON_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static UNREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        #[cfg(target_arch = "x86_64")]
-        static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1157,14 +1153,6 @@ impl Default for DrawFlags {
             }),
             defer_unread: *UNREAD.get_or_init(|| {
                 crate::perf_flags::env_default_on("LARP_DEFER_UNREAD", "leave table entries the stage does not read for a stage that does")
-            }),
-            #[cfg(target_arch = "x86_64")]
-            // `LARP_STAND_PREFETCH=1` (off: finding what to ask for costs
-            // 2.8 ms a frame and saves 1.6 of waiting behind it).
-            stand_prefetch: *PREFETCH.get_or_init(|| {
-                let on = std::env::var("LARP_STAND_PREFETCH").is_ok_and(|v| v.trim() == "1");
-                tracing::info!(on, "perf: prefetch staged descriptors (LARP_STAND_PREFETCH)");
-                on
             }),
             promoted_stage_cache: promoted_stage_cache_enabled(),
             bundle_record_cache: bundle_record_cache_enabled(),
@@ -5338,9 +5326,28 @@ impl StagedMemo {
 /// for where the title sets it (`HostPipeline::ask_ahead`).
 #[inline]
 fn plan_ahead() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| crate::perf_flags::env_default_on("LARP_PLAN_AHEAD", "ask for a pipeline's plan where it is set"));
-    *ON
+    static ON: crate::abtest::Switch =
+        crate::abtest::Switch::new("LARP_PLAN_AHEAD", true, "ask for a pipeline's plan where it is set");
+    ON.on()
+}
+
+/// `LARP_PLACE_CONSTANTS` (on; 0 is off): constants of a table in the fed
+/// heap are named by their place with no lookup ([`FedBytes::constants`]).
+#[inline]
+fn place_constants() -> bool {
+    static ON: crate::abtest::Switch =
+        crate::abtest::Switch::new("LARP_PLACE_CONSTANTS", true, "constants in a table by their place, with no lookup");
+    ON.on()
+}
+
+/// `LARP_STAND_PREFETCH=1` (off: finding what to ask for costs 2.8 ms a
+/// frame and saves 1.6 of waiting behind it): staged views are asked for a
+/// few entries ahead.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn stand_prefetch() -> bool {
+    static ON: crate::abtest::Switch = crate::abtest::Switch::new("LARP_STAND_PREFETCH", false, "prefetch staged descriptors");
+    ON.on()
 }
 
 /// A table just set is read at the draw behind it, its records written by
@@ -5352,13 +5359,12 @@ fn ask_for_table(handle: u64, count: Option<u16>) {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("LARP_TABLE_AHEAD").is_ok_and(|v| v.trim() == "1"));
+        static ON: crate::abtest::Switch = crate::abtest::Switch::new("LARP_TABLE_AHEAD", false, "ask for a table where it is set");
         // As many lines as a core waits for at once with room to spare; the
         // rest follow in order, which it finds by itself.
         const LINES: u64 = 6;
         let bytes = count.map_or(128, |n| u64::from(n) * 32).min(LINES * 64);
-        if handle == 0 || bytes == 0 || !*ON {
+        if handle == 0 || bytes == 0 || !ON.on() {
             return;
         }
         for line in handle / 64..=(handle.saturating_add(bytes - 1)) / 64 {
@@ -15196,8 +15202,9 @@ impl State {
                 }
             }
             #[cfg(target_arch = "x86_64")]
-            let prefetch = self.flags.stand_prefetch && staged_here.is_some();
+            let prefetch = stand_prefetch() && staged_here.is_some();
             let skip_carried = from_before && !streaming_changed && bind_cut::on(bind_cut::CARRIED);
+            let place = place_constants();
             let defer = self.defer_unread && halves.is_empty() && matches!(described, Described::Transient(_));
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
@@ -15261,6 +15268,12 @@ impl State {
                 let entry = match fed.word(list, host, &mut self.fed_held, input.bytes) {
                     Some(word) => {
                         built.bytes.push(k);
+                        Entry { shift: 0, word, owed: false, lasts: Lasts::List, own: Own::Place }
+                    }
+                    None if place
+                        && title.is_some()
+                        && let Some(word) = fed.constants(list, host, &mut self.fed_held, &input.decoded) =>
+                    {
                         Entry { shift: 0, word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     // Nothing found, made or copied for it: the null slot,
@@ -17819,13 +17832,49 @@ impl FedBytes {
         span: Option<(u64, u32)>,
     ) -> Option<u32> {
         let (at, len) = span?;
+        self.place(list, host, fed_held, at, len, Who::TableSrv).map(|n| larp_shader::emit::BYTES_IN_HEAP | n)
+    }
+
+    /// The word of constants in the fed heap, with no lookup: the heap's
+    /// own copy holds them, whatever else is registered
+    /// (`crate::descriptor::host::fed_bytes`). None asks [`table_constants`].
+    #[inline]
+    fn constants(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        fed_held: &mut (u64, usize),
+        decoded: &Option<DecodedRecord>,
+    ) -> Option<u32> {
+        if cfg!(feature = "diagnostics") {
+            return None;
+        }
+        let &Some(DecodedRecord::Constant(at, size)) = decoded else { return None };
+        if at == 0 || size == 0 {
+            return None;
+        }
+        let units = self.place(list, host, fed_held, at, size, Who::TableCbv)?;
+        inc_constants_in_place();
+        Some(larp_shader::emit::CONSTANTS_IN_HEAP | units)
+    }
+
+    #[inline]
+    fn place(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        fed_held: &mut (u64, usize),
+        at: u64,
+        len: u32,
+        who: Who,
+    ) -> Option<u32> {
         // Diagnostics records each individual use, even after the hold.
         if !cfg!(feature = "diagnostics") && self.end != 0 {
-            return self.units(at, len).map(|n| larp_shader::emit::BYTES_IN_HEAP | n);
+            return self.units(at, len);
         }
         let units = host.heap_view(at, len)?;
         let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
-        hold_fed_once(fed_held, list, copy, at, u64::from(len), Who::TableSrv);
+        hold_fed_once(fed_held, list, copy, at, u64::from(len), who);
         if !cfg!(feature = "diagnostics") {
             // heap_view starts at the fed copy's title base and caps its
             // length at CONSTANTS_REACH. Never include allocation padding.
@@ -17834,7 +17883,7 @@ impl FedBytes {
             self.end = start + size.min(larp_shader::emit::CONSTANTS_REACH);
             debug_assert_eq!(self.units(at, len), Some(units));
         }
-        Some(larp_shader::emit::BYTES_IN_HEAP | units)
+        Some(units)
     }
 }
 
