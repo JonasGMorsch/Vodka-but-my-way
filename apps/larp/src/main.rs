@@ -337,7 +337,12 @@ fn main() -> Result<()> {
     let low_memory = cli
         .as_ref()
         .is_ok_and(|cli| cli.command.starts_title())
-        .then(larp_hle::modules::xmem::reserve_low4g_cushion);
+        .then(|| {
+            // (Below 2 GB, where the direct renderer needs a longer piece; the heap may as well lie above.)
+            #[cfg(windows)]
+            hustler_pc::direct::reserve_low();
+            larp_hle::modules::xmem::reserve_low4g_cushion()
+        });
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     larp_core::logging::init();
     struct LogFlushGuard;

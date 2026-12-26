@@ -1919,10 +1919,12 @@ impl Recorder {
             return Some(found);
         }
         let (at, to) = self.room(u64::from(size), 256);
+        let began = copied_from::ticks();
         // SAFETY: the caller's: bytes the card would read; the room is this long.
         if !unsafe { self.r.space.read(address, to.cast(), u64::from(size)) } {
             return None;
         }
+        copied_from::count(self.r.space.kind_of(address), address, size, began);
         self.tally.beside += 1;
         self.tally.beside_bytes += u64::from(size);
         let t = &self.r.views.tables;
@@ -2283,3 +2285,32 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
 #[cfg(test)]
 #[path = "recorder_tests.rs"]
 mod tests;
+
+/// Where the constants lay that were copied for a list, and what that took.
+pub(super) mod copied_from {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const KINDS: [&str; 4] = ["the frames' data on the card", "the frames' data the processor reads", "the title's own memory", "memory of the card"];
+    /// For each kind: copies, bytes, ticks, and those that begin off 16 bytes.
+    static SUMS: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
+
+    #[inline]
+    pub(crate) fn ticks() -> u64 {
+        // SAFETY: a counter every processor of these has.
+        unsafe { std::arch::x86_64::_rdtsc() }
+    }
+
+    #[inline]
+    pub(super) fn count(kind: usize, address: u64, size: u32, began: u64) {
+        let more = [1, size.into(), ticks().wrapping_sub(began), u64::from(address % 16 != 0)];
+        SUMS[kind].iter().zip(more).for_each(|(sum, more)| _ = sum.fetch_add(more, Relaxed));
+    }
+
+    pub(crate) fn line() -> String {
+        let of = |(name, sums): (&&str, &[AtomicU64; 4])| {
+            let [n, bytes, ticks, off] = std::array::from_fn(|i| sums[i].load(Relaxed));
+            format!("{n} from {name} ({} bytes and {} ticks each, {off} off 16 bytes)", bytes / n.max(1), ticks / n.max(1))
+        };
+        format!("constants copied for a list: {}", KINDS.iter().zip(&SUMS).map(of).collect::<Vec<_>>().join(", "))
+    }
+}

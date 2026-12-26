@@ -10,6 +10,13 @@ pub use crate::render::Places;
 pub use crate::settings::{Told, Wishes};
 pub use crate::system::{Game, Messages};
 
+/// Takes the low addresses the renderer will want ([`crate::render::space::reserve_low`]): first of all in the process, if it draws directly.
+pub fn reserve_low() {
+    if wanted() {
+        crate::render::space::reserve_low();
+    }
+}
+
 /// Whether the direct renderer draws in this run.
 pub fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

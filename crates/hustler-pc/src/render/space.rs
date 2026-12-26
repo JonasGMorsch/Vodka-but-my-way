@@ -383,8 +383,34 @@ pub(crate) fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESO
     }
 }
 
-/// Takes a stretch of low addresses out of the process: nobody else is given them as long as it lives.
+/// What was taken at the start of the process ([`reserve_low`]), until a space has it: where it begins, and its bytes.
+static TAKEN_EARLY: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// Takes the low addresses the renderer will want, before anybody else in the process can lie in the middle of them. (With 512 MiB for the game's 32-bit
+/// heap below 2 GiB, in 3 starts of 8, there were only as many left for constants. They were used up in the drive, and from then on 640 constants a
+/// frame were read back from the card's memory, 10 us each.) How many MiB there are.
+pub(crate) fn reserve_low() -> u64 {
+    let mut low = TAKEN_EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    if low.is_none() {
+        *low = stretch();
+    }
+    low.map_or(0, |(_, bytes)| bytes >> 20)
+}
+
+/// A stretch of low addresses out of the process: nobody else is given them as long as it lives.
 fn second() -> Option<Second> {
+    let (from, bytes) = TAKEN_EARLY.lock().unwrap_or_else(|e| e.into_inner()).take().or_else(stretch)?;
+    if bytes < SECOND[0] {
+        tracing::warn!("PC renderer: only {} MiB of low addresses for constants: when they are used up, constants are copied, slowly", bytes >> 20);
+    } else {
+        tracing::info!("PC renderer: {} MiB of low addresses for constants at {from:#x}", bytes >> 20);
+    }
+    // (Reservations begin on granules.)
+    Some(Second { from, granules: (bytes / GRANULE) as u32, used: 0, of: HashMap::new(), at: HashMap::new(), free: HashMap::new() })
+}
+
+/// The longest there is of [`SECOND`]: where it begins, and its bytes.
+fn stretch() -> Option<(u64, u64)> {
     for bytes in SECOND {
         let mut within =
             MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (256 << 20) as *mut _, HighestEndingAddress: (SHORT - 1) as *mut _, Alignment: 0 };
@@ -394,9 +420,7 @@ fn second() -> Option<Second> {
         // SAFETY: a plain reservation; the parameters live for the call.
         let at = unsafe { VirtualAlloc2(None, None, bytes as usize, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(MEM_TOP_DOWN), PAGE_NOACCESS.0, Some(&mut [parameter])) } as u64;
         if at != 0 {
-            // (Reservations begin on granules.)
-            let granules = (bytes / GRANULE) as u32;
-            return Some(Second { from: at, granules, used: 0, of: HashMap::new(), at: HashMap::new(), free: HashMap::new() });
+            return Some((at, bytes));
         }
     }
     None
@@ -708,6 +732,14 @@ impl Space {
     /// The part of the frames' data the processor reads too.
     pub(crate) fn cached(&self) -> Option<&Cached> {
         self.arena.get()?.cached.as_ref()
+    }
+
+    /// What kind of memory lies behind an address, for counting: the frames' data on the card, the rest of it, the title's own, or the card's.
+    pub(crate) fn kind_of(&self, address: u64) -> usize {
+        match self.arena.get().filter(|b| address.wrapping_sub(b.address) < b.len) {
+            Some(b) => usize::from(address - b.address >= b.on_card),
+            None => if self.shown(address).is_some() { 2 } else { 3 },
+        }
     }
 
     /// The bytes at a title address are in the block of [`Self::arena`].

@@ -210,14 +210,15 @@ impl Kept {
         let n = |v: &AtomicU64| v.load(Relaxed);
         let r = locked(&self.rooms);
         format!(
-            "constants off 256 bytes: {} copies made, {} made again, {} gone, asked for {} times; {} MiB; {} looked at again, {} not the same though nobody wrote them",
+            "constants off 256 bytes: {} copies made, {} made again, {} gone, asked for {} times; {} MiB; {} looked at again, {} not the same though nobody wrote them; {}",
             n(&self.made),
             n(&self.again),
             n(&self.gone),
             n(&self.asked),
             r.chunks.len() as u64 * CHUNK >> 20,
             n(&self.looked),
-            n(&self.stale)
+            n(&self.stale),
+            super::recorder::copied_from::line()
         )
     }
 }
