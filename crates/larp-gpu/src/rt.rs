@@ -1232,6 +1232,8 @@ struct Structure {
     refitted: bool,
     /// An updated structure: where its newest update's compacted size is written.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// What it was built from ([`twin_key`]), 0 for one no other may be copied from.
+    twin: u64,
 }
 
 impl Structure {
@@ -4146,6 +4148,8 @@ struct Job {
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` uses private scratch for rehydrates or a short TLAS range.
     scratch: Option<(u64, u64, ID3D12Resource)>,
+    /// What the structure is built from ([`twin_key`]), 0 for none.
+    twin: u64,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -4221,6 +4225,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
             job.scratch = scratch;
+            if job.twin != 0 && job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+                twins::built(job.twin, dest);
+            }
             jobs.push(job);
         }
     }
@@ -4406,7 +4413,18 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        let read = COPIES.with(|c| c.borrow().len());
         if let Some(mut job) = job(dest, d + 8) {
+            if twins::on() && !job.top && let Some(source) = twins::of(job.twin, dest) {
+                const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
+                if copy_made(list, dest, source, COMPACT, true) {
+                    twins::count(twins::COPIED);
+                    // Nothing reads the geometry then.
+                    COPIES.with(|c| c.borrow_mut().truncate(read));
+                    continue;
+                }
+                twins::count(twins::REFUSED);
+            }
             job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -4504,6 +4522,7 @@ impl Drop for Landed {
                     compacted: None,
                     refitted: false,
                     updated: None,
+                    twin: g.twin,
                 };
                 let old = v.land(c.from_build, data).expect("same standing build under MAP");
                 change_uncompacted(Some(&old), v.submitted.as_deref());
@@ -4734,6 +4753,18 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
 /// The copy is made at its destination, in its block, when
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+    copy_made(list, dest, source, mode, false);
+}
+
+/// [`copied`]; whether the copy was made. A `prebuilt` one stands in for an unpack: in a
+/// slab, as its build would.
+fn copy_made(list: usize, dest: u64, source: u64, mode: u32, prebuilt: bool) -> bool {
+    let made = std::cell::Cell::new(false);
+    copy_into(list, dest, source, mode, prebuilt, &made);
+    made.get()
+}
+
+fn copy_into(list: usize, dest: u64, source: u64, mode: u32, prebuilt: bool, made: &std::cell::Cell<bool>) {
     if off() {
         ready();
         return;
@@ -4789,13 +4820,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some(placement) = placed(dest, size, from.top, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
-        return;
+    let placement = if prebuilt {
+        Placement::Slab
+    } else {
+        let what = if compact.is_some() { "a compaction copy" } else { "a copy" };
+        let Some(placement) = placed(dest, size, from.top, what) else { return };
+        placement
     };
     let (resource, gpu, span, lease) = match placement {
         Placement::Block { resource, span, .. } => (resource, dest, span, None),
         Placement::Slab => {
-            let Some(lease) = Lease::take(size, true, compact.is_some() || from.auto_compacted).map(Arc::new) else {
+            let Some(lease) = Lease::take(size, !prebuilt, compact.is_some() || from.auto_compacted).map(Arc::new) else {
                 discard(dest);
                 return;
             };
@@ -4887,7 +4922,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 refitted: from.refitted,
                 updated,
+                twin: from.twin,
             });
+        }
+        if from.twin != 0 && !prebuilt {
+            twins::built(from.twin, dest);
         }
         l.hold(Box::new(access));
         let how = if compact.is_some() {
@@ -4911,6 +4950,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // live while the list holds them.
         l.flush_pending_barriers();
         l.note_rt_write();
+        crate::cardzones::own(l, "layer: ray-tracing structures copied");
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             structure_copies(crate::vendor::rtas_copy_barrier(), |wait| crate::barriers::wait(l, wait), || {
@@ -4967,6 +5007,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
+        made.set(true);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -5015,6 +5056,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         placement: Placement::Slab,
         reuse_slab: false,
         scratch: None,
+        twin: 0,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
@@ -5077,7 +5119,107 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         }
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
+    if twins::on() {
+        job.twin = twin_key(&job);
+    }
     Some(job)
+}
+
+/// What a bottom level is built from: every geometry's memory, counts, formats and flags as
+/// the title names them. Two builds of one key have the same triangles; the build flags
+/// (how much care the driver takes) are left out. 0 for a structure none may be copied from:
+/// no geometry, or one with a transform that moves it.
+fn twin_key(job: &Job) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // 3x4, by rows.
+    const ONE: u32 = 1f32.to_bits();
+    const STAYS: [u32; 12] = [ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0];
+    if job.top || job.geometries.is_empty() || job.transforms.iter().any(|t| t.2 != STAYS) {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    job.count.hash(&mut h);
+    for g in &job.geometries {
+        // SAFETY: triangle descriptions (`geometry` makes only those).
+        let t = unsafe { &g.Anonymous.Triangles };
+        (g.Type.0, g.Flags.0, t.IndexFormat.0, t.VertexFormat.0, t.IndexCount, t.VertexCount).hash(&mut h);
+        (t.IndexBuffer, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes).hash(&mut h);
+    }
+    job.decodes.hash(&mut h);
+    job.positions.hash(&mut h);
+    h.finish().max(1)
+}
+
+/// The title builds a mesh it has just loaded at once and again some frames later, when the
+/// structure its data brings along is there to unpack. Here an unpack is a build too, of the
+/// same triangles, after decoding them again. While the first one stands the second is a copy
+/// of it with `LARP_RT_ONE_BUILD=1` (off by default: 0.17 ms of the card's frame, not yet
+/// shown in a whole sweep). An unpack turned by a transform is always built.
+mod twins {
+    use super::{AtomicU64, Mutex, OnceLock, Ordering, map_read};
+    use std::collections::HashMap;
+
+    /// Frames after its build a structure may be copied from: the unpack comes after 3 to 10.
+    const FRAMES: u64 = 240;
+    const MOST: usize = 4096;
+    /// By what it was built from: the newest structure's name, and the frame.
+    static BUILT: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+    static SEEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    pub(super) const COPIED: usize = 0;
+    pub(super) const REFUSED: usize = 1;
+    const MOVED: usize = 2;
+    const NONE: usize = 3;
+    const GONE: usize = 4;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_RT_ONE_BUILD").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(super) fn built(key: u64, dest: u64) {
+        let now = crate::frame::current();
+        let mut guard = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+        let m = guard.get_or_insert_default();
+        if m.len() >= MOST {
+            m.retain(|_, v| now.saturating_sub(v.1) < FRAMES);
+        }
+        if m.len() < MOST {
+            m.insert(key, (dest, now));
+        }
+    }
+
+    /// The structure an unpack of `key` to `dest` may be copied from: built from the same, on
+    /// a list already handed in, nothing else on its way to its place.
+    pub(super) fn of(key: u64, dest: u64) -> Option<u64> {
+        if key == 0 {
+            count(MOVED);
+            return None;
+        }
+        let found = BUILT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied());
+        let Some((source, frame)) = found else {
+            count(NONE);
+            return None;
+        };
+        let stands = source != dest
+            && crate::frame::current().saturating_sub(frame) < FRAMES
+            && map_read().as_ref().and_then(|m| m.get(&source)).and_then(|v| v.standing()).is_some_and(|s| s.twin == key);
+        if !stands {
+            count(GONE);
+        }
+        stands.then_some(source)
+    }
+
+    pub(super) fn count(what: usize) {
+        SEEN[what].fetch_add(1, Ordering::Relaxed);
+        let n = |i: usize| SEEN[i].load(Ordering::Relaxed);
+        let all: u64 = (0..SEEN.len()).map(n).sum();
+        if all.is_multiple_of(2000) {
+            tracing::info!(
+                copied = n(COPIED), refused = n(REFUSED), moved = n(MOVED), no_first = n(NONE), first_gone = n(GONE),
+                "host ray tracing: unpacks answered by a copy of the build before them (LARP_RT_ONE_BUILD)"
+            );
+        }
+    }
 }
 
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
@@ -6449,6 +6591,7 @@ fn record_jobs(
                     compacted: None,
                     refitted: updating,
                     updated: None,
+                    twin: if updatable || updating { 0 } else { job.twin },
                 },
             });
         }
@@ -6614,7 +6757,18 @@ fn record_jobs(
         // SAFETY: an open list, after the position copies and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    crate::cardzones::own(l, {
+        let has = |f: fn(&Job) -> bool| descs.iter().any(|&(_, k, _)| f(&jobs[k]));
+        let update = |j: &Job| !j.top && j.flags & PERFORM_UPDATE != 0;
+        match (rehydrate, has(|j| j.top), has(update), has(|j| !j.top && j.flags & PERFORM_UPDATE == 0)) {
+            (true, ..) => "layer: ray-tracing structures unpacked (built)",
+            (_, true, false, false) => "layer: ray-tracing top levels",
+            (_, false, true, false) => "layer: ray-tracing structures updated",
+            (_, false, false, true) => "layer: ray-tracing structures built",
+            (_, false, true, true) => "layer: ray-tracing structures built and updated",
+            _ => "layer: ray-tracing structures and top levels",
+        }
+    });
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -10575,6 +10729,7 @@ mod cpu_overhaul_tests {
             compacted: None,
             refitted: false,
             updated: None,
+            twin: 0,
         }
     }
 

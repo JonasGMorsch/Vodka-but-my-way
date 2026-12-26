@@ -43,6 +43,7 @@ mod occluders;
 mod priority_scan;
 mod queue_put;
 mod rt_collector;
+mod rt_records;
 mod skin;
 pub(crate) mod small_cuts;
 mod triangles;
@@ -1392,7 +1393,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         u8::from(tanf_on),
         u8::from(scan_on),
     );
-    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on || cuts != 0 || job_wait::wanted() || job_own::wanted() || job_spread::wanted() || job_log::wanted() || queue_put::wanted() || linger::wanted()) {
+    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on || cuts != 0 || job_wait::wanted() || job_own::wanted() || job_spread::wanted() || job_log::wanted() || queue_put::wanted() || linger::wanted() || rt_records::wanted()) {
         return;
     }
     if blake3_hex != TITLE_IMAGE_BLAKE3 {
@@ -1410,6 +1411,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     job_log::install(base);
     queue_put::install(base);
     linger::install(base);
+    rt_records::install(base);
 
     if pso_on {
         let lookup_target = base + PSO_LOOKUP_RVA;
