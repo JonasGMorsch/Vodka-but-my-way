@@ -36,12 +36,18 @@ pub unsafe fn room(base: usize) {
     unsafe { crate::engine::scene_queue::room(base) }
 }
 
+/// Whether this process only compiles pipelines (the game starts such a one before play when some are missing): does that then.
+pub fn compiles(places: impl FnOnce() -> Result<Places, String>) -> Option<Result<(), String>> {
+    let threads = crate::render::only_compiles()?;
+    Some(crate::render::card().and_then(|()| crate::render::compile_everything(&places()?, threads)))
+}
+
 /// Puts all of it in place. Behind [`card`], V7's binding of the imports and its recording threads; before V7's other patches, which leave alone
 /// what they do not find as they know it.
 ///
 /// # Safety
 /// The build of [`crate::title::BUILD`], described by `info`, is mapped at `base` for good, and nothing of it runs yet.
-pub unsafe fn install(hash: &str, base: usize, info: &larp_pe::ImageInfo, places: &Places, told: Told, game: Game) -> Result<(), String> {
+pub unsafe fn install(hash: &str, base: usize, info: &larp_pe::ImageInfo, places: &Places, told: Told, game: Game<'_>) -> Result<(), String> {
     if hash != crate::title::BUILD {
         return Err("direct: it is known for one build of the game, and this is another".into());
     }

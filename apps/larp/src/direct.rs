@@ -17,6 +17,15 @@ fn kept(cache: PathBuf) -> PathBuf {
     std::env::var_os("LARP_DIRECT_CACHE").map_or(cache, PathBuf::from)
 }
 
+/// This process was started to compile pipelines and nothing else.
+pub fn compiles() -> Option<Result<()>> {
+    let places = || {
+        let own = || larp_core::Config::load()?.cache_subdir("direct");
+        direct::places(kept(own().map_err(|e| e.to_string())?).join("pipelines"))
+    };
+    direct::compiles(places).map(|done| done.map_err(Error::msg))
+}
+
 /// The settings file, the variables and the F10 menu, as the renderer takes them.
 fn wishes() -> Wishes {
     static RATE: std::sync::OnceLock<Option<Target>> = std::sync::OnceLock::new();
@@ -32,7 +41,7 @@ fn wishes() -> Wishes {
 }
 
 /// Card, engine, renderer, memory and files. After the recording threads, before every other patch of V7's.
-pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temporary: &Path, cache: PathBuf, stream_budget: Option<u64>) -> Result<()> {
+pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temporary: &Path, cache: PathBuf, stream_budget: Option<u64>, libraries: Vec<(usize, &larp_pe::ImageInfo)>) -> Result<()> {
     let cache = kept(cache);
     let [unpacked, pipelines] = ["dstorage", "pipelines"].map(|name| cache.join(name));
     for folder in [&unpacked, &pipelines] {
@@ -46,6 +55,7 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
     };
     let bytes = number("LARP_DIRECT_CACHE_GB").unwrap_or(8.0) * f64::from(1 << 30);
     let game = Game {
+        libraries,
         folder: folder.to_owned(),
         temporary: temporary.to_owned(),
         unpacked: (bytes > 0.0).then_some((unpacked, bytes as u64)),

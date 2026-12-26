@@ -347,6 +347,10 @@ fn main() -> Result<()> {
         }
     }
     let _log_flush = LogFlushGuard;
+    // The direct renderer has a process of its own compile what is missing.
+    if let Some(done) = direct::compiles() {
+        return done;
+    }
     #[cfg(windows)]
     large_heap();
     // The baseline launcher inspects this marker before starting a v3 binary

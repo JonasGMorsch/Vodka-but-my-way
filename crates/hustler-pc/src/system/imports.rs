@@ -27,6 +27,11 @@ pub(super) fn places(info: &ImageInfo, ours: &[Ours]) -> Result<Vec<(u32, usize)
     ours.iter().map(place).collect()
 }
 
+/// Those of ours that a library asks for.
+pub(super) fn places_there(info: &ImageInfo, ours: &[Ours]) -> Vec<(u32, usize)> {
+    ours.iter().filter_map(|&(library, name, ours)| Some((slot(info, library, name)?, ours))).collect()
+}
+
 /// Puts an address into each of the slots.
 ///
 /// # Safety

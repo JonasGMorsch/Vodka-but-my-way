@@ -369,7 +369,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     if direct {
         // The engine draws by itself: what aims its buffers, copies and lists at the translator's books stays out below.
-        crate::direct::install(&hash, &image, title_dir, &temp, cfg.cache_subdir("direct")?, stream_budget.map(|mb| mb << 20))?;
+        crate::direct::install(&hash, &image, title_dir, &temp, cfg.cache_subdir("direct")?, stream_budget.map(|mb| mb << 20), dlls.iter().map(|(_, dll)| (dll.base(), dll.info())).collect())?;
     } else {
         bvh_builder(&image, &hash)?;
         crate::hooks::constant_uploads(&hash, image.base());

@@ -25,8 +25,12 @@ pub(crate) use larp_core::patience::Patience;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use window::Messages;
 
+const UPSCALER: &str = "amd_fidelityfx_loader_xbox.dll";
+
 /// What V7 says of the game before it runs.
-pub struct Game {
+pub struct Game<'a> {
+    /// The libraries that came with the game: where they are mapped, and what they are.
+    pub libraries: Vec<(usize, &'a larp_pe::ImageInfo)>,
     /// The folder with its files, and the one for what it needs only for a while.
     pub folder: PathBuf,
     pub temporary: PathBuf,
@@ -83,7 +87,7 @@ pub(crate) fn roomy(folder: &Path) -> bool {
 ///
 /// # Safety
 /// The program of [`crate::title::BUILD`], which `info` describes, is mapped at `base`; its imports are bound and nothing of it runs yet.
-pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game) -> Result<(), String> {
+pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game<'_>) -> Result<(), String> {
     BASE.store(base, Relaxed);
     let asked = streamed::Asked { target: game.stream_budget, awaited: reads::into };
     let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
@@ -94,7 +98,12 @@ pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game)
     window::tell(game.messages);
     ending::by(game.leave);
     let ours = [memory::imports(base), files::imports(), window::imports(), layouts::imports(), crate::render::libraries::imports()].concat();
-    let places = imports::places(info, &ours)?;
+    let mut places = imports::places(info, &ours)?;
+    // The upscaler's library: the console's knows one size of picture only.
+    places.extend(imports::of_library(info, UPSCALER).filter_map(|(slot, name)| Some((slot, crate::render::upscaler(&name.to_string())?))));
+    // The game's own libraries (its films) hand memory to and fro with it.
+    let shared = memory::imports(base);
+    let theirs: Vec<_> = game.libraries.iter().map(|&(at, info)| (at, imports::places_there(info, &shared))).collect();
     // SAFETY: by contract.
     unsafe {
         window::watched(base);
@@ -103,6 +112,9 @@ pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game)
         memory::install(base)?;
         streamed::install(base, asked)?;
         crate::render::read_back::install(base)?;
+        for (at, places) in &theirs {
+            imports::fill(*at, places)?;
+        }
         imports::fill(base, &places)
     }
 }
