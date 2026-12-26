@@ -161,6 +161,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let f = files.clone();
         thread("pc-files".into(), Box::new(move || f.work()))?;
     }
+    {
+        let f = files.clone();
+        thread("pc-heaps-files".into(), Box::new(move || f.work_ahead()))?;
+    }
     for i in 0..LOAD_THREADS {
         let f = files.clone();
         thread(format!("pc-loads-{i}"), Box::new(move || f.work_loads()))?;

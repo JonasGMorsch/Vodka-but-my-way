@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -30,6 +30,8 @@ use crate::d3d::err;
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
 /// Bytes of a heap for either. (A larger texture gets one of its own size.)
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
+/// So many of either are made before somebody wants them ([`Card::work_ahead`]).
+const SPARES: [usize; 2] = [8, 4];
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
 /// Textures that move at a time, and their bytes; the same when the card is short of memory.
@@ -58,11 +60,18 @@ fn flying() -> usize {
     });
     *MOST
 }
-/// Where the card wants a level's rows to begin.
+/// Whether whoever lays a texture's rows out makes it, too (`LARP_PC_TEXTURES_EARLY=0`: the thread that sends them does, as it did).
+fn early() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_PC_TEXTURES_EARLY").map_or(true, |v| v.trim() != "0"));
+    *ON
+}
+
+/// Bytes of rows in one list.
 fn at_once() -> u64 {
     static MOST: LazyLock<u64> = LazyLock::new(|| std::env::var("LARP_PC_FILES_AT_ONCE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(AT_ONCE, |m| m.max(1) << 20));
     *MOST
 }
+/// Where the card wants a level's rows to begin.
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 /// How long the worker sleeps when there is nothing to do, and how often it tidies up.
@@ -389,6 +398,9 @@ pub(super) struct Counts {
     parts_kept: AtomicU64,
     /// Times somebody had to wait for room to lay rows out in.
     waits: AtomicU64,
+    /// Heaps made before somebody wanted one, and when somebody did.
+    ahead: AtomicU64,
+    at_once: AtomicU64,
     read_back: AtomicU64,
     /// Textures that moved, their bytes, and heaps that were to become empty: did, did not.
     moved: AtomicU64,
@@ -409,6 +421,9 @@ pub(super) struct Card {
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
+    /// Heaps nothing was ever put in, or nothing is any more; somebody took one.
+    spares: Mutex<[Vec<ID3D12Heap>; 2]>,
+    wants_spares: Condvar,
     graves: Mutex<Vec<(ID3D12Resource, Place)>>,
     /// Textures that are to lie elsewhere.
     moves: Mutex<VecDeque<Weak<Tex>>>,
@@ -449,6 +464,8 @@ impl Card {
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
                 heaps: Mutex::default(),
+                spares: Mutex::default(),
+                wants_spares: Condvar::new(),
                 graves: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
@@ -477,19 +494,39 @@ impl Card {
     /// A stretch of a heap of this kind for a texture, and the heap.
     fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>) -> Result<(ID3D12Heap, Place), String> {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
-        let mut heaps = lock(&self.heaps);
-        for (n, h) in heaps[kind].iter_mut().enumerate() {
-            if let Some(h) = h
-                && h.closing.is_none()
-                && let Some(at) = h.stretches.take(bytes)
-            {
-                h.empty = None;
-                h.used += bytes;
-                h.of.insert(at, of.clone());
-                return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes }));
+        loop {
+            for (n, h) in lock(&self.heaps)[kind].iter_mut().enumerate() {
+                if let Some(h) = h
+                    && h.closing.is_none()
+                    && let Some(at) = h.stretches.take(bytes)
+                {
+                    h.empty = None;
+                    h.used += bytes;
+                    h.of.insert(at, of.clone());
+                    return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes }));
+                }
+            }
+            // (Without the lock: Windows takes milliseconds over one, and others find room meanwhile.)
+            let size = HEAP[kind].max(bytes);
+            let spare = if size == HEAP[kind] { lock(&self.spares)[kind].pop() } else { None };
+            self.wants_spares.notify_one();
+            let heap = match spare {
+                Some(heap) => heap,
+                None => {
+                    self.counts.at_once.fetch_add(1, Relaxed);
+                    self.heap(size)?
+                }
+            };
+            let new = Some(Heap { heap, bytes: size, used: 0, stretches: Stretches::of(size), of: BTreeMap::new(), empty: Some(Instant::now()), closing: None, rests: None });
+            let mut heaps = lock(&self.heaps);
+            match heaps[kind].iter().position(Option::is_none) {
+                Some(n) => heaps[kind][n] = new,
+                None => heaps[kind].push(new),
             }
         }
-        let size = HEAP[kind].max(bytes);
+    }
+
+    fn heap(&self, size: u64) -> Result<ID3D12Heap, String> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -497,26 +534,44 @@ impl Card {
             ..Default::default()
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: a plain creation.
         let began = Instant::now();
+        // SAFETY: a plain creation.
         unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a heap for textures"))?;
         slow::span(began, "a heap for textures", || format!(" of {} KB", size >> 10));
-        let heap = heap.ok_or("no heap for textures")?;
-        let mut stretches = Stretches::of(size);
-        let at = stretches.take(bytes).ok_or("a heap too short")?;
-        let of = BTreeMap::from([(at, of.clone())]);
-        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None });
-        let n = match heaps[kind].iter().position(Option::is_none) {
-            Some(n) => {
-                heaps[kind][n] = new;
-                n
+        heap.ok_or("no heap for textures".into())
+    }
+
+    /// Makes heaps before somebody wants them, until the process ends: Windows and the driver make one at a time, 32 MiB in about 6 ms, and whoever
+    /// needs a texture would wait for that.
+    pub(super) fn work_ahead(&self) {
+        loop {
+            let wanting = {
+                let mut spares = lock(&self.spares);
+                loop {
+                    let wanting = if self.short.load(Relaxed) { None } else { (0..2).rev().find(|&k| spares[k].len() < SPARES[k]) };
+                    if wanting.is_some() {
+                        break wanting;
+                    }
+                    if self.short.load(Relaxed) {
+                        break None;
+                    }
+                    spares = self.wants_spares.wait(spares).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let made = wanting.map(|k| (k, self.heap(HEAP[k])));
+            match made {
+                Some((k, Ok(heap))) => {
+                    self.counts.ahead.fetch_add(1, Relaxed);
+                    lock(&self.spares)[k].push(heap);
+                }
+                // (Short of memory, or the card would not: later.)
+                _ => {
+                    let gone = std::mem::take(&mut *lock(&self.spares));
+                    drop(gone);
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
-            None => {
-                heaps[kind].push(new);
-                heaps[kind].len() - 1
-            }
-        };
-        Ok((heap, Place { kind, heap: n, at, bytes }))
+        }
     }
 
     fn give(&self, p: Place) {
@@ -665,7 +720,12 @@ impl Card {
     }
 
     /// Lays pieces (level, slice) of a read out for `to`. Also which of them could be.
+    ///
+    /// The texture is made here, too: several threads lay out, and the one that sends to the card has a thousand at once when much is loaded.
     pub(super) fn lay(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)]) -> Option<(Upload, Vec<(u32, u32)>)> {
+        if early() {
+            to.there();
+        }
         let mut bytes = 0u64;
         let rows: Vec<(u64, Rows)> = pieces
             .iter()
@@ -798,7 +858,7 @@ impl Card {
         let room = lock(&self.room).all.len();
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
-             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not",
+             from older textures; {room} buffers for rows, {} waits for room; {} heaps made ahead, {} when somebody waited; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -811,6 +871,8 @@ impl Card {
             n(&c.parts),
             n(&c.parts_kept),
             n(&c.waits),
+            n(&c.ahead),
+            n(&c.at_once),
             n(&c.read_back),
             n(&c.moved),
             n(&c.moved_bytes) >> 20,
@@ -1065,6 +1127,19 @@ impl Worker {
                 Vec::new()
             }
         };
+        if short {
+            // (They go, then.)
+            card.wants_spares.notify_one();
+        }
+        // (One of the usual size is as good as a new one.)
+        if !short {
+            let mut spares = lock(&card.spares);
+            gone.retain(|h: &Heap| {
+                let Some(k) = (0..2).find(|&k| h.bytes == HEAP[k] && spares[k].len() < SPARES[k]) else { return true };
+                spares[k].push(h.heap.clone());
+                false
+            });
+        }
         // (Outside the locks: it takes a while.)
         let (began, n, m) = (Instant::now(), gone.len(), chunks.len());
         drop((gone, chunks));
@@ -1103,6 +1178,74 @@ mod tests {
         assert_eq!((s.longest, s.free.clone()), (100, BTreeMap::from([(0, 100)])));
         assert_eq!(s.take(100), Some(0));
         assert_eq!((s.longest, s.take(1)), (0, None));
+    }
+
+    /// For people: what it takes to make many textures at once, by parts of it and by threads.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_making_costs() {
+        let Some(gpu) = Gpu::get() else { return };
+        let kinds: Vec<_> = [(512, 98), (1024, 98), (256, 71), (128, 95), (64, 98), (2048, 98), (256, 83), (512, 80)]
+            .map(|(n, format): (u32, u32)| {
+                let k = described(3, n, n, 1, n.ilog2() + 1, format);
+                let l = tiles::layout(&k).expect("a layout");
+                (k, l)
+            })
+            .into();
+        for (threads, casts) in [(1, true), (1, false), (2, true), (3, true), (4, true), (8, true), (1, true)] {
+            let card = Card::new(&gpu.device).expect("a card");
+            let all: Vec<Arc<Tex>> = (0..1200)
+                .map(|n| {
+                    let (k, l) = &kinds[n % kinds.len()];
+                    let t = Tex::new(&card, k, l, 0);
+                    if !casts {
+                        // SAFETY: nobody else has it yet (but a weak hand of its own).
+                        unsafe { (*Arc::as_ptr(&t).cast_mut()).casts.clear() };
+                    }
+                    t
+                })
+                .collect();
+            let (next, began) = (std::sync::atomic::AtomicUsize::new(0), Instant::now());
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| while let Some(t) = all.get(next.fetch_add(1, Relaxed)) {
+                        assert!(t.there().is_some());
+                    });
+                }
+            });
+            let made = began.elapsed();
+            let heaps: Vec<(u64, usize)> = (0..2).map(|k| (HEAP[k], lock(&card.heaps)[k].len())).collect();
+            // The same again in the heaps there are.
+            for t in &all {
+                *lock(&t.made) = Stand::New;
+            }
+            card.device_idle_graves();
+            let (next, began) = (std::sync::atomic::AtomicUsize::new(0), Instant::now());
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| while let Some(t) = all.get(next.fetch_add(1, Relaxed)) {
+                        assert!(t.there().is_some());
+                    });
+                }
+            });
+            println!("   heaps {heaps:?}; again, in heaps that are there: {:?}", began.elapsed());
+            let asked = Instant::now();
+            for t in &all {
+                // SAFETY: a plain query.
+                std::hint::black_box(unsafe { card.device.GetResourceAllocationInfo2(0, 1, &t.desc, None) });
+            }
+            println!("{threads} threads, casts {casts}: 1200 in {made:?}, {:.1} us of a thread each; {:.1} us of it for one question for the size", made.as_secs_f64() * 1e6 * threads as f64 / 1200.0, asked.elapsed().as_secs_f64() * 1e6 / 1200.0);
+        }
+    }
+
+    impl Card {
+        /// What is in the graves gives its places back.
+        fn device_idle_graves(&self) {
+            for (resource, place) in std::mem::take(&mut *lock(&self.graves)) {
+                drop(resource);
+                self.give(place);
+            }
+        }
     }
 
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {

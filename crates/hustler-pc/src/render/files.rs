@@ -1145,6 +1145,10 @@ impl Files {
     }
 
     /// Sends textures to the card and shows them when they are there, until the process ends.
+    pub(crate) fn work_ahead(&self) {
+        self.card.work_ahead();
+    }
+
     pub(crate) fn work(&self) {
         let mut worker = Worker::default();
         loop {
