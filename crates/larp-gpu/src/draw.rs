@@ -5329,14 +5329,15 @@ impl StagedMemo {
 
 /// A table just set is read at the draw behind it, its records written by
 /// another thread and in no cache of this one: ask for them now, while the
-/// other arguments are set. `LARP_TABLE_AHEAD` (on): 0 leaves them.
+/// other arguments are set. `LARP_TABLE_AHEAD=1`
+/// (off: 0.7 ms a frame less at the read, 0.6 more here).
 #[inline]
 fn ask_for_table(handle: u64, count: Option<u16>) {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| crate::perf_flags::env_default_on("LARP_TABLE_AHEAD", "ask for a table's records where it is set"));
+            std::sync::LazyLock::new(|| std::env::var("LARP_TABLE_AHEAD").is_ok_and(|v| v.trim() == "1"));
         // As many lines as a core waits for at once with room to spare; the
         // rest follow in order, which it finds by itself.
         const LINES: u64 = 6;
