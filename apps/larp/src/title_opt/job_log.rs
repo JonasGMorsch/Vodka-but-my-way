@@ -112,17 +112,22 @@ unsafe fn fields(job: usize) -> (u64, u64, u64) {
 }
 
 /// In place of the worker's `call [job]`.
-unsafe extern "win64" fn larp_job_log_run(job: usize) -> u8 {
+pub(super) unsafe extern "win64" fn larp_job_log_run(job: usize) -> u8 {
     // SAFETY: as the title's worker calls it.
     unsafe {
         let run: unsafe extern "win64" fn(usize) -> u8 = std::mem::transmute((job as *const usize).read());
+        let ordered = super::job_order::on();
         if !ON.load(Ordering::Relaxed) {
-            return run(job);
+            if !ordered {
+                return run(job);
+            }
+            let (code, inner, _) = fields(job);
+            return super::job_order::run(job, code, inner, ticks, || run(job));
         }
         // (Before: a job that has run may be another one by now.)
         let (code, inner, kind) = fields(job);
         let from = ticks();
-        let done = run(job);
+        let done = if ordered { super::job_order::run(job, code, inner, ticks, || run(job)) } else { run(job) };
         note(Note { from, to: ticks(), what: job as u64, code, inner, kind });
         done
     }
@@ -131,12 +136,24 @@ unsafe extern "win64" fn larp_job_log_run(job: usize) -> u8 {
 unsafe extern "win64" fn put(queue: usize, job: usize) -> usize {
     // SAFETY: as the title calls it.
     unsafe {
-        if ON.load(Ordering::Relaxed) {
+        let (mut queue, mut asleep) = (queue, 0);
+        let (noted, ordered) = (ON.load(Ordering::Relaxed), super::job_order::on());
+        if noted || ordered {
             let (code, inner, kind) = fields(job);
-            note(Note { from: ticks(), to: queue as u64, what: job as u64, code, inner, kind: kind | 1 });
+            let now = ticks();
+            if ordered {
+                (queue, asleep) = super::job_order::put(queue, job, code, inner, now);
+            }
+            if noted {
+                note(Note { from: now, to: queue as u64, what: job as u64, code, inner, kind: kind | 1 });
+            }
         }
         let was: unsafe extern "win64" fn(usize, usize) -> usize = std::mem::transmute(PUT_AS_WAS.load(Ordering::Relaxed));
-        was(queue, job)
+        let done = was(queue, job);
+        if asleep != 0 {
+            super::job_order::wake(asleep);
+        }
+        done
     }
 }
 
@@ -146,6 +163,9 @@ unsafe extern "win64" fn larp_job_log_wait(graph: usize, back: usize) -> usize {
         let was: unsafe extern "win64" fn(usize) -> usize = std::mem::transmute(WAIT_AS_WAS.load(Ordering::Relaxed));
         let from = ticks();
         let got = was(graph);
+        if super::job_order::on() {
+            super::job_order::waited(from, ticks(), back);
+        }
         if ON.load(Ordering::Relaxed) {
             note(Note { from, to: ticks(), what: graph as u64, code: back as u64, inner: 0, kind: 2 });
         }
@@ -187,11 +207,13 @@ fn number(name: &str, or: u64) -> u64 {
 }
 
 pub(super) fn wanted() -> bool {
-    std::env::var_os("LARP_JOB_LOG").is_some()
+    std::env::var_os("LARP_JOB_LOG").is_some() || super::job_order::wanted()
 }
 
 pub(super) fn install(base: usize) {
-    let Some(file) = std::env::var_os("LARP_JOB_LOG") else { return };
+    if !wanted() {
+        return;
+    }
     BASE.store(base, Ordering::Relaxed);
     let (from, to) = (&raw const larp_job_log_call, &raw const larp_job_log_call_end);
     // SAFETY: whole instructions of the verified image, which does not run
@@ -228,6 +250,8 @@ pub(super) fn install(base: usize) {
         tracing::warn!("job log not placed: {e}");
         return;
     }
+    super::job_order::begin(base, ticks());
+    let Some(file) = std::env::var_os("LARP_JOB_LOG") else { return };
     tracing::info!("title: its jobs are noted (LARP_JOB_LOG)");
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(number("LARP_JOB_LOG_AT", 75)));

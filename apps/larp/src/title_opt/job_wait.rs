@@ -56,7 +56,7 @@ fn sit(seats: &'static [Seat], queue: usize) -> Option<&'static Seat> {
 ///
 /// # Safety
 /// `queue` is a live queue of the title, or null.
-unsafe fn holds(queue: *mut u8) -> bool {
+pub(super) unsafe fn holds(queue: *mut u8) -> bool {
     if queue.is_null() {
         return false;
     }
