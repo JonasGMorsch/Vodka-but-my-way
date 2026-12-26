@@ -26,6 +26,7 @@ use crate::hostmem::Pool;
 
 mod cardwait;
 mod ending;
+pub(crate) mod early_copies;
 mod hitch_detail;
 mod sweepfree;
 mod vblanks;
@@ -15661,13 +15662,18 @@ impl Host {
         }
         let resolve_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_RESOLVE);
         let mut complete = true;
+        let mut early_ops = 0;
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
-                Op::Upload { into, buffer, copies } => {
+                Op::Upload { into, buffer, copies, recorded } => {
                     complete &= !copies.is_empty();
                     buffers.push(buffer.clone());
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
+                        if *recorded {
+                            early_ops += 1;
+                            continue;
+                        }
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
                     }
                 }
@@ -15692,8 +15698,14 @@ impl Host {
                 }
             }
         }
-        let private = private_texture_batch(
-            async_texture_uploads(), complete && !resolved.is_empty() && resolved.len() + shows.len() == ops.len(),
+        // First the marks, then the lists (`early_copies`).
+        for s in &seen {
+            s.hosted.begin_drain();
+        }
+        let early = early_copies::take();
+        let uploads = resolved.len() + early_ops;
+        let private = early.iter().flat_map(|e| &e.holds).all(|(h, _)| h.private_upload()) && private_texture_batch(
+            async_texture_uploads(), complete && uploads > 0 && uploads + shows.len() == ops.len(),
             seen.iter().map(|s| &*s.hosted),
             resolved.iter().filter_map(|op| match *op {
                 ResolvedOp::Copy { from, .. } => Some(seen[from].state),
@@ -15835,6 +15847,15 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     let _drv = crate::prefprof::T::new(crate::prefprof::MIPS_DRIVER);
+                    for e in &early {
+                        e.small.1.Close()?;
+                        let early: ID3D12CommandList = e.small.1.cast()?;
+                        if let Some(batch) = coalesce.as_deref_mut() {
+                            batch.push(early);
+                        } else {
+                            crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(early)]);
+                        }
+                    }
                     list.Close()?;
                     if let Some(batch) = coalesce.as_deref_mut() {
                         batch.push(list.cast()?);
@@ -15849,6 +15870,10 @@ impl Host {
         drop(close_prof);
         if let Err(e) = sent {
             fail_hr(e.code(), format_args!("the mip handles' copies could not be sent ({e})"));
+        }
+        for e in early {
+            keep_small(number, e.small, Vec::new());
+            retire(e.holds);
         }
         for s in &seen {
             s.hosted.drained();
@@ -23465,6 +23490,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
         let detail = hitch_detail::enabled().map(|t| t.take());
+        let mips_sent = crate::mips::take_sent_counts();
+        let mip_changes = crate::mips::take_change_counts();
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let card_copies_now = inline_card_copies();
@@ -23523,6 +23550,8 @@ impl Meter {
                     "hitch: frame interval exceeded threshold"
                 );
                 if let Some(sample) = detail {
+                    let [mip_copies, mip_bytes, mips_held] = mips_sent;
+                    let [mip_changes, mip_card_copies] = mip_changes;
                     let [lock, setup, refresh, send, queue] = sample.phases;
                     let [tiles, mips, textures, objects, pieces, buffers, copy_queue, card, close] = sample.send_parts;
                     tracing::warn!(
@@ -23533,6 +23562,12 @@ impl Meter {
                         prep_send_ms = format_args!("{send:.2}"),
                         send_tiles_ms = format_args!("{tiles:.2}"),
                         send_mips_ms = format_args!("{mips:.2}"),
+                        mip_copies,
+                        mip_mb = format_args!("{:.2}", mip_bytes as f64 / 1e6),
+                        mips_held,
+                        // First, finer, moved, coarser.
+                        ?mip_changes,
+                        ?mip_card_copies,
                         send_textures_ms = format_args!("{textures:.2}"),
                         send_objects_ms = format_args!("{objects:.2}"),
                         send_pieces_ms = format_args!("{pieces:.2}"),

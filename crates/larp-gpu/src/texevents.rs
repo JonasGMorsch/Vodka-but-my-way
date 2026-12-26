@@ -441,6 +441,15 @@ pub(crate) struct Hosted {
     /// A slot or loaded resource object can expose even an undrained texture.
     /// Sticky across registry removal and reuse of the same Hosted.
     slot_requested: AtomicBool,
+    /// It has been a registry entry, or a slot or a resource object was
+    /// made of it: something may read it from now on. `crate::mips`'s pacing
+    /// never holds a copy into it, or its exchange, past the drain that
+    /// takes them (set under the registry's lock, which an exchange takes
+    /// inside the mip queue's: a drain sees it set with the op).
+    exposed: AtomicBool,
+    /// A drain is about to move it out of the state it was made in
+    /// (`crate::host::early_copies`).
+    draining: AtomicBool,
     /// A loaded handle is visible, but its detile has not queued the first copy yet.
     unlanded: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
@@ -692,6 +701,8 @@ impl Hosted {
             kind,
             ready: AtomicBool::new(false),
             slot_requested: AtomicBool::new(false),
+            exposed: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             unlanded: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
@@ -797,6 +808,9 @@ impl Hosted {
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         // Both early SRVs (including cache hits) and loaded resource objects
         // pass here. Mark before handing out the resource, even on failure.
+        if matches!(by, Maker::Slot) {
+            self.expose();
+        }
         if matches!(by, Maker::Slot) && !self.ready() {
             self.slot_requested.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -893,6 +907,23 @@ impl Hosted {
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
         matches!(self.made.get(), Some(None))
+    }
+
+    /// Whether something may read it already ([`Hosted`]'s `exposed`).
+    pub(crate) fn exposed(&self) -> bool {
+        self.exposed.load(Relaxed)
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        self.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn expose(&self) {
+        self.exposed.store(true, Relaxed);
     }
 
     /// An entry of the registry holds it from now on.
@@ -2930,6 +2961,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            hosted.expose();
             let replaced = r.entries.insert(
                 address,
                 Entry {
@@ -4243,6 +4275,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
+        entry.hosted.expose();
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
         }
@@ -4310,6 +4343,7 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
         entry.hosted.leave();
         return false;
     };
+    entry.hosted.expose();
     std::mem::replace(shown, entry).hosted.leave();
     add(HANDLE_SENT, 1);
     true
