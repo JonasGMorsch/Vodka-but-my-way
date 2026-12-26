@@ -171,10 +171,11 @@ unsafe extern "win64" fn alloc(size: u64, top: u8, alignment: u32, stride: u64, 
 //
 // Every worker moves the one shared word for each piece it takes, several a
 // draw: the line goes from core to core, 3.9 ms a frame on a fast drive
-// (12/26). Here a thread takes 16 KB at once and gives out of that. The words
-// are set only by `cc8170`, once at a frame's start; blocks of before end
-// there. The title reads them back in one place (`2678250`), for how far a
-// heap is used: a block counts as used whole.
+// (12/26). Here a thread takes 16 KB at once and gives out of that. Each heap
+// has a few buffers in turn; `26784b0` goes on to the next at a frame's start
+// and sets the words, and all blocks end there (`cc8170` makes the heaps, once).
+// The title reads the words back in one place (`2678250`), for how far a heap
+// is used: a block counts as used whole.
 
 /// `LARP_FRAME_BLOCKS`: bytes a thread takes at once, in KB (0: off).
 fn block_bytes() -> u32 {
@@ -187,8 +188,10 @@ const HEAPS: usize = 6;
 /// Blocks are taken only while a heap has room for this many more.
 const SPARE: u32 = 64;
 
-const FRAME_BEGINS: usize = 0x00cc_8170;
-static FRAME_BEGINS_AS_WAS: AtomicUsize = AtomicUsize::new(0);
+const FRAME_BEGINS: usize = 0x0267_84b0;
+const HEAP_SIZES: usize = 0x077ae260;
+const HEAP_BUFFERS: usize = 0x077ae280;
+const HEAP_TURNS: usize = 0x077ae304;
 
 /// Moves when the words are set anew; 0 until they were first. (Alone on its
 /// lines: every piece given out reads it.)
@@ -266,38 +269,36 @@ unsafe extern "win64" fn alloc_own(size: u64, top: u8, alignment: u32, stride: u
     }
 }
 
-type FrameBegins = unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64;
-
-/// Blocks end before the words are set and after: one taken in between is of
-/// neither frame.
-unsafe extern "win64" fn frame_begins(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+/// `26784b0`: each heap goes on to its next buffer, all of it free. Blocks
+/// end before that and after: one taken in between is of neither frame.
+unsafe extern "win64" fn frame_begins() {
+    // The least room any frame left in each heap: full, the title stops.
+    static LEAST: [AtomicU32; HEAPS] = [const { AtomicU32::new(u32::MAX) }; HEAPS];
     let next = || {
         if EPOCH.0.fetch_add(1, Ordering::SeqCst) == u32::MAX {
             EPOCH.0.fetch_add(1, Ordering::SeqCst);
         }
     };
-    // The least room any frame left in each heap: full, the title stops.
-    static LEAST: [AtomicU32; HEAPS] = [const { AtomicU32::new(u32::MAX) }; HEAPS];
+    next();
     for (h, least) in LEAST.iter().enumerate() {
-        // SAFETY: the title's word, as `alloc` reads it.
-        let word = unsafe { AtomicU64::from_ptr((at(HEAP_WORDS) as *mut u64).add(h)) }.load(Ordering::Relaxed);
-        if word != 0 {
-            least.fetch_min(((word >> 32) as u32).saturating_sub(word as u32), Ordering::Relaxed);
+        // SAFETY: the title's own tables, as its code here reads and writes them.
+        unsafe {
+            let turn = (at(HEAP_TURNS) as *mut u8).add(h);
+            let buffers = *(at(HEAP_BUFFERS) as *const u32).add(h);
+            let now = (u32::from(*turn) + 1).checked_rem(buffers).unwrap_or(0) as u8;
+            *turn = now;
+            *(at(HEAP_BASES) as *mut u64).add(h) = *(at(HEAP_ORIGINS) as *const u64).add(3 * h + usize::from(now));
+            let word = AtomicU64::from_ptr((at(HEAP_WORDS) as *mut u64).add(h));
+            let was = word.swap(u64::from(*(at(HEAP_SIZES) as *const u32).add(h)) << 32, Ordering::SeqCst);
+            least.fetch_min(((was >> 32) as u32).saturating_sub(was as u32), Ordering::Relaxed);
         }
     }
     next();
-    // SAFETY: the title's own function, with what it was called with.
-    let out = unsafe {
-        let title: FrameBegins = std::mem::transmute(FRAME_BEGINS_AS_WAS.load(Ordering::Acquire));
-        title(a, b, c, d, e, f)
-    };
-    next();
     let n = EPOCH.0.load(Ordering::Relaxed);
-    if n == 2 || n.is_multiple_of(4000) {
+    if n == 200 || n.is_multiple_of(4000) {
         let least = LEAST.each_ref().map(|l| l.load(Ordering::Relaxed) / 1024);
         tracing::info!(frames = n / 2, kb = block_bytes() / 1024, least_left_kb = ?least, "frame memory given out from each thread's own block (LARP_FRAME_BLOCKS)");
     }
-    out
 }
 
 // 4d9edf0 and 4e51f40 -------------------------------------------------------
@@ -1061,10 +1062,10 @@ fn sites() -> [Site; 25] {
         // push r15; push r14; push r13; push r12; push rsi; push rdi
         s(ALLOC, "frame memory", 0x31e30, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57],
             New::Around(if block_bytes() != 0 { alloc_own as *const () } else { alloc as *const () } as usize, &ALLOC_AS_WAS)),
-        // push r15; push r14; push r13; push r12; push rsi; push rdi
+        // movzx eax, byte [rip + ..]; xor edx, edx; lea rcx, [rip + ..]
         s(if block_bytes() != 0 { ALLOC } else { 0 }, "frame memory's start", FRAME_BEGINS,
-            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57],
-            New::Around(frame_begins as *const () as usize, &FRAME_BEGINS_AS_WAS)),
+            &[0x0f, 0xb6, 0x05, 0x4d, 0x5e, 0x13, 0x05, 0x31, 0xd2, 0x48, 0x8d, 0x0d, 0x10, 0x5d, 0x13, 0x05],
+            New::Instead(frame_begins as *const () as usize)),
         // and edx, 0xfffffff; cmp edx, 0xfffffff; je
         s(MARK, "mark", 0x4d9edf0,
             &[0x81, 0xe2, 0xff, 0xff, 0xff, 0x0f, 0x81, 0xfa, 0xff, 0xff, 0xff, 0x0f, 0x74, 0x3c],
@@ -2473,15 +2474,40 @@ larp_test_walk:
             }
             ALLOC_AS_WAS.store(full as *const () as usize, Ordering::Release);
             const H: usize = 5;
+            // The start of a frame, the title's way and ours, on the same data.
+            let mut rng = Rng(0x0bad_cafe_1234_5677);
+            let begins_was: unsafe extern "win64" fn() = std::mem::transmute(at(FRAME_BEGINS));
+            let tables = at(HEAP_ORIGINS) as *mut [u8; 0x1b0];
+            for _ in 0..20_000 {
+                for b in &mut *tables {
+                    *b = rng.next() as u8;
+                }
+                for h in 0..HEAPS {
+                    let buffers = rng.below(3) as u32 + 1;
+                    (at(HEAP_BUFFERS) as *mut u32).add(h).write(buffers);
+                    (at(HEAP_TURNS) as *mut u8).add(h).write(rng.below(buffers.into()) as u8);
+                }
+                let before = tables.read();
+                begins_was();
+                let theirs = tables.read();
+                tables.write(before);
+                frame_begins();
+                assert!(theirs == tables.read());
+            }
+            // Workers that stay, some of them idle for whole rounds of the
+            // heap's buffers: what they held of one is not of a later frame.
             for frame in 1..=40u64 {
                 // Every third frame the heap is nearly too small.
                 let len = if frame % 3 == 0 { 0x18_0000 } else { 0x400_0000u64 };
-                let start = 0x2_0000_0000 + (frame % 3) * 0x1000_0000;
-                (at(HEAP_BASES) as *mut u64).add(H).write(start);
+                for b in 0..3 {
+                    (at(HEAP_ORIGINS) as *mut u64).add(3 * H + b).write(0x2_0000_0000 + b as u64 * 0x1000_0000);
+                }
                 (at(HEAP_OFFSETS) as *mut u32).add(H).write(0x40);
-                (at(HEAP_ORIGINS) as *mut u64).add(3 * H).write(start - 0x340);
-                (at(HEAP_WORDS) as *mut u64).add(H).write(len << 32);
-                EPOCH.0.fetch_add(2, Ordering::SeqCst);
+                (at(HEAP_BUFFERS) as *mut u32).add(H).write(3);
+                (at(HEAP_SIZES) as *mut u32).add(H).write(len as u32);
+                frame_begins();
+                let start = (at(HEAP_BASES) as *const u64).add(H).read();
+                assert_eq!((start - 0x2_0000_0000) / 0x1000_0000, (at(HEAP_TURNS) as *const u8).add(H).read() as u64);
                 let mut all: Vec<(u64, u64)> = std::thread::scope(|s| {
                     let runs: Vec<_> = (0..12u64).map(|t| s.spawn(move || {
                         let (mut rng, mut out) = (Rng(0x9e37_79b9_7f4a_7c15 ^ (frame << 8 | t)), Vec::new());
@@ -2492,7 +2518,7 @@ larp_test_walk:
                             if a == 0 { continue; }
                             assert!(a >= start && a + size <= start + len, "{a:#x} of frame {frame}");
                             let align = *(at(ALIGNMENTS) as *const u64).add(alignment as usize);
-                            assert_eq!((a - (start - 0x340) + 0x40) % align.max(stride), 0);
+                            assert_eq!((a - 0x2_0000_0000 + 0x40) % align.max(stride), 0);
                             out.push((a, a + size));
                         }
                         out
@@ -2502,6 +2528,20 @@ larp_test_walk:
                 all.sort_unstable();
                 assert!(all.len() > if frame % 3 == 0 { 2000 } else { 17_000 }, "{} in frame {frame}", all.len());
                 assert!(all.windows(2).all(|w| w[0].1 <= w[1].0), "two pieces overlap in frame {frame}");
+            }
+            // This very thread through many frames, taking little: with blocks
+            // kept over a round of the three buffers it would get old memory.
+            let mut last = [0u64; 3];
+            for frame in 0..600usize {
+                (at(HEAP_SIZES) as *mut u32).add(H).write(0x400_0000);
+                frame_begins();
+                if frame % 7 < 3 { continue; }
+                let a = alloc_own(256, 0, 0, 16, H as u32);
+                let turn = usize::from((at(HEAP_TURNS) as *const u8).add(H).read());
+                assert_eq!((a - 0x2_0000_0000) / 0x1000_0000, turn as u64);
+                // The first piece of a frame lies at the buffer's very start.
+                assert!(last[turn] == 0 || last[turn] == a, "{a:#x} after {:#x}", last[turn]);
+                last[turn] = a;
             }
             for (name, f) in [("shared", alloc as Alloc), ("own", alloc_own as Alloc)] {
                 (at(HEAP_WORDS) as *mut u64).add(H).write(0x7fff_ff00 << 32);

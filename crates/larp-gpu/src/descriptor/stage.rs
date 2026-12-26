@@ -1364,6 +1364,26 @@ pub(crate) fn prefetch_entry(r: &Record) {
     }
 }
 
+/// What a first use in a list looks at of the kept view itself: what it is
+/// of, its copy, its texture. For a record whose entry was asked for some
+/// records ago ([`prefetch_entry`]), so that its pointer is here by now.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_view(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    let Some(kept) = entry.map(|e| e.view.load(Relaxed)).filter(|p| !p.is_null()) else { return };
+    for field in [std::mem::offset_of!(Kept, view), std::mem::offset_of!(Kept, resolved), std::mem::offset_of!(Kept, texture)] {
+        // SAFETY: hints alone. The view may be let go by now: nothing of it
+        // is read, and a hint to memory given back does not fault.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(kept.cast::<i8>().wrapping_add(field)) };
+    }
+}
+
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation

@@ -5219,6 +5219,15 @@ impl StagedMemo {
             unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(set).cast()) };
         }
         crate::descriptor::stage::prefetch_entry(&r);
+        // The next record's entry was asked for two records ago. Its view is
+        // read only where this list has no answer for it yet.
+        if let Some(DecodedRecord::Staged(next)) = records.get(i + 1).and_then(|&w| crate::descriptor::record_from_words(w)) {
+            let key = Self::key(&next);
+            let ways = &self.data.entries[Self::index(key)];
+            if !ways.iter().any(|w| w.key == key && w.epoch >= self.first_valid) {
+                crate::descriptor::stage::prefetch_view(&next);
+            }
+        }
     }
 
     #[inline]
