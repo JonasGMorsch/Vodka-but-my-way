@@ -65,7 +65,7 @@ pub(crate) fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Where the game's program is mapped.
 static BASE: AtomicUsize = AtomicUsize::new(0);
-fn base() -> usize {
+pub(crate) fn base() -> usize {
     BASE.load(Relaxed)
 }
 
@@ -134,6 +134,7 @@ pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game<
         memory::install(base)?;
         streamed::install(base, asked)?;
         crate::render::read_back::install(base)?;
+        crate::render::resources::install(base)?;
         for (at, places) in &theirs {
             imports::fill(*at, places)?;
         }

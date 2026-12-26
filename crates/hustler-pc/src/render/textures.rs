@@ -11,7 +11,7 @@ use std::sync::atomic::{
     AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -89,6 +89,8 @@ impl Shape {
 /// or more later.)
 pub(crate) struct InPlace {
     pub(crate) rows: Rows,
+    /// The title's object.
+    object: usize,
     /// [`InPlace::NOT_YET`], [`InPlace::SHOWN`] or [`InPlace::GIVEN_UP`].
     stage: AtomicU8,
 }
@@ -118,6 +120,12 @@ impl InPlace {
             space.no_longer(self.rows.address, self.rows.bytes);
         }
         Ok(shown)
+    }
+
+    /// The title's processor has asked where it lies ([`resources::asked`]); until then its rows are nobody's business. `LARP_PC_ROWS_ALL=1`: they are.
+    pub(crate) fn asked(&self) -> bool {
+        static ALL: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_PC_ROWS_ALL").is_ok_and(|v| v.trim() == "1"));
+        *ALL || resources::asked(self.object)
     }
 
     pub(crate) fn given_up(&self) -> bool {
@@ -453,6 +461,8 @@ pub(crate) struct Counts {
     pub(crate) bytes: AtomicU64,
     /// Textures the title's processor reads in place; copies of rows for it, and their bytes.
     pub(crate) in_place: AtomicU64,
+    /// Times one was written that has plain rows and that the title's processor never asked for.
+    pub(crate) rows_spared: AtomicU64,
     pub(crate) rows: AtomicU64,
     pub(crate) row_bytes: AtomicU64,
     /// Bytes given up so far.
@@ -627,7 +637,7 @@ impl Textures {
         // SAFETY: plain questions about a live texture.
         unsafe { self.cards.device.GetCopyableFootprints(&t.resource.GetDesc(), 0, 1, 0, Some(&mut at), Some(&mut rows), None, None) };
         let bytes = u64::from(at.Footprint.RowPitch) * u64::from(rows);
-        Some(InPlace { rows: Rows { address, bytes, footprint: at.Footprint }, stage: AtomicU8::new(InPlace::NOT_YET) })
+        Some(InPlace { rows: Rows { address, bytes, footprint: at.Footprint }, object, stage: AtomicU8::new(InPlace::NOT_YET) })
     }
 
     /// The texture of the title's object at `object`, if something was done with it already. (One of another object that had the address
@@ -744,9 +754,20 @@ impl Textures {
         }
     }
 
-    /// All of those since the last time it was asked.
+    /// All of those since the last time it was asked that the title's processor will look at.
     pub(crate) fn written(&self) -> Vec<Arc<Tex>> {
-        std::mem::take(&mut *self.wrote.lock().unwrap_or_else(|e| e.into_inner()))
+        let mut all = std::mem::take(&mut *self.wrote.lock().unwrap_or_else(|e| e.into_inner()));
+        let before = all.len();
+        all.retain(|t| t.in_place.as_ref().is_some_and(InPlace::asked));
+        self.counts.rows_spared.fetch_add((before - all.len()) as u64, Relaxed);
+        all
+    }
+
+    /// The title's processor will look at this one from now on: what is in it already goes there with this frame.
+    pub(crate) fn asked(&self, object: usize) {
+        if let Some(t) = self.get(object).filter(|t| t.in_place.is_some()) {
+            self.wrote(vec![t]);
+        }
     }
 
     fn retire(&self, t: Arc<Tex>) {
@@ -881,7 +902,7 @@ impl Textures {
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
-             reads, for which {} copies carried {} MiB",
+             reads or might, for which {} copies carried {} MiB ({} times nobody had asked for one)",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -892,7 +913,8 @@ impl Textures {
             c.bytes.load(Relaxed) >> 20,
             c.in_place.load(Relaxed),
             c.rows.load(Relaxed),
-            c.row_bytes.load(Relaxed) >> 20
+            c.row_bytes.load(Relaxed) >> 20,
+            c.rows_spared.load(Relaxed)
         )
     }
 }

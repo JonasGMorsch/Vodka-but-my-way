@@ -1293,6 +1293,10 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     d.rec.end();
     assert_eq!(copied(&d), 0, "it goes there at the frame's end");
     frame(&mut d);
+    assert_eq!((rows(place, 256), copied(&d)), (vec![0; 64], 0), "and only if the title's processor has asked for it");
+    api::asks(api);
+    d.r.textures.asked(api);
+    frame(&mut d);
     assert_eq!((rows(place, 256), copied(&d)), (vec![0xff00_ff00; 64], 1), "{}", d.r.line());
     // Copied into.
     let first: Vec<u32> = (0..64).map(|i| 0xff00_0000 | i).collect();

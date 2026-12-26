@@ -43,7 +43,7 @@ use super::resources::{self, Name, What};
 use super::slow;
 use super::space::{Space, Wants};
 use super::targets::Targets;
-use super::textures::{Shape, Tex, Textures};
+use super::textures::{InPlace, Shape, Tex, Textures};
 use super::views::{BLOCK, Blocks, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
 use crate::title::get;
@@ -843,7 +843,7 @@ impl Recorder {
             self.tracker.emit(&open.list);
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
-                read.iter().for_each(|t| self.put_in_place(&open.list, t));
+                read.iter().filter(|t| t.in_place.as_ref().is_some_and(InPlace::asked)).for_each(|t| self.put_in_place(&open.list, t));
             } else {
                 r.textures.wrote(read);
             }

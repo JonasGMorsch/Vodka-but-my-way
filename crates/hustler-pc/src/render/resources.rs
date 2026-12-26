@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering::{AcqRel, Relaxed};
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::objects::{DONE, Head, Method, RESOURCE, Table, none, object, one_of};
@@ -36,6 +36,8 @@ pub(crate) trait Hears: Send + Sync {
     fn made(&self, object: usize, address: u64, drawn: bool);
     /// The processor has written what it wanted into one that the card does not write.
     fn written(&self, object: usize, address: u64);
+    /// The processor wants to know for the first time where one lies that the card writes: it reads it there from now on.
+    fn asked(&self, _object: usize) {}
     /// It goes: its memory is there until this returns.
     fn gone(&self, object: usize, address: u64, drawn: bool);
 }
@@ -98,6 +100,8 @@ struct Resource {
     of: Of,
     /// Locks of the processor's that are open.
     open: AtomicU32,
+    /// The processor was told where it lies, to read there ([`asked`]).
+    asked: AtomicBool,
     /// Which one it is of those that have had this place. (Not 0: that is nobody.)
     turn: AtomicU16,
     hears: Option<Arc<dyn Hears>>,
@@ -164,7 +168,7 @@ pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
         let place = place as *mut Resource;
         let before = (*(&raw const (*place).turn)).load(Relaxed);
         let turn = AtomicU16::new(before.checked_add(1).unwrap_or(1));
-        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, hears: hears.clone() });
+        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), asked: AtomicBool::new(false), turn, hears: hears.clone() });
     }
     if let Some(hears) = hears {
         hears.made(place, address, drawn);
@@ -206,6 +210,51 @@ impl Name {
     }
 }
 
+/// Whether the processor reads this texture where it lies. The engine finds the place in two ways: it opens the texture as one opens a file (the
+/// exposure's values, two grids of tracks), or asks a function of its own for the address (water: its height maps, queries and targets). Everything else
+/// it reads by items with memory of their own ([`super::read_back`]). Many a texture has plain rows and is the card's alone.
+pub(crate) fn asked(api: usize) -> bool {
+    at(api).is_some_and(|r| r.asked.load(Relaxed))
+}
+
+/// The processor will read this one.
+fn is_asked(r: &Resource) {
+    if r.of.desc[0] != BUFFER && r.of.desc[12] & DRAWN != 0 && !r.asked.swap(true, AcqRel) {
+        r.tell(|h, object| h.asked(object));
+    }
+}
+
+/// The engine's function for where the processor finds a texture's memory: where it lies on the console, or in the second place the engine has for
+/// one range of addresses.
+mod place {
+    pub const FUNCTION: usize = 0x4FD_2940;
+    pub const ENTRY: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x37, 0x00, 0x00, 0x00];
+    /// The one below it: the object's address or, without an object, the one that was given; moved once.
+    pub const BELOW: usize = 0x4FD_2980;
+    /// Where that range is moved to, how long it is, where it begins.
+    pub const RANGE: usize = 0x9E1_DAC0;
+}
+
+extern "system" fn found(memory: usize, api: usize) -> usize {
+    if let Some(r) = at(api) {
+        is_asked(r);
+    }
+    let base = crate::system::base();
+    // SAFETY: the engine's function, with what it takes, and three words of its.
+    unsafe {
+        let there = std::mem::transmute::<usize, extern "system" fn(usize, usize) -> usize>(base + place::BELOW)(memory, api);
+        let [to, bytes, from] = ((base + place::RANGE) as *const [usize; 3]).read();
+        if from <= there && there < from.wrapping_add(bytes) { there - from + to } else { there }
+    }
+}
+
+/// # Safety
+/// `base` is where the game's program is mapped, of the build this is for, and nothing of it runs yet.
+pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
+    // SAFETY: the engine's function, compared with how it begins; ours takes what it takes.
+    unsafe { larp_loader::replace(base + place::FUNCTION, place::ENTRY, found as *const () as usize) }.map_err(|e| format!("where the processor finds a texture: {e}"))
+}
+
 pub(super) fn line() -> String {
     let all = PLACES.lock().unwrap_or_else(PoisonError::into_inner).1;
     format!("the engine has {} objects of memory in {all} places", THERE.load(Relaxed))
@@ -235,6 +284,7 @@ extern "system" fn opened(this: &Resource, _part: u32, _reads: usize, out: *mut 
     if this.filled() {
         this.open.fetch_add(1, Relaxed);
     }
+    is_asked(this);
     if !out.is_null() {
         // SAFETY: the engine's place for the address.
         unsafe { out.write(this.of.address) };
@@ -282,6 +332,12 @@ pub(super) mod tests {
     /// An object that nobody hears of.
     pub(in super::super) fn plain(desc: [u32; 14], address: u64) -> usize {
         make(Of { desc, heap: [1, 0, 0, 1, 1], flags: 0, address, _memory: None }, None)
+    }
+
+    /// The processor asks where it lies.
+    pub(in super::super) fn asks(api: usize) {
+        is_asked(at(api).unwrap());
+        assert!(asked(api));
     }
 
     pub(in super::super) fn buffer(address: u64, bytes: u64) -> usize {
