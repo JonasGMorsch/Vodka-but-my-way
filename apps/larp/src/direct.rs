@@ -2,7 +2,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Error, Result};
-use hustler_pc::direct::{self, Game, Told};
+use hustler_pc::direct::{self, Game, Told, Wishes};
+use larp_game::settings::{SETTINGS, Target};
+use larp_hle::settings::stands_at;
 
 pub use hustler_pc::direct::wanted;
 
@@ -15,6 +17,20 @@ fn kept(cache: PathBuf) -> PathBuf {
     std::env::var_os("LARP_DIRECT_CACHE").map_or(cache, PathBuf::from)
 }
 
+/// The settings file, the variables and the F10 menu, as the renderer takes them.
+fn wishes() -> Wishes {
+    static RATE: std::sync::OnceLock<Option<Target>> = std::sync::OnceLock::new();
+    let rate = *RATE.get_or_init(|| SETTINGS.iter().find(|s| s.key == "frame_rate").map(|s| s.target));
+    Wishes {
+        drawn_part: stands_at(Target::UpscalerScale).map(|v| v as f32),
+        sharpening: stands_at(Target::Sharpening).filter(|&v| v > 0.0).map(|v| v as f32),
+        between: stands_at(Target::FrameGeneration).is_some_and(|v| v >= 1.0),
+        by_intel: stands_at(Target::FrameGenerator) == Some(3.0),
+        most: rate.and_then(stands_at).filter(|&v| v > 0.0).map(|v| v.round() as u32),
+        whole_screen: stands_at(Target::DisplayMode) != Some(0.0),
+    }
+}
+
 /// Card, engine, renderer, memory and files. After the recording threads, before every other patch of V7's.
 pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temporary: &Path, cache: PathBuf, stream_budget: Option<u64>) -> Result<()> {
     let cache = kept(cache);
@@ -25,9 +41,7 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
     let places = direct::places(pipelines).map_err(Error::msg)?;
     let told = Told {
         output: larp_hle::settings::output_size,
-        drawn_part: || number("LARP_UPSCALER_SCALE").map(|v| v as f32),
-        amds_upscaler: || Some(true),
-        sharpening: || None,
+        wishes,
         frame: larp_gpu::frame::begun_by_direct,
     };
     let bytes = number("LARP_DIRECT_CACHE_GB").unwrap_or(8.0) * f64::from(1 << 30);

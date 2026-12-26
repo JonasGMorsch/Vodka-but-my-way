@@ -952,6 +952,13 @@ pub fn output_size() -> Option<(u32, u32)> {
     o.env.as_ref().map(|(_, v)| size_of(*v))
 }
 
+/// What the option for `target` stands at now (the variable's, the file's or the
+/// menu's); `None` at its default. For the direct renderer (`LARP_DIRECT`).
+pub fn stands_at(target: Target) -> Option<f64> {
+    let guard = state();
+    guard.as_ref()?.opts.iter().find(|o| o.def.target == target)?.written()
+}
+
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
 /// file's at the start; kept at default and before the settings are loaded): for
 /// `apps/larp`'s patch before the title runs.

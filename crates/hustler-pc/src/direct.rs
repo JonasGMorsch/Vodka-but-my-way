@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 pub use crate::render::Places;
-pub use crate::settings::Told;
+pub use crate::settings::{Told, Wishes};
 pub use crate::system::{Game, Messages};
 
 /// Whether the direct renderer draws in this run.
