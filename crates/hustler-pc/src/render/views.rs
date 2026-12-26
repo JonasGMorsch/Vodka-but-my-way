@@ -35,6 +35,7 @@ use super::places::Places;
 use super::records::{self, SHAPES, Says, Shapes, Words};
 use super::resources::{self, Hears, Name, What};
 use super::samplers::{self, Samplers};
+use super::showing::Showing;
 use super::slow::{self, On};
 use super::space::{Space, Wants};
 use super::textures::{Shape, Tex, Textures, as_desc};
@@ -301,13 +302,6 @@ struct Unborn {
     unordered: bool,
 }
 
-struct Shown {
-    /// Its object, or its address where the view has no object.
-    what: u64,
-    says: Says,
-    turn: u32,
-}
-
 #[derive(Default)]
 pub(crate) struct Counts {
     pub(crate) records: AtomicU64,
@@ -378,7 +372,7 @@ pub(crate) struct Views {
     shapes: Shapes,
     described: Samplers,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
-    shows: Box<[Mutex<HashMap<u32, Shown>>]>,
+    shows: Showing<Says>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
@@ -439,7 +433,7 @@ impl Views {
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
-            shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shows: Showing::new(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
@@ -1069,31 +1063,21 @@ impl Views {
     fn note(&self, slot: u32, what: u64, says: &Says) {
         if !Self::of_ring(slot) {
             let turn = self.turns[slot as usize].load(Relaxed) + 1;
-            let shown = Shown { what, says: says.clone(), turn };
-            self.shows[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).insert(slot, shown);
+            self.shows.note(slot, what, says.clone(), turn);
         }
     }
 
     /// A texture of the files' kind is ours from now on: the slots that show it are written anew. How many there were.
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
-        let mut n = 0;
-        for shard in &self.shows {
-            let slots: Vec<(u32, Says)> = {
-                let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
-                // (Slots that show something else by now are forgotten on the way.)
-                shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
-                shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.says.clone())).collect()
-            };
-            n += slots.len();
-            for (slot, r) in &slots {
-                {
-                    let _making = self.places.making(*slot);
-                    self.describe(*slot, r);
-                }
-                self.tell_borrowers(*slot);
+        let slots = self.shows.all_of([object as u64, address], |slot| self.turns[slot as usize].load(Relaxed));
+        for (slot, r) in &slots {
+            {
+                let _making = self.places.making(*slot);
+                self.describe(*slot, r);
             }
+            self.tell_borrowers(*slot);
         }
-        n
+        slots.len()
     }
 
     /// Something is done with the texture of an object for the first time: the slots that were to show it do from now on.
