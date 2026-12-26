@@ -18400,6 +18400,9 @@ impl Host {
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             // Flush the batch here even if its draw was culled. A folded
             // barrier-only list must not carry it into the next group.
+            if crate::cardzones::times() {
+                crate::draw::indirect_kinds::submitted(list.id());
+            }
             let snapshots = list.take_fed_snapshots(&mut noted);
             let has_snapshots = snapshots.is_some();
             if let Some(batch) = snapshots {

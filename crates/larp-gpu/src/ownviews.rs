@@ -19,6 +19,7 @@
 //! it gives the driver's object for the buffer, and is compared once more.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
@@ -67,22 +68,33 @@ impl Known {
     }
 
     /// The buffer of a view the runtime just made at `at`, if all of it is
-    /// as [`write`] would have written it.
+    /// as [`write`] would have written it. What the card reads is looked at
+    /// for the first [`LOOKED`] buffers only: it lies in mapped card memory,
+    /// where a read costs more than the views it saves. One that differs
+    /// starts the count again.
     #[cold]
     fn learn(buffer: &ID3D12Resource, offset: u64, len: u32, form: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Self {
+        const LOOKED: u32 = 4096;
+        static LOOKS: AtomicU32 = AtomicU32::new(0);
         let mut known = Self { buffer: buffer.as_raw() as usize, ..Default::default() };
         // SAFETY: a live buffer; [`form`] found the driver's handles to be
         // addresses of records whose two pointers are mapped.
         unsafe {
             let va = buffer.GetGPUVirtualAddress();
             let record = std::ptr::read(at.ptr as *const Record);
-            if record.twice == offset * 2
-                && record.resource != 0
-                && std::ptr::read_volatile(record.view) == words(va + offset, len, form)
-                && std::ptr::read_volatile(record.more) == [0; 8]
-            {
-                (known.resource, known.va, known.width) = (record.resource, va, buffer.GetDesc().Width);
+            if record.twice != offset * 2 || record.resource == 0 {
+                return known;
             }
+            if LOOKS.load(Relaxed) < LOOKED {
+                if std::ptr::read_volatile(record.view) != words(va + offset, len, form)
+                    || std::ptr::read_volatile(record.more) != [0; 8]
+                {
+                    LOOKS.store(0, Relaxed);
+                    return known;
+                }
+                LOOKS.fetch_add(1, Relaxed);
+            }
+            (known.resource, known.va, known.width) = (record.resource, va, buffer.GetDesc().Width);
         }
         known
     }

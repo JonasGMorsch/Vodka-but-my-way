@@ -686,6 +686,27 @@ impl Miss {
         Self::remember_as(key, limit, data, asked);
     }
 
+    /// Memory for the block if the cache will take it, for
+    /// [`Self::remember_own`] once it is filled. Asking counts as the
+    /// block's arrival ([`Shard::wants`]): ask once.
+    pub(super) fn room(&self) -> Option<Vec<u8>> {
+        let (key, limit) = self.0.as_ref()?;
+        let size = key.size as usize;
+        if under_pressure() || !shard(key).lock().unwrap_or_else(|e| e.into_inner()).wants(key, size, *limit) {
+            return None;
+        }
+        let mut data = take_spare(size, *limit).unwrap_or_default();
+        data.try_reserve_exact(size).ok()?;
+        Some(data)
+    }
+
+    /// Keeps `data`, memory [`Self::room`] gave, now the verified block.
+    pub(super) fn remember_own(self, data: Vec<u8>) {
+        if let Some((key, limit)) = self.0 {
+            Self::remember_as(key, limit, data, true);
+        }
+    }
+
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
     pub(super) fn serve<'a>(self, request: &Request, compressed: SourceBytes<'a>) -> Result<Entry<'a>, HRESULT> {

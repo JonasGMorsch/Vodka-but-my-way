@@ -1462,7 +1462,9 @@ impl Lanes {
             }
             sync_us = lane.flush(job.lane);
         }
-        self.publish_pressure();
+        // No waiting read changed: what was published of them still holds,
+        // and no lane need be looked at to say so.
+        larp_gpu::list::refresh_dstorage_pressure();
         sync_us
     }
 
@@ -2176,7 +2178,19 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // Probe the store before reading the archive or allocating decode space.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let mut miss = miss;
+    let mut stored = None;
+    if let Some(wanted) = &wanted {
+        if store::check() || !store::straight() {
+            stored = stats::timed(Phase::Store, || wanted.get());
+        } else if let Some(found) = stats::timed(Phase::Store, || wanted.find()) {
+            match stored_straight(request, into, size, wanted, &found, &mut miss)? {
+                Straight::Served => return Ok(Served::Stored),
+                Straight::Beside => stored = stats::timed(Phase::Store, || wanted.get()),
+                Straight::Bad => {}
+            }
+        }
+    }
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -2225,6 +2239,75 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         score::unpacked(request, n);
         Ok(n)
     })
+}
+
+/// What [`stored_straight`] did.
+enum Straight {
+    Served,
+    /// Neither the cache nor the destination can be read into: read beside
+    /// and copied, as ever. (The cache was asked, and will not be again.)
+    Beside,
+    /// The stored result was no good: it is unpacked anew.
+    Bad,
+}
+
+/// Serves a stored result with one copy less: read into the memory the cache
+/// keeps, where it will take the block, else into the destination itself
+/// where that is memory of the layer's own ([`Destination::Buffer`]; the
+/// title's memory may be guarded, which no read into it survives).
+fn stored_straight(
+    request: &Request,
+    into: Option<&Destination>,
+    size: usize,
+    wanted: &store::Wanted<'_>,
+    found: &store::Found,
+    miss: &mut Option<inflate_cache::Miss>,
+) -> Result<Straight, HRESULT> {
+    let len = found.len();
+    if len > size {
+        return Ok(Straight::Beside);
+    }
+    if let Some(mut data) = miss.as_ref().and_then(|m| m.room()) {
+        debug_assert!(data.is_empty() && data.capacity() >= size);
+        // SAFETY: room for `size` bytes at least, this thread's alone.
+        if !stats::timed(Phase::Store, || unsafe { wanted.read_to(found, data.as_mut_ptr()) }) {
+            return Ok(Straight::Bad);
+        }
+        // SAFETY: the read wrote and checked the first `len`.
+        unsafe { data.set_len(len) };
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..len].copy_from_slice(&data);
+                Ok(len)
+            })
+        })?;
+        if let Some(miss) = miss.take() {
+            miss.remember_own(data);
+        }
+        return Ok(Straight::Served);
+    }
+    if !matches!(into, Some(Destination::Buffer(_))) {
+        // (Asked and refused: the copy is not offered again.)
+        *miss = None;
+        return Ok(Straight::Beside);
+    }
+    let mut bad = false;
+    let read = stats::timed(Phase::Store, || {
+        into_destination(request, into, size, |out| {
+            // SAFETY: `out` is `size` bytes, at least `len`.
+            if unsafe { wanted.read_to(found, out[..len].as_mut_ptr()) } {
+                return Ok(len);
+            }
+            // (Nothing is told of a buffer's bytes before all have landed:
+            // the unpacking writes over what a failed read left.)
+            bad = true;
+            Err(E_INVALIDARG)
+        })
+    });
+    if bad {
+        return Ok(Straight::Bad);
+    }
+    read.map(|()| Straight::Served)
 }
 
 fn write_decoded(

@@ -1060,14 +1060,30 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
     record(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
 }
 
+/// A handle [`free`] took the record of. Its registry entry leaves
+/// (`crate::texevents::handle_released`) and the record's memory goes as
+/// this is dropped: after the handles' lock, which every texture's landing
+/// needs. A change that completes on a worker meanwhile finds the record
+/// gone, and shows nothing at the handle again.
+#[must_use = "dropped under the handles' lock, it holds the storage workers up"]
+struct Freed {
+    handle: u64,
+    record: Option<Record>,
+}
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        drop(self.record.take());
+        crate::texevents::handle_released(self.handle);
+    }
+}
+
 /// `handle`'s record goes and its index is free: a handle used from now on
-/// names no record. Its registry entry leaves with it
-/// (`crate::texevents::handle_released`, under the handles' lock: a change
-/// that completes on a worker finds the record gone, and shows nothing at
-/// the handle again).
-fn free(m: &mut Mips, handle: u64) {
-    let Some((index, _)) = parts(handle) else { return };
-    let Some(slot) = m.slots.get_mut(index as usize) else { return };
+/// names no record. What is left to do of it is the caller's, once it let
+/// the handles' lock go ([`Freed`]).
+fn free(m: &mut Mips, handle: u64) -> Option<Freed> {
+    let (index, _) = parts(handle)?;
+    let slot = m.slots.get_mut(index as usize)?;
     if let Some(r) = &slot.record
         && let Some(l) = &r.loaded
         && let Some((_, _, shown)) = &r.shown
@@ -1091,10 +1107,10 @@ fn free(m: &mut Mips, handle: u64) {
         }
         landing.finish();
     }
-    slot.record = None;
+    let record = slot.record.take();
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
-    crate::texevents::handle_released(handle);
+    Some(Freed { handle, record })
 }
 
 /// A volume growth normally copies the levels from the previous target.
@@ -1335,10 +1351,13 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
-    with_mips(|m| {
+    let freed = with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
         };
         if pending {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
@@ -1347,8 +1366,10 @@ pub fn release(handle: u64) {
         if let Ok(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
         }
-        free(m, handle);
+        free(m, handle)
     });
+    // (Without the lock: `Freed`.)
+    drop(freed);
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -4019,21 +4040,23 @@ pub fn is_loaded(handle: u64) -> bool {
 /// when the front end first says is counted. Idempotent; a handle of the
 /// other kind, or one not known, is left alone.
 pub fn field_names(handle: u64, names: bool) {
-    with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
-        let Some(l) = r.loaded.as_mut() else { return };
+    let freed = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return None };
+        let Some(l) = r.loaded.as_mut() else { return None };
         let first = !l.told;
         l.told = true;
         l.field = names;
         if l.field || l.objects > 0 {
-            return;
+            return None;
         }
         if first {
             add(UNNAMED, 1);
         }
         add(LOADED_RELEASED, 1);
-        free(m, handle);
+        free(m, handle)
     });
+    // (Without the lock: `Freed`.)
+    drop(freed);
 }
 
 /// The answer to an object asked for at a handle (`crate::resource`
@@ -4146,16 +4169,18 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
 /// Release landed, or the object was refused): it names the handle no
 /// more.
 pub(crate) fn object_gone(handle: u64) {
-    with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
-        let Some(l) = r.loaded.as_mut() else { return };
+    let freed = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return None };
+        let Some(l) = r.loaded.as_mut() else { return None };
         l.objects = l.objects.saturating_sub(1);
         if !l.told || l.field || l.objects > 0 {
-            return;
+            return None;
         }
         add(LOADED_RELEASED, 1);
-        free(m, handle);
+        free(m, handle)
     });
+    // (Without the lock: `Freed`.)
+    drop(freed);
 }
 
 /// The title mapped the layer's object at loaded handle `handle`: it is

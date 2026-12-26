@@ -1688,6 +1688,59 @@ impl Stored {
     }
 }
 
+/// A stored result that was found and is not read yet ([`Wanted::find`]).
+pub(super) struct Found {
+    store: &'static Store,
+    loc: Loc,
+}
+
+impl Found {
+    pub(super) fn len(&self) -> usize {
+        self.loc.len as usize
+    }
+}
+
+/// `LARP_STORE_STRAIGHT` (on; `=0` off): a stored result is read where it is
+/// to stay, not beside it and copied.
+pub(super) fn straight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_STORE_STRAIGHT").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Reads `len` bytes at `at` of `file` to `to`, which may be memory nothing
+/// was written to yet.
+///
+/// # Safety
+/// `to` is good for writes of `len` bytes, and nobody else uses them.
+unsafe fn read_all_to(file: &std::fs::File, mut to: *mut u8, mut len: usize, mut at: u64) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let _noted = larp_gpu::disk_read(len);
+    while len != 0 {
+        let done = super::shield::file_read(|| {
+            let (mut done, ask) = (0u32, len.min(1 << 30) as u32);
+            // SAFETY: plain data.
+            let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
+            place.Anonymous.Anonymous.Offset = at as u32;
+            place.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
+            // SAFETY: the caller's memory; the handle is a synchronous one
+            // (as `seek_read` needs), so the call ends with the read.
+            let ok = unsafe { ReadFile(file.as_raw_handle(), to.cast(), ask, &mut done, &mut place) };
+            if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(done as usize) }
+        })?;
+        if done == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        // SAFETY: `done` of the `len` bytes were written.
+        to = unsafe { to.add(done) };
+        len -= done;
+        at += done as u64;
+    }
+    Ok(())
+}
+
 /// Why a stored result was not served: this thread lacks a data file handle
 /// or scratch space, or the record did not check (dropped from the index).
 enum Unread {
@@ -1789,6 +1842,64 @@ impl Wanted<'_> {
                 BAD.fetch_add(1, Relaxed);
                 store.evict(&self.key, &loc);
                 None
+            }
+        }
+    }
+
+    /// Where the stored result is, if there is one. Each find is followed by
+    /// one [`Self::read_to`], which counts the hit.
+    pub(super) fn find(&self) -> Option<Found> {
+        let store = current_store()?;
+        if store.state.load(Acquire) != READY {
+            UNREADY.fetch_add(1, Relaxed);
+            return None;
+        }
+        let Some(loc) = store.lookup(&self.key) else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
+        Some(Found { store, loc })
+    }
+
+    /// The result's bytes alone, to `to`, and whether they are the ones
+    /// stored. The record's head is left: the index entry, with a check of
+    /// its own, names this key and these bytes' check.
+    ///
+    /// # Safety
+    /// `to` is good for writes of [`Found::len`] bytes, and nobody else uses
+    /// them.
+    pub(super) unsafe fn read_to(&self, found: &Found, to: *mut u8) -> bool {
+        let Found { store, loc } = found;
+        let at = loc.offset + (RECORD_HEAD + loc.path_len as usize) as u64;
+        let read = READER.with(|cell| {
+            let mut reader = cell.borrow_mut();
+            let file = match &loc.segment {
+                Some(segment) => segment.reader(),
+                None => reader.file_for(&store.data).ok_or(Unread::NoReader)?,
+            };
+            // SAFETY: the caller's.
+            unsafe { read_all_to(file, to, found.len(), at) }.map_err(|_| Unread::Bad)?;
+            // SAFETY: all of them were just written.
+            let bytes = unsafe { std::slice::from_raw_parts(to, found.len()) };
+            if zlib_rs::crc32::crc32(0, bytes) == loc.crc { Ok(()) } else { Err(Unread::Bad) }
+        });
+        match read {
+            Ok(()) => {
+                if let Some(segment) = &loc.segment {
+                    segment.touch(store);
+                }
+                HITS.fetch_add(1, Relaxed);
+                HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                true
+            }
+            Err(Unread::NoReader) => {
+                UNREADY.fetch_add(1, Relaxed);
+                false
+            }
+            Err(Unread::Bad) => {
+                BAD.fetch_add(1, Relaxed);
+                store.evict(&self.key, loc);
+                false
             }
         }
     }

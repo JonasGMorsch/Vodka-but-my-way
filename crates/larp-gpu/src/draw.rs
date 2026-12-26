@@ -6635,10 +6635,69 @@ impl<T> Default for Picks<T> {
 /// they cover is from the lowest beginning to the highest end.
 struct Span<T = crate::shadow::Shadow> {
     shadow: std::sync::Arc<T>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
+    counts: SpanCounts,
     min_from: u64,
     max_to: u64,
+}
+
+/// How many views begin and end where. While all of a copy's views are the
+/// same one, as nearly all are, the span's own bounds are their only ends
+/// and a count is enough (adapted from larpcity/larp #686 by vanya890).
+enum SpanCounts {
+    Same(u32),
+    Distinct { from: std::collections::BTreeMap<u64, u32>, to: std::collections::BTreeMap<u64, u32> },
+}
+
+impl<T> Span<T> {
+    fn covers(&self) -> (u64, u64) {
+        (self.min_from, self.max_to)
+    }
+
+    fn add(&mut self, from: u64, to: u64) {
+        if let SpanCounts::Same(n) = &mut self.counts {
+            if (from, to) == (self.min_from, self.max_to) {
+                *n += 1;
+                return;
+            }
+            self.counts = SpanCounts::Distinct { from: [(self.min_from, *n)].into(), to: [(self.max_to, *n)].into() };
+        }
+        if let SpanCounts::Distinct { from: starts, to: ends } = &mut self.counts {
+            *starts.entry(from).or_default() += 1;
+            *ends.entry(to).or_default() += 1;
+        }
+        self.min_from = self.min_from.min(from);
+        self.max_to = self.max_to.max(to);
+    }
+
+    /// Whether the last view left. The trees, once made, stay until then.
+    fn remove(&mut self, from: u64, to: u64) -> bool {
+        fn uncount(ends: &mut std::collections::BTreeMap<u64, u32>, at: u64) -> bool {
+            let Some(n) = ends.get_mut(&at) else { return false };
+            *n -= 1;
+            *n == 0 && ends.remove(&at).is_some()
+        }
+        let (starts, ends) = match &mut self.counts {
+            SpanCounts::Same(n) => {
+                debug_assert_eq!((self.min_from, self.max_to), (from, to));
+                *n -= 1;
+                return *n == 0;
+            }
+            SpanCounts::Distinct { from, to } => (from, to),
+        };
+        if uncount(starts, from)
+            && from == self.min_from
+            && let Some((&next, _)) = starts.first_key_value()
+        {
+            self.min_from = next;
+        }
+        if uncount(ends, to)
+            && to == self.max_to
+            && let Some((&next, _)) = ends.last_key_value()
+        {
+            self.max_to = next;
+        }
+        starts.is_empty()
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -7049,35 +7108,13 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                let mut from_removed = false;
-                if let Some(n) = span.from.get_mut(from) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.from.remove(from);
-                        from_removed = true;
-                    }
-                }
-                let mut to_removed = false;
-                if let Some(n) = span.to.get_mut(to) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.to.remove(to);
-                        to_removed = true;
-                    }
-                }
-                if span.from.is_empty() {
+                let before = span.covers();
+                if span.remove(*from, *to) {
                     self.spans.remove(&key);
                     self.published = None;
                     self.held_set = None;
-                } else {
-                    if from_removed && *from == span.min_from {
-                        span.min_from = *span.from.keys().next().unwrap();
-                        self.published = None;
-                    }
-                    if to_removed && *to == span.max_to {
-                        span.max_to = *span.to.keys().next_back().unwrap();
-                        self.published = None;
-                    }
+                } else if span.covers() != before {
+                    self.published = None;
                 }
                 self.views -= 1;
             }
@@ -7098,24 +7135,15 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &picked.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                *span.from.entry(*from).or_default() += 1;
-                *span.to.entry(*to).or_default() += 1;
-                if *from < span.min_from {
-                    span.min_from = *from;
-                    self.published = None;
-                }
-                if *to > span.max_to {
-                    span.max_to = *to;
+                let before = span.covers();
+                span.add(*from, *to);
+                if span.covers() != before {
                     self.published = None;
                 }
             } else {
-                let mut from_map = std::collections::BTreeMap::new();
-                from_map.insert(*from, 1);
-                let mut to_map = std::collections::BTreeMap::new();
-                to_map.insert(*to, 1);
                 self.spans.insert(
                     key,
-                    Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
+                    Span { shadow: shadow.clone(), counts: SpanCounts::Same(1), min_from: *from, max_to: *to },
                 );
                 self.published = None;
                 self.held_set = None;
@@ -16769,6 +16797,17 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return true;
         }
+        let told = if kind == MESH && max == 1 && records.counter.is_none() {
+            told_groups(records.address, records.bytes)
+        } else {
+            None
+        };
+        if told.is_some_and(|groups| groups.contains(&0)) {
+            if crate::cardzones::times() {
+                indirect_kinds::recorded(list.id(), kind, records.address, records.bytes);
+            }
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -16852,6 +16891,7 @@ impl State {
             &args,
             counter.as_ref().map(|(s, at)| (&**s, *at)),
             rr_frame,
+            told,
         );
         if let IndirectShadow::Pinned(pin) = args {
             self.indirect_args_pin = Some(pin);
@@ -16873,6 +16913,8 @@ impl State {
         args: &Arc<crate::shadow::Shadow>,
         counter: Option<(&Arc<crate::shadow::Shadow>, u64)>,
         rr_frame: u64,
+        // The groups of a mesh record known now ([`told_groups`]), none 0.
+        told: Option<[u32; 3]>,
     ) -> bool {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -17099,7 +17141,11 @@ impl State {
             if previous == Some(current) {
                 crate::tablefill::add(crate::tablefill::N::IndirectSameEpoch, 1);
             }
-            indirect_kinds::seen(exec_kind, max, counter.is_some(), clamped.is_some() || parts.is_some(), arguments, len);
+            let bounded = clamped.is_some() || parts.is_some();
+            indirect_kinds::seen(exec_kind, max, counter.is_some(), bounded, arguments, len);
+            if max == 1 && counter.is_none() && !bounded {
+                indirect_kinds::recorded(list.id(), exec_kind, arguments, len);
+            }
             self.counted.last_indirect = Some(current);
         }
         if exec_kind == DISPATCH {
@@ -17181,10 +17227,16 @@ impl State {
                 Some(Ok(gate)) => Some(gate.count()),
                 _ => counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
             };
-            unsafe {
-                list.list.ExecuteIndirect(
-                    signature, max, bounded, at, count.map(|(buffer, _)| buffer), count.map_or(0, |(_, at)| at),
-                )
+            if let Some([x, y, z]) = told.filter(|_| exec_kind == MESH && clamped.is_none()) {
+                // SAFETY: an open list with everything set, as for the
+                // execution it replaces.
+                unsafe { list.list7.DispatchMesh(x, y, z) };
+            } else {
+                unsafe {
+                    list.list.ExecuteIndirect(
+                        signature, max, bounded, at, count.map(|(buffer, _)| buffer), count.map_or(0, |(_, at)| at),
+                    )
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -17219,10 +17271,128 @@ impl State {
     }
 }
 
+/// The groups of the one-record mesh execution at title address `at`, if the
+/// title's own processor wrote them (`LARP_MESH_RECORDS`, on; `=0` off): in
+/// the fed heap, outside the ranges the card writes. On the console the card
+/// reads such a record late, yet it is final when the execution is recorded:
+/// of 5.8 million on a fast drive none was another at the submission, and
+/// 95% asked for no group at all, some 1,700 a frame that were bound and
+/// sent for nothing. None: the card is to read it.
+#[inline]
+pub(crate) fn told_groups(at: u64, len: u64) -> Option<[u32; 3]> {
+    if len < 12 || !mesh_records() || !crate::heapfeed::holds(at, 12) || crate::heapfeed::touches_cards_own(at, 12) {
+        return None;
+    }
+    let mut bytes = [0u8; 12];
+    if !crate::host::read_title(at as *const u8, &mut bytes) {
+        return None;
+    }
+    let groups = std::array::from_fn(|i| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]));
+    within_mesh_limits(groups).then_some(groups)
+}
+
+/// What the host takes of a direct call: 65,535 groups in a dimension, 2^22
+/// in all. The rest stays with the execution as the title made it.
+fn within_mesh_limits(groups: [u32; 3]) -> bool {
+    groups.iter().all(|&n| n <= 65_535) && groups.iter().map(|&n| u64::from(n)).product::<u64>() <= 1 << 22
+}
+
+#[test]
+fn a_mesh_call_past_the_hosts_limits_stays_indirect() {
+    assert!(within_mesh_limits([0, 1, 1]) && within_mesh_limits([65_535, 1, 1]) && within_mesh_limits([2048, 2048, 1]));
+    assert!(!within_mesh_limits([65_536, 1, 1]) && !within_mesh_limits([2048, 2048, 2]) && !within_mesh_limits([u32::MAX; 3]));
+}
+
+fn mesh_records() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on("LARP_MESH_RECORDS", "mesh records of the title's own processor read at the recording, empty ones left out"))
+}
+
 /// What the indirect executions are (`LARP_CARD_TIMES`): the driver takes
 /// some 2 us for each, against 0.75 for a draw told its counts.
-mod indirect_kinds {
+pub(crate) mod indirect_kinds {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// A record of the title's own processor's as it was when its execution
+    /// was recorded: could it have been a call told its counts?
+    struct Early {
+        kind: u32,
+        at: u64,
+        len: usize,
+        words: [u32; 5],
+    }
+
+    /// By host list, until its first submission.
+    static EARLY: [larp_core::sync::Mutex<Vec<(u64, Vec<Early>)>>; 16] =
+        [const { larp_core::sync::Mutex::new(Vec::new()) }; 16];
+    /// Mesh or not: the same at the submission, other then, nothing to run
+    /// at the recording, nothing at the submission, no longer the title's
+    /// own bytes or not readable then.
+    static TIMES: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+
+    fn read(at: u64, len: usize) -> Option<[u32; 5]> {
+        let mut bytes = [0u8; 20];
+        if !crate::host::read_title(at as *const u8, &mut bytes[..len]) {
+            return None;
+        }
+        Some(std::array::from_fn(|i| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])))
+    }
+
+    /// Nothing drawn or dispatched by it: a count of 0 among those that
+    /// multiply (a draw's first two words, a dispatch's three).
+    fn empty(kind: u32, words: &[u32; 5]) -> bool {
+        words[..if kind < 2 { 2 } else { 3 }].contains(&0)
+    }
+
+    pub(super) fn recorded(list: u64, kind: u32, at: u64, len: u64) {
+        let len = len as usize;
+        if !(12..=20).contains(&len) || !crate::heapfeed::holds(at, len as u64) || crate::heapfeed::touches_cards_own(at, len as u64) {
+            return;
+        }
+        let Some(words) = read(at, len) else { return };
+        let mut lists = EARLY[list as usize % 16].lock().unwrap_or_else(|e| e.into_inner());
+        let early = Early { kind, at, len, words };
+        match lists.iter_mut().find(|(id, _)| *id == list) {
+            Some((_, records)) => records.push(early),
+            None => lists.push((list, vec![early])),
+        }
+    }
+
+    /// `list` is being submitted.
+    pub(crate) fn submitted(list: u64) {
+        let records = {
+            let mut lists = EARLY[list as usize % 16].lock().unwrap_or_else(|e| e.into_inner());
+            let Some(i) = lists.iter().position(|(id, _)| *id == list) else { return };
+            lists.swap_remove(i).1
+        };
+        for r in &records {
+            let times = &TIMES[usize::from(r.kind > 2)];
+            if empty(r.kind, &r.words) {
+                times[2].fetch_add(1, Relaxed);
+            }
+            match read(r.at, r.len) {
+                Some(now) if !crate::heapfeed::touches_cards_own(r.at, r.len as u64) => {
+                    times[usize::from(now != r.words)].fetch_add(1, Relaxed);
+                    if empty(r.kind, &now) {
+                        times[3].fetch_add(1, Relaxed);
+                    }
+                }
+                _ => {
+                    times[4].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        let n = records.len() as u64;
+        if CHECKED.fetch_add(n, Relaxed) >> 17 != (CHECKED.load(Relaxed)) >> 17 {
+            let [others, mesh] = [&TIMES[0], &TIMES[1]].map(|t| t.each_ref().map(|n| n.load(Relaxed)));
+            tracing::info!(
+                ?mesh, ?others,
+                "indirect records of the title's own processor (LARP_CARD_TIMES): same at the submission as when \
+                 recorded, other, empty when recorded, empty at the submission, lost"
+            );
+        }
+    }
 
     /// By kind (draw, indexed, dispatch, mesh), one record or more, counted
     /// or not, and where the records lie: bytes only the title's own

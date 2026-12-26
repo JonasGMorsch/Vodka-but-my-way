@@ -49,6 +49,11 @@
 //!   eight at once (see `occluders`).
 //! - `0x40000` `47dc0`, `0x80000` `54c03e0`, `0x100000` `55ae100`: a key's
 //!   place in a table, spheres near a point, a table emptied (see `lookups`).
+//! - `0x200000` `555e800`, a mesh drawn by a record of how many groups it has:
+//!   95 of 100 such records have none, some 1,700 a frame on a fast drive. The
+//!   title fills the draw's tables and sends it all the same; here such a draw
+//!   ends before its first step. What it would have set stays marked as
+//!   changed, for the next draw to set.
 //!
 //! Found by processor counters on the fast drive (12/23): these are where
 //! the title's own threads wait most for memory. What each saves in the
@@ -78,6 +83,7 @@ const FIND: u32 = 0x2_0000;
 const PLACE: u32 = 0x4_0000;
 const NEAR: u32 = 0x8_0000;
 const EMPTY: u32 = 0x10_0000;
+const NO_GROUPS: u32 = 0x20_0000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_AS_WAS: AtomicUsize = AtomicUsize::new(0);
@@ -265,6 +271,88 @@ unsafe extern "win64" fn counters_down(graph: *mut u8, row: i16) {
 }
 
 // 4da0750 -------------------------------------------------------------------
+
+static MESH_DRAW_AS_WAS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `555e800(context, record)`.
+///
+/// # Safety
+/// As the title calls it.
+unsafe extern "win64" fn mesh_draw(context: usize, record: usize) -> u64 {
+    if larp_hle::heapfeed::empty_mesh(record as u64) {
+        return 0;
+    }
+    // SAFETY: the function as it was, with what it was called with.
+    unsafe {
+        let was: unsafe extern "win64" fn(usize, usize) -> u64 = std::mem::transmute(MESH_DRAW_AS_WAS.load(Ordering::Relaxed));
+        was(context, record)
+    }
+}
+
+static PART_AS_WAS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `6b210(part, draw, _, _)`, which draws one part of a model: its
+/// constants, its state and its mesh record ([`mesh_draw`]). A part whose
+/// record asks for no group leaves as one does while the title draws nothing
+/// (`6b8d0`), with none of that made.
+///
+/// # Safety
+/// As the title calls it.
+unsafe extern "win64" fn model_part(part: usize, draw: usize, c: usize, d: usize) {
+    // SAFETY: the title's part and draw, which the function reads the same
+    // fields of; and the function as it was.
+    unsafe {
+        if let Some(record) = record_of(part, draw)
+            && larp_hle::heapfeed::empty_mesh(record as u64)
+        {
+            // (Only a part drawn by mesh shaders has such a record.)
+            let kind: unsafe extern "win64" fn(usize) -> u32 = std::mem::transmute(at(0x4e34030));
+            if kind(part) == 2 {
+                return;
+            }
+        }
+        let was: unsafe extern "win64" fn(usize, usize, usize, usize) = std::mem::transmute(PART_AS_WAS.load(Ordering::Relaxed));
+        was(part, draw, c, d);
+    }
+}
+
+/// Where the mesh record of a part drawn lies, as `6b2e4`..`6b7cc` works it
+/// out; `None` where it draws without one.
+///
+/// # Safety
+/// As [`model_part`].
+#[inline]
+unsafe fn record_of(part: usize, draw: usize) -> Option<usize> {
+    // SAFETY: as the caller's.
+    unsafe {
+        let word = |at: usize| (at as *const u32).read_unaligned();
+        let long = |at: usize| (at as *const usize).read_unaligned();
+        if long(part + 8) == 0 {
+            return None;
+        }
+        let held = long(draw);
+        let kind = long(held);
+        if word(kind + 0x88) & 2 == 0 || word(held + 0xa0) & 0x40_0000 == 0 {
+            return None;
+        }
+        let level = word(draw + 8) as i32 as isize;
+        let index = word(draw + 0x10)
+            .wrapping_mul(word(kind + 0x40))
+            .wrapping_add(word((kind + 0x50).wrapping_add_signed(4 * level)))
+            .wrapping_add(word(draw + 0x14))
+            .wrapping_add(word(draw + 0x18));
+        let records = if word(held + 0xa4) & 4 != 0 {
+            long(held + 0x88)
+        } else {
+            let set = long(held + 0x80);
+            if set == 0 {
+                return None;
+            }
+            long(set + 0x38).wrapping_add(16 * word(held + 0x74) as usize)
+        };
+        (records != 0).then(|| records.wrapping_add(16 * index as usize))
+    }
+}
 
 static BLEND_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 
@@ -833,7 +921,7 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 22] {
+fn sites() -> [Site; 24] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
@@ -904,6 +992,14 @@ fn sites() -> [Site; 22] {
         s(NEAR, "spheres near", 0x54c03e0,
             &[0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30, 0xc5, 0x78, 0x29, 0x44, 0x24, 0x20],
             New::Instead(super::lookups::near as *const () as usize)),
+        // push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp, 0x38
+        s(NO_GROUPS, "meshes of no groups", 0x555e800,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38],
+            New::Around(mesh_draw as *const () as usize, &MESH_DRAW_AS_WAS)),
+        // push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x28
+        s(NO_GROUPS, "parts of no groups", 0x6b210,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28],
+            New::Around(model_part as *const () as usize, &PART_AS_WAS)),
         // push rsi; mov rax, [rcx + 0xf0010]; mov edx, [rax + 8]; test rdx, rdx
         s(EMPTY, "table emptied", 0x55ae100,
             &[0x56, 0x48, 0x8b, 0x81, 0x10, 0x00, 0x0f, 0x00, 0x8b, 0x50, 0x08, 0x48, 0x85, 0xd2],

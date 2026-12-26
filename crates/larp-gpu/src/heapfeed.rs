@@ -63,6 +63,8 @@ use crate::staging::{Made, Piece, Staging, Want};
 mod compact;
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
+/// `LARP_HEAP_PULL`: the copy queue reads title memory where it lies.
+mod pull;
 /// `LARP_HEAP_UNCHANGED`: large write-backs against what they last sent.
 mod unchanged;
 
@@ -2855,6 +2857,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
                 "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT)"
             );
         }
+        pull::open(start, end - start);
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -2880,6 +2883,13 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+}
+
+/// Whether the mesh record at title address `at` is the title's own
+/// processor's and asks for no group: its draw shows nothing.
+#[inline]
+pub fn empty_mesh(at: u64) -> bool {
+    crate::draw::told_groups(at, 12).is_some_and(|groups| groups.contains(&0))
 }
 
 /// Frame heaps 4 and 5 are GPU-written. Until the first flip publishes their
@@ -3034,6 +3044,13 @@ pub(crate) fn card_wrote(ranges: &[(usize, usize)]) {
 
 /// [`written`], for bytes that go up whatever the card holds.
 fn written_all(address: usize, end: usize, event: Event) {
+    // (Once the range is known: before, the first fill has yet to be queued.)
+    if published_range(&RANGE).1 != 0 && pull::announced(address, end) {
+        // (Behind the marks' locked steps: a drain that cleared this before
+        // them finds them.)
+        publish_queued();
+        return;
+    }
     let sharded = |start, stop| written_sharded(address, end, start, stop, event);
     let Some(held) = route(&RANGE, address, end, sharded, feed) else {
         return;
@@ -4263,6 +4280,17 @@ pub(crate) fn send_early(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource
     send_with(number, Some(number), send);
 }
 
+/// The copies of what was marked ([`pull`]), one a run, behind those queued:
+/// only the first fill is queued then, and what it brought is no newer.
+fn pull_copies<'a>(
+    from: Option<&'a pull::Source>, to: &'a ID3D12Resource, runs: &[(usize, usize)], copies: &mut Vec<CopyUp<&'a ID3D12Resource>>,
+) {
+    let Some(from) = from else { return };
+    from.parts(runs, |at, from, offset, len| {
+        copies.push(CopyUp { class: CopyClass::Heap, to, from, offset: offset as u64, at: at as u64, len: len as u64 });
+    });
+}
+
 fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
@@ -4271,6 +4299,7 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
         static CHUNKS: std::cell::RefCell<Vec<Piece>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PULLED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut queued = SPARE.take();
     let takeq_prof = crate::prefprof::T::new(crate::prefprof::HEAP_TAKE_QUEUED);
@@ -4295,7 +4324,16 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
         }
     };
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
-    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+    // (A locked step, before the marks are taken: `written_all`.)
+    QUEUED.swap(!guard.pending_small.is_empty(), Ordering::AcqRel);
+    let mut pulled = PULLED.take();
+    pulled.clear();
+    let title = {
+        let cards = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let cards = cards.as_deref().map_or(&[][..], Vec::as_slice);
+        let gap = if cards.is_empty() && !gap_when_empty() { 0 } else { coalesce_gap() };
+        pull::take(gap as usize, cards, &mut pulled)
+    };
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     drop(takeq_prof);
@@ -4312,6 +4350,12 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
         drop(made);
         writers_done(generation);
         SPARE.set(queued);
+        if let Some(fed) = FED.get().filter(|_| title.is_some()) {
+            let mut copies = Vec::with_capacity(pulled.len());
+            pull_copies(title, &fed.buffer, &pulled, &mut copies);
+            send(&copies);
+        }
+        PULLED.set(pulled);
         return;
     };
     let mut chunks = CHUNKS.take();
@@ -4448,7 +4492,7 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
     drop(sc);
     drop(made);
     writers_done(generation);
-    if queued.is_empty() {
+    if queued.is_empty() && pulled.is_empty() {
         CHUNKS.set(chunks);
         SPARE.set(queued);
         return;
@@ -4458,7 +4502,7 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
         lie(&queued, &chunks);
     }
     const STACK_COPIES: usize = 128;
-    if queued.len() <= STACK_COPIES {
+    if queued.len() <= STACK_COPIES && pulled.is_empty() {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
         let mut stack = [const { std::mem::MaybeUninit::<CopyUp<&ID3D12Resource>>::uninit() }; STACK_COPIES];
         for (dst, q) in stack.iter_mut().zip(queued.iter()) {
@@ -4478,7 +4522,7 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
         };
         send(copies);
     } else {
-        let copies: Vec<_> = queued
+        let mut copies: Vec<_> = queued
             .iter()
             .map(|q| CopyUp {
                 class: CopyClass::Heap,
@@ -4489,8 +4533,10 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
                 len: q.len,
             })
             .collect();
+        pull_copies(title, &buffer, &pulled, &mut copies);
         send(&copies);
     }
+    PULLED.set(pulled);
     drop(lie_prof);
     let retire_prof = crate::prefprof::T::new(crate::prefprof::HEAP_RETIRE);
     // A buffer of its own is kept until this submission has finished (its
