@@ -1699,6 +1699,56 @@ fn apply_file(hash: &str, stage: &str, file: &'static File, host: &mut HostShade
     Some(&file.path)
 }
 
+/// For whoever makes a pack of programs (`hustler-pack`): program `hash` of `stage` in `container` with its replacement's code, where the folder
+/// has one (`None`: it has none, or one that is not for every host). `translated`: the program as the translator makes it without promoted
+/// bindings.
+///
+/// As [`apply`] leaves it, but for three things. Of the registers the layer binds by itself only those the code names stay: a program whose
+/// translation reads the title's structures by address does not any more once rays go through the card's. The entries of its tables it takes as
+/// views' slots are named one by one, the console's list of what the program reads. And the counters are refused: nobody binds them there.
+pub fn for_pack(container: &[u8], hash: &str, stage: &str, translated: Result<HostShader, String>, without: larp_shader::emit::Strips) -> Option<Result<HostShader, String>> {
+    let key = (ReplacementHash::parse(hash)?, STAGES.iter().find(|s| s.0 == stage)?.0);
+    // (As `pipeline`, `replace`: a program that leaves a screen effect out has a form of its own, or keeps its translation.)
+    let none = without == larp_shader::emit::Strips::default();
+    let file = if none { files().files.get(&key).filter(|_| key != FACE_RIG)? } else { files().stripped.get(&key).filter(|_| without.dof)? };
+    Some(pack_form(container, hash, stage, file, translated, none))
+}
+
+fn pack_form(container: &[u8], hash: &str, stage: &str, file: &File, translated: Result<HostShader, String>, whole: bool) -> Result<HostShader, String> {
+    let parsed = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = parsed.part(FourCC::DXIL).ok_or("a container without a program")?;
+    let programs = larp_shader::native_programs(programs.data).map_err(|e| e.to_string())?;
+    let native = programs.iter().find(|p| stage_name(p.stage) == Some(stage)).ok_or("no program of its stage")?;
+    let mut host = match translated {
+        Ok(host) => host,
+        Err(why) => without_translation(hash, stage, native).ok_or(why)?,
+    };
+    const RECORD: u32 = 8;
+    let mut entries: std::collections::BTreeSet<(u8, u32)> =
+        host.slot_views.iter().copied().chain(host.half_views.iter().map(|&(slot, word)| (slot, word / RECORD))).collect();
+    // (Constants are taken by their place or by a view's slot, as the word says.)
+    let table = |u: &&larp_shader::UsedResource| u.root == RootType::Table && !matches!(u.kind, ResourceType::Sampler | ResourceType::Cbv);
+    entries.extend(native.used.iter().filter(table).map(|u| (u.slot, u.table_offset_dwords / RECORD)));
+    entries.retain(|e| e.1 != larp_shader::emit::EVERY_ENTRY);
+    if whole { apply(hash, stage, &mut host) } else { apply_stripped(hash, stage, &mut host) }.ok_or("the layer refuses its replacement")?;
+    let names = |kinds: &[u32], slot: u8| {
+        file.bindings.iter().any(|b| b.space == ROOT_CBV_SPACE && kinds.contains(&b.kind) && (b.lower..=b.upper).contains(&u32::from(slot)))
+    };
+    if names(&[7], SLOT_RT_COUNTS) {
+        return Err("it counts its rays".to_owned());
+    }
+    // (The title's own root views stay, read or not: they are its interface.)
+    host.root_srvs.retain(|&t| t < larp_shader::emit::PROMOTED_SRV_BASE || names(&[3, 4, 5], t));
+    host.root_uavs.retain(|&u| u < larp_shader::emit::PROMOTED_SRV_BASE || names(&[6, 7, 8, 9], u));
+    let traced = host.root_srvs.clone();
+    host.user_data.retain(|u| match u.root {
+        RootType::Other(n) if (USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS)).contains(&n) => traced.contains(&(SLOT_RTAS + (n - USER_RTAS) as u8)),
+        _ => true,
+    });
+    host.slot_views = entries.into_iter().collect();
+    Ok(host)
+}
+
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
 pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()

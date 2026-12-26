@@ -265,6 +265,13 @@ fn version_choice(explicit: Option<&str>, rdna2: bool) -> Option<String> {
     }
 }
 
+/// The place in `offered` (names of versions) of the one to ask for, by the same rules; `None`: the runtime's own pick. For a renderer that calls
+/// the runtime itself.
+pub fn version_picked(offered: &[String], rdna2: bool) -> Option<usize> {
+    let asked = version_choice(std::env::var(PIN_SWITCH).ok().as_deref(), rdna2)?;
+    offered.iter().position(|name| names_version(name, &asked))
+}
+
 /// The provider pinned by `LARP_FSR_VERSION` or the RDNA 2 default, if the
 /// runtime offers it on this device: (id, name). Asked once.
 fn pinned_version() -> Option<(u64, String)> {

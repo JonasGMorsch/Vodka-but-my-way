@@ -408,12 +408,13 @@ pub fn run(
             launch.device_ready()?;
         }
         crate::translate::activate_startup_journal(temp.with_file_name("crashes.log"))?;
-        apply_denoiser_patches(&hash, image.base(), rr_at_start);
-        apply_level_patches(&hash, image.base());
         crate::hooks::view_pool_free(&hash, image.base());
-        crate::hooks::reflection_tiles(&hash, image.base());
-        crate::hooks::stream_band_choice(&hash, image.base());
     }
+    // (Changes of the title itself, whoever draws.)
+    apply_denoiser_patches(&hash, image.base(), rr_at_start);
+    apply_level_patches(&hash, image.base());
+    crate::hooks::reflection_tiles(&hash, image.base());
+    crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     if !direct && larp_game::identify(&hash).is_some() {
         // SAFETY: the retail image for this hash, before any title thread starts.

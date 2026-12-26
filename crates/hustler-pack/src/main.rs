@@ -24,7 +24,6 @@ use hustler_pc::render::{joined, rootsig, translated};
 use larp_shader::emit::{self, HostShader};
 
 mod over;
-mod written;
 
 /// The stages by their number in a pack, and the two forms.
 const STAGES: [Stage; 5] = [Stage::Quad, Stage::Vertex, Stage::Pixel, Stage::Compute, Stage::Mesh];
@@ -174,7 +173,28 @@ fn run() -> Result<(), String> {
     let base = option("--over").map(std::path::PathBuf::from);
     let wave = option("--wave").and_then(|n| n.parse().ok());
     let apart = option("--apart").map(std::path::PathBuf::from);
-    let by_hand = option("--written").map_or_else(|| Ok(BTreeMap::new()), |folder| written::read(Path::new(&folder)))?;
+    // Programs written by hand in the place of the game's (V7's `shaders/replace`, compiled): with their files beside them, as that layer reads them.
+    let by_hand = option("--written");
+    if let Some(folder) = &by_hand {
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::set_var("LARP_SHADER_REPLACE", folder) };
+        larp_gpu::shader_replace::open()?;
+    }
+    let replaced = |code: &[u8], hash: u64, stage: Stage, without: emit::Strips| {
+        // (Draws with the quad mask keep the translation's own form, as there.)
+        let name = [(Stage::Vertex, "vertex"), (Stage::Pixel, "pixel"), (Stage::Compute, "compute"), (Stage::Mesh, "mesh")].iter().find(|s| s.0 == stage)?.1;
+        let hash = format!("{hash:016x}");
+        if by_hand.is_none() || !larp_gpu::shader_replace::has(&hash, name) {
+            return None;
+        }
+        let translated = emit::with_postfx_strips(without, || emit::with_promote_cbvs_disabled(|| emit::translate(code))).map_err(|e| format!("not translated: {e}"));
+        larp_gpu::shader_replace::for_pack(code, &hash, name, translated, without)
+    };
+    // `--without depth_of_field,vignette,dark_edges,heat_haze`: the screen effects the player's settings leave out, as V7's own translations do.
+    let without = option("--without").unwrap_or_default();
+    let left_out = |name: &str| without.split(',').any(|w| w.trim() == name);
+    let without = emit::Strips { vignette: left_out("vignette"), gradient: left_out("dark_edges"), dof: left_out("depth_of_field"), heat_haze: left_out("heat_haze") };
+    let kept_away = std::env::var("MAKE_PACK_NOT_WRITTEN").unwrap_or_default();
     let choice = match option("--choice") {
         Some(list) => over::Choice::parse(&std::fs::read_to_string(&list).map_err(|e| format!("{list}: {e}"))?, &card)?,
         None if base.is_some() => return Err("--over needs --choice <list>".to_owned()),
@@ -233,13 +253,27 @@ fn run() -> Result<(), String> {
     let as_listed = |hash: u64, stage: Stage, make: &dyn Fn() -> Result<Made, String>| {
         emit::with_exact_products(choice.exact(hash, number(stage)), make)
     };
+    let stripped = AtomicUsize::new(0);
+    let written: Mutex<BTreeSet<(u64, Stage)>> = Mutex::default();
     let results = each(&wanted, threads, "programs", |&(hash, stage)| {
         let code = of(hash)?;
-        if let Some(by_hand) = by_hand.get(&(hash, stage)) {
-            return written::made(code, by_hand);
+        let without = if without == emit::Strips::default() { without } else { emit::postfx_strips_for(code, without) };
+        if without != emit::Strips::default() {
+            stripped.fetch_add(1, Relaxed);
+        }
+        if !kept_away.contains(&format!("{hash:016x}"))
+            && let Some(host) = replaced(code, hash, stage, without)
+        {
+            match host.and_then(|host| made(Ok(host))) {
+                Ok(made) => {
+                    written.lock().unwrap().insert((hash, stage));
+                    return Ok(made);
+                }
+                Err(why) => println!("written by hand, not taken: {hash:016x} {stage:?}: {why}"),
+            }
         }
         let translate = || if stage == Stage::Quad { emit::translate_quad_masked(code) } else { emit::translate(code) };
-        as_listed(hash, stage, &|| made(translate()))
+        emit::with_postfx_strips(without, || as_listed(hash, stage, &|| made(translate())))
     });
     let (mut all, mut failed): (BTreeMap<Key, Made>, Vec<(String, String)>) = Default::default();
     for (&(hash, stage), made) in wanted.iter().zip(results) {
@@ -249,10 +283,8 @@ fn run() -> Result<(), String> {
         }
     }
     tell("programs", &failed);
-    for &(hash, stage) in by_hand.keys() {
-        let views = all.get(&(hash, number(stage), USUAL)).and_then(|m| m.bindings.as_ref()).map(|b| (&b.words, (b.system, &b.root_cbvs, &b.root_srvs, &b.root_uavs, b.static_samplers.len()), (&b.cbvs, &b.raw_srvs, &b.srvs, &b.uavs), &b.slot_entries));
-        println!("written by hand: {hash:016x} {stage:?}, words and views by number {views:?}");
-    }
+    let written = written.into_inner().unwrap();
+    println!("written by hand: {} programs; without screen effects: {}", written.len(), stripped.into_inner());
 
     if let Some(folder) = &apart {
         let write = |(&(hash, stage, _), m): (&Key, &Made)| {
@@ -270,6 +302,9 @@ fn run() -> Result<(), String> {
         .filter_map(|p| Some((p.iter().find(|p| p.0 == MESH)?.1, p.iter().find(|p| p.0 == PIXEL)?.1)))
         .collect();
     let pairs: Vec<(u64, u64)> = pairs.into_iter().filter(|&(mesh, _)| all.contains_key(&(mesh, number(Stage::Mesh), USUAL))).collect();
+    // (A joined program has what it reads beside its usual form: one written by hand reads other things.)
+    let by_hand = |&&(mesh, pixel): &&(u64, u64)| written.contains(&(mesh, Stage::Mesh)) || written.contains(&(pixel, Stage::Pixel));
+    println!("joined pairs with a program written by hand: {}", pairs.iter().filter(by_hand).count());
     let results = each(&pairs, threads, "pairs", |&(mesh, pixel)| {
         let (m, p) = (of(mesh)?, of(pixel)?);
         let usual = &all[&(mesh, number(Stage::Mesh), USUAL)];

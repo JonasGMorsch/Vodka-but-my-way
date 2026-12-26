@@ -232,6 +232,16 @@ pub(super) struct Library {
     query: unsafe extern "C" fn(*mut Handle, *mut Header) -> u32,
     dispatch: unsafe extern "C" fn(*mut Handle, *const Header) -> u32,
     configure: unsafe extern "C" fn(*mut Handle, *const Header) -> u32,
+    /// The upscaler to make of those it has, by its number (0: as it likes).
+    pick: u64,
+}
+
+/// Has the library make one version: the first thing behind the device.
+const OVERRIDE_VERSION: u64 = 5;
+#[repr(C)]
+struct OfVersion {
+    header: Header,
+    id: u64,
 }
 
 /// # Safety
@@ -262,8 +272,9 @@ impl Library {
             unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }.ok_or_else(|| format!("{} has no {}", file.display(), name.to_string_lossy()))
         };
         // SAFETY: the library's functions, as its headers declare them.
-        let library = unsafe {
+        let mut library = unsafe {
             Library {
+                pick: 0,
                 create: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*mut Handle, *mut Header, *const c_void) -> u32>(function(c"ffxCreateContext")?),
                 destroy: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*mut Handle, *const c_void) -> u32>(function(c"ffxDestroyContext")?),
                 query: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*mut Handle, *mut Header) -> u32>(function(c"ffxQuery")?),
@@ -271,16 +282,21 @@ impl Library {
                 configure: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*mut Handle, *const Header) -> u32>(function(c"ffxConfigure")?),
             }
         };
-        let versions = library.versions(device, CREATE);
+        let (ids, versions): (Vec<u64>, Vec<String>) = library.versions(device, CREATE).into_iter().unzip();
+        // (On RX 6000 cards 3.1 takes 0.94 ms where 4.1 takes 2.24, by V7's measurement on an RX 6800.)
+        if let Some(i) = super::FSR_VERSION.get().and_then(|pick| pick(&versions, { let ids = super::rays::ids(device); ids[0] == 0x1002 && larp_shader::emit::rdna2_device(ids[1]) })) {
+            library.pick = ids[i];
+            tracing::info!("FSR: {} is made, not the library's own pick (LARP_FSR_VERSION)", versions[i]);
+        }
         if versions.is_empty() { Err(format!("{} has no upscaler for this card", file.display())) } else { Ok((library, versions)) }
     }
 
     /// The versions of frame generation it has for this card. None: its file is not there, or knows nothing of the card.
     pub(super) fn generators(&self, device: &ID3D12Device) -> Vec<String> {
-        self.versions(device, CREATE_BETWEEN)
+        self.versions(device, CREATE_BETWEEN).into_iter().map(|(_, name)| name).collect()
     }
 
-    fn versions(&self, device: &ID3D12Device, of: u64) -> Vec<String> {
+    fn versions(&self, device: &ID3D12Device, of: u64) -> Vec<(u64, String)> {
         let mut count = 0;
         let (ids, names) = (std::ptr::null_mut(), std::ptr::null_mut());
         let mut ask = Versions { header: Header::of(GET_VERSIONS), of, device: device.as_raw(), count: &raw mut count, ids, names };
@@ -294,7 +310,7 @@ impl Library {
             if (self.query)(std::ptr::null_mut(), &raw mut ask.header) != DONE {
                 return Vec::new();
             }
-            names.into_iter().take(count as usize).map(|name| text(name)).collect()
+            ids.into_iter().zip(names).take(count as usize).map(|(id, name)| (id, text(name))).collect()
         }
     }
 }
@@ -357,6 +373,10 @@ impl Upscaler {
                 break;
             }
             next = header.next;
+        }
+        let mut picked = OfVersion { header: Header { kind: OVERRIDE_VERSION, next: backend.header.next }, id: library.pick };
+        if library.pick != 0 {
+            backend.header.next = &raw mut picked.header;
         }
         create.header = Header { kind: CREATE, next: &raw mut backend.header };
         create.message = Some(says);

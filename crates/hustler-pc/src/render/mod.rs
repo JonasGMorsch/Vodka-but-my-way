@@ -116,6 +116,15 @@ pub fn contact_sheet(path: &std::path::Path) {
 }
 
 /// The function that stands for one of the console's library for its upscaler, if there is FSR.
+/// Marks of memory ([`cached::Marks`], [`crate::system::Game::marks`]).
+pub(crate) static MARKS: std::sync::OnceLock<cached::Marks> = std::sync::OnceLock::new();
+/// Which of AMD's upscalers is made. (Set before [`install`]: that makes the first.)
+pub(crate) static FSR_VERSION: std::sync::OnceLock<fn(&[String], bool) -> Option<usize>> = std::sync::OnceLock::new();
+/// [`crate::system::Game::around_turn`].
+pub(crate) static AROUND_TURN: std::sync::OnceLock<fn(&mut dyn FnMut())> = std::sync::OnceLock::new();
+/// [`crate::system::Game::texture_bias`].
+pub(crate) static TEXTURE_BIAS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+
 /// Who makes Intel's frame generation work on a compute queue ([`crate::system::Game::intel_computes`]).
 pub(crate) static INTEL_COMPUTES: std::sync::OnceLock<fn(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool> = std::sync::OnceLock::new();
 

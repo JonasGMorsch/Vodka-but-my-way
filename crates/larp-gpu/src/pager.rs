@@ -2641,15 +2641,26 @@ pub fn try_read(from: usize, to: &mut [u8]) -> bool {
     from >= 1 << 16 && crate::safecopy::read(from as *const u8, to.as_mut_ptr(), to.len())
 }
 
+/// Bytes in use and all there may be, of the title's streamed memory and of the card's, from a renderer that keeps both itself.
+static ROOM: OnceLock<fn() -> Option<[[u64; 2]; 2]>> = OnceLock::new();
+pub fn room_from(of: fn() -> Option<[[u64; 2]; 2]>) {
+    let _ = ROOM.set(of);
+}
+
 /// How much room there is for keeping what the title no longer uses: 1 with
 /// the pool (of the title's own budget) under 60% and the card under 80%, 0
 /// from 85% and 92% on, or while the PC is short of memory.
 pub fn spare() -> f64 {
+    let left = |used: u64, of: u64, from: f64, to: f64| ((to - used as f64 / of.max(1) as f64) / (to - from)).clamp(0.0, 1.0);
+    if let Some(of) = ROOM.get() {
+        // The direct renderer keeps the title's streamed memory and the card's.
+        let Some([[used, budget], [card, most]]) = of().filter(|_| !crate::heaps::low_ram()) else { return 0.0 };
+        return left(used, budget, 0.60, 0.85).min(left(card, most, 0.80, 0.92));
+    }
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA.arena().1 == 0 || crate::heaps::low_ram() {
         return 0.0;
     }
-    let left = |used: u64, of: u64, from: f64, to: f64| ((to - used as f64 / of.max(1) as f64) / (to - from)).clamp(0.0, 1.0);
     let card = crate::cardmem::figures().map_or(1.0, |f| left(f.used, f.budget, 0.80, 0.92));
     left(title_use().0, base, 0.60, 0.85).min(card)
 }

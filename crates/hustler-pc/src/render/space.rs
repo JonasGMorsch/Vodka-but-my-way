@@ -672,6 +672,27 @@ impl Space {
         }
     }
 
+    /// The card may write to bytes at a title address, from work that is recorded now or later ([`Cached::card_writes`]).
+    #[inline]
+    pub(crate) fn card_writes(&self, address: u64, len: u64) {
+        if let Some(b) = self.arena.get()
+            && address.wrapping_sub(b.address) < b.len
+            && let Some(c) = &b.cached
+        {
+            c.card_writes((address - b.address) as usize + b.cpu as usize, len as usize);
+        }
+    }
+
+    /// The same for bytes from an address of the card's on, as far as a program may go (its length is not known: 64 KiB are taken for it).
+    pub(crate) fn card_writes_at(&self, va: u64) {
+        if let Some(b) = self.arena.get()
+            && let off = va.wrapping_sub(self.va(b.address))
+            && off < b.len
+        {
+            self.card_writes(b.address + off, 64 << 10);
+        }
+    }
+
     /// The part of the frames' data the processor reads too.
     pub(crate) fn cached(&self) -> Option<&Cached> {
         self.arena.get()?.cached.as_ref()

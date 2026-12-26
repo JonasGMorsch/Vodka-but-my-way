@@ -63,6 +63,10 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
         unpacked: (bytes > 0.0).then_some((unpacked, bytes as u64)),
         lent,
         stream_budget,
+        marks: larp_gpu::marks_known(),
+        fsr_version: larp_gpu::fsr::version_picked,
+        around_turn: |turn| crate::title_opt::small_cuts::frame_heaps_flip(turn),
+        texture_bias: larp_gpu::upscaler_bias_less(),
         intel_computes: larp_gpu::xefg::lists_for_compute,
         panels: larp_gpu::overlay::direct::over,
         messages: larp_gpu::window_input,
@@ -78,6 +82,7 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
         let (shown, busy, memory, sizes, waiting) = direct::figures();
         larp_gpu::overlay::direct::Figures { shown, maker: if wishes().by_intel { "XeSS" } else { "FSR" }, busy, memory, sizes, waiting }
     });
+    larp_gpu::pager::room_from(direct::room_left);
     direct::card().map_err(Error::msg)?;
     // SAFETY: the image is of the build `hash` names, mapped for good, and none of its code runs yet.
     unsafe { direct::install(hash, image.base(), image.info(), &places, told, game) }.map_err(Error::msg)

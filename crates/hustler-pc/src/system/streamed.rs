@@ -555,6 +555,13 @@ fn lowered(share: u64, target: u64, pool: u64) -> u64 {
     ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1)
 }
 
+/// The bytes in use and the engine's budget. (Its own figures, read as they stand.)
+pub(crate) fn in_use() -> Option<[u64; 2]> {
+    POOL.get()?;
+    // SAFETY: variables of the engine's, eight bytes each, set when there is a pool.
+    Some([place::USED, place::BUDGET].map(|rva| unsafe { AtomicU64::from_ptr((super::base() + rva) as *mut u64) }.load(Relaxed)))
+}
+
 /// Sets the pool up, after the engine has set its budgets.
 extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
     let word = |rva: usize| (super::base() + rva) as *mut u64;

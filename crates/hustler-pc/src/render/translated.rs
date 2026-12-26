@@ -65,8 +65,9 @@ fn structures(s: &HostShader) -> Result<Vec<[u32; 4]>, String> {
         if word.dword % 8 != 0 {
             return Err(format!("structure {k} at word {} of a table", word.dword));
         }
-        // (The last one: whether it looks up the triangles it hits. The translated ones read the console's copy of them.)
-        rows.push([u32::from(register), u32::from(word.slot), word.dword / 8, 0]);
+        // (The last one: whether it looks up the triangles it hits, as some written by hand do: then it names where they are, `u<register>`. The
+        // translated ones read the console's copy of them.)
+        rows.push([u32::from(register), u32::from(word.slot), word.dword / 8, s.root_uavs.contains(&register).into()]);
     }
     Ok(rows)
 }

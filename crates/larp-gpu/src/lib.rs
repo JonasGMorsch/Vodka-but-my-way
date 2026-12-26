@@ -133,6 +133,11 @@ pub mod rootsize;
 mod renderopt;
 mod rt;
 mod sampler;
+pub use sampler::upscaler_bias_less;
+/// The maker of marks ([`safecopy::marks_known`]), if this processor has one.
+pub fn marks_known() -> Option<fn(*const u8, &mut [u64]) -> bool> {
+    safecopy::marks_supported().then_some(safecopy::marks_known as _)
+}
 pub use sampler::{
     ask_aniso16, ask_manual_mip_bias, ask_texture_sharpness, parse_texture_sharpness, sampler_options,
     upscaler_bias_is_whole, with_asked_samplers,

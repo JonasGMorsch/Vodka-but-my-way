@@ -10,6 +10,7 @@ pub(crate) mod pieces;
 mod reads;
 mod store;
 mod streamed;
+pub(crate) use streamed::in_use;
 mod streams;
 pub(crate) mod window;
 
@@ -40,6 +41,14 @@ pub struct Game<'a> {
     pub lent: Option<PathBuf>,
     /// How many bytes of the world the game should aim to have in memory; nothing: as many as it wants to.
     pub stream_budget: Option<u64>,
+    /// Marks of 64 bits for each 256 bytes from an address on, none of them 0; none: this processor makes none.
+    pub marks: Option<fn(*const u8, &mut [u64]) -> bool>,
+    /// Which of AMD's upscalers to make, by their names, on an RX 6000 card or another; none: the library's own pick.
+    pub fsr_version: fn(&[String], bool) -> Option<usize>,
+    /// Around the turn of the frame heaps: V7's threads give out pieces of blocks of their own, which end there.
+    pub around_turn: fn(&mut dyn FnMut()),
+    /// How much of its upscaler's bias the game's textures get: all of it less so many levels, or none ([`crate::render`], `samplers.rs`).
+    pub texture_bias: Option<f32>,
     /// Has Intel's frame generation make its lists for a compute queue, and says whether it does.
     pub intel_computes: fn(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool,
     /// What lies over a picture of this size: the performance panel, the menu, notices.
@@ -95,6 +104,11 @@ pub(crate) fn roomy(folder: &Path) -> bool {
 /// The program of [`crate::title::BUILD`], which `info` describes, is mapped at `base`; its imports are bound and nothing of it runs yet.
 pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game<'_>) -> Result<(), String> {
     BASE.store(base, Relaxed);
+    let _ = crate::render::AROUND_TURN.set(game.around_turn);
+    if let Some(marks) = game.marks {
+        let _ = crate::render::MARKS.set(marks);
+    }
+    let _ = crate::render::TEXTURE_BIAS.set(game.texture_bias);
     let _ = crate::panels::OVER.set(game.panels);
     let _ = crate::render::INTEL_COMPUTES.set(game.intel_computes);
     let asked = streamed::Asked { target: game.stream_budget, awaited: reads::into };

@@ -670,7 +670,11 @@ extern "system" fn heaps_turn() {
     unsafe {
         s.stock.heaps();
         s.turns.turning();
-        std::mem::transmute::<usize, extern "system" fn()>(s.base + place::HEAPS_TURN)();
+        let turn = std::mem::transmute::<usize, extern "system" fn()>(s.base + place::HEAPS_TURN);
+        match super::AROUND_TURN.get() {
+            Some(around) => around(&mut || turn()),
+            None => turn(),
+        }
     }
     // SAFETY: as above.
     listening("the data of a frame", |s| unsafe { s.turns.turned(s) });

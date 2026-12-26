@@ -24,6 +24,11 @@ pub fn figures() -> (Option<f32>, Option<f32>, Option<[u64; 2]>, Option<[u32; 4]
     (r::screen::rate(), r::card_busy(), r::card_memory_used(), r::upscaling(), r::pipelines_waiting())
 }
 
+/// Bytes in use and all there may be: of the engine's streamed memory, of the card's.
+pub fn room_left() -> Option<[[u64; 2]; 2]> {
+    Some([crate::system::in_use()?, crate::render::card_memory_used()?])
+}
+
 /// Where the finished programs are (`LARP_PC_RENDER_PACK`), and what is kept of pipelines.
 pub fn places(pipelines: PathBuf) -> Result<Places, String> {
     let programs = std::env::var_os("LARP_PC_RENDER_PACK").map(PathBuf::from).ok_or("direct: LARP_PC_RENDER_PACK names no pack of programs")?;
@@ -60,6 +65,7 @@ pub unsafe fn install(hash: &str, base: usize, info: &larp_pe::ImageInfo, places
         return Err("direct: it is known for one build of the game, and this is another".into());
     }
     crate::settings::told(told);
+    let _ = crate::render::FSR_VERSION.set(game.fsr_version);
     // SAFETY: by contract.
     unsafe {
         crate::scale::install(base)?;

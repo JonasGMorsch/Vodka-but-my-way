@@ -334,6 +334,7 @@ impl Recorder {
         let r = self.shared();
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
         self.reach("a copy", to, len);
+        r.space.card_writes(to, len);
         self.reach("a copy", from, len);
         let list = self.list();
         self.tracker.emit(&list);
@@ -506,6 +507,7 @@ impl Recorder {
             let (m, mut at) = r.uploads.take(len, 16)?;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
+            r.space.card_writes(address, len);
             let list = self.list();
             self.tracker.emit(&list);
             while len != 0 {

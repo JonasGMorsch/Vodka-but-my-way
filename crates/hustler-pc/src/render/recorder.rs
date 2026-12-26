@@ -1694,6 +1694,9 @@ impl Recorder {
             return;
         }
         *was = value;
+        if matches!(kind, Kind::Unordered) {
+            self.r.space.card_writes_at(value);
+        }
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         // SAFETY: a parameter of the root signature in place, of this kind (the plan is made with it), and a value for it.
         unsafe {

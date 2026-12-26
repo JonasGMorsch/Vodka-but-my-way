@@ -1269,6 +1269,9 @@ impl Views {
         match decode::buffer(words, unordered, memory) {
             Ok(v) => {
                 self.stands(slot, v.address, v.own_bytes(), says, last);
+                if unordered {
+                    self.space.card_writes(v.address, v.own_bytes());
+                }
                 self.buffer(slot, &v);
             }
             Err(why) => {

@@ -62,7 +62,11 @@ fn finer() -> (u32, bool) {
 fn second_bias() -> Option<f32> {
     static SAID: OnceLock<Option<f32>> = OnceLock::new();
     *SAID.get_or_init(|| {
-        let said = second_said(std::env::var("LARP_TEXTURE_BIAS").ok().as_deref());
+        // (V7's setting, "Texture sharpness", unless the variable says otherwise.)
+        let said = match std::env::var("LARP_TEXTURE_BIAS") {
+            Ok(said) => second_said(Some(&said)),
+            Err(_) => super::TEXTURE_BIAS.get().copied().flatten(),
+        };
         if let Some(less) = said {
             tracing::info!("textures: as fine as the engine asks for its upscaler, less {less} levels");
         }
