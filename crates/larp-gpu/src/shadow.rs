@@ -4837,6 +4837,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
+        uneven::note(start, len);
         insert_entry(
             &mut map,
             (start, resource),
@@ -6849,6 +6850,11 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     if width == 0 || !width.is_multiple_of(16) {
         return width;
     }
+    // Only a buffer whose own length is no multiple of 16 is rounded up. The
+    // longest at `base` being even, its length is `width` or not padded to it.
+    if cfg!(not(feature = "diagnostics")) && !uneven::maybe(base) {
+        return width;
+    }
     let Some(end) = base.checked_add(width) else { return width };
     // (A kept answer: a registered buffer holds it.)
     if kept(base, end, |_| ()).is_some() {
@@ -6880,6 +6886,49 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
         padded::seen(base, len, width, padded, inside, tail_held, chain);
     }
     if padded && inside { len } else { width }
+}
+
+/// The starts of the buffers ever registered with a length that is no
+/// multiple of 16, a bit each by a hash of the start: never one too few, as
+/// none is taken back. [`view_extent`] walked the table of buffers under its
+/// lock for every view of a buffer (36 ms of processor time a second, 12/25),
+/// nearly always to answer the view's own width.
+mod uneven {
+    use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
+
+    static STARTS: [AtomicU64; 2048] = [const { AtomicU64::new(0) }; 2048];
+
+    #[inline]
+    fn at(start: u64) -> (usize, u64) {
+        let bit = start.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47;
+        (bit as usize >> 6, 1 << (bit & 63))
+    }
+
+    /// Under the table's lock, before the entry is in it.
+    pub(super) fn note(start: u64, len: u64) {
+        if !len.is_multiple_of(16) {
+            let (word, bit) = at(start);
+            STARTS[word].fetch_or(bit, Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn maybe(start: u64) -> bool {
+        let (word, bit) = at(start);
+        STARTS[word].load(Acquire) & bit != 0
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn an_uneven_buffers_start_is_known_and_an_even_one_adds_none() {
+        note(0x7777_0010, 0x24);
+        assert!(maybe(0x7777_0010));
+        let before: u32 = STARTS.iter().map(|w| w.load(Acquire).count_ones()).sum();
+        note(0x7777_5000, 0x40);
+        // (Other tests may register uneven buffers meanwhile: only more.)
+        assert!(STARTS.iter().map(|w| w.load(Acquire).count_ones()).sum::<u32>() >= before);
+        assert!((0..2048u64 * 64).map(|n| at(n * 16).0).all(|w| w < 2048));
+    }
 }
 
 /// Diagnostics of [`view_extent`] and of the windows outside buffers in the

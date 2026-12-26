@@ -336,8 +336,8 @@ impl OwnedFast {
 
 // In a disjoint table the last range starting before the query end
 // answers both containment and overlap. It stays the predecessor for
-// any end in (start, max(range_end, queried_end)], including the gap
-// already searched above it. No table references escape the read lock.
+// any end in (start, start of the next range], the whole gap above it
+// included. No table references escape the read lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Predecessor {
     seq: u64,
@@ -348,7 +348,9 @@ struct Predecessor {
 }
 
 thread_local! {
-    static LAST_OWNED: std::cell::Cell<Option<Predecessor>> = const { std::cell::Cell::new(None) };
+    /// By 64 MiB of the end asked for: constants, tables and buffers asked for
+    /// in turn lie far apart.
+    static LAST_OWNED: [std::cell::Cell<Option<Predecessor>>; 8] = const { [const { std::cell::Cell::new(None) }; 8] };
 }
 
 struct OwnedIndex {
@@ -377,7 +379,7 @@ impl OwnedIndex {
         // Only the process-wide table shares this TLS slot. Independent
         // indexes can have the same generation, even at a reused address.
         if std::ptr::eq(self, &OWNED) {
-            LAST_OWNED.with(|last| self.predecessor_with(seq, end, last))
+            LAST_OWNED.with(|last| self.predecessor_with(seq, end, &last[(end >> 26) & 7]))
         } else {
             self.predecessor_with(seq, end, &std::cell::Cell::new(None))
         }
@@ -397,7 +399,8 @@ impl OwnedIndex {
             return None;
         }
         let (&start, &(range_end, owner)) = table.map.range(..end).next_back()?;
-        let p = Predecessor { seq, start, end: range_end, through: end.max(range_end), owner };
+        let next = table.map.range(end..).next().map_or(usize::MAX, |(&next, _)| next);
+        let p = Predecessor { seq, start, end: range_end, through: next, owner };
         last.set(Some(p));
         Some(p)
     }
@@ -2303,9 +2306,9 @@ mod tests {
             idx.fast.publish(&table);
         }
         let first = query(35).unwrap();
-        assert_eq!((first.start, first.end, first.through), (10, 20, 35));
-        // A fresh lookup at 11 would only prove the interval through 20.
-        for end in [11, 20, 21, 35] {
+        assert_eq!((first.start, first.end, first.through), (10, 20, 40));
+        // One search answers the whole gap up to the next range.
+        for end in [11, 20, 21, 35, 36, 40] {
             assert_eq!(query(end), Some(first));
         }
         std::thread::scope(|scope| {

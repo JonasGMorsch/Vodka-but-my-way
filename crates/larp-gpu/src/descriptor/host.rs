@@ -2490,7 +2490,7 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer. Returns false on refusal.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
-        self.raw_at_fast(index, buffer, offset, len, true, true)
+        self.raw_at_fast(index, buffer, offset, len, true, true, None)
     }
 
     /// For a freshly allocated dynamic view slot. A direct write leaves the
@@ -2507,6 +2507,7 @@ impl HostHeap {
         len: u64,
         write_shadow: bool,
         keep_in_slot: bool,
+        own: Option<&mut crate::ownviews::OwnViews>,
     ) -> bool {
         let Some(host) = host() else { return false };
         debug_assert!(!self.sampler && index.wrapping_sub(self.dynamic_base) < self.dynamic);
@@ -2529,7 +2530,12 @@ impl HostHeap {
         let made = write_raw_srv(
             self.cpu(index),
             self.shadow.as_ref().filter(|_| write_shadow).map(|s| s.at(index)),
-            |at| crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
+            |at| match own {
+                Some(own) if elements <= u32::MAX / 4 => {
+                    own.raw(&host.device, buffer, offset & !3, elements * 4, &desc, at)
+                }
+                _ => crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
+            },
             publish_view_descriptor,
             || self.null_raw_at(index),
         );
@@ -6563,8 +6569,8 @@ mod tests {
             assert_eq!(marked, kept.is_some());
             kept.as_ref().is_some_and(|k| k.matches(buffer, None))
         };
-        host.raw_at_fast(first, buffer, 0, 16, false, false);
-        host.raw_at_fast(first + 1, buffer, 16, 16, true, false);
+        host.raw_at_fast(first, buffer, 0, 16, false, false, None);
+        host.raw_at_fast(first + 1, buffer, 16, 16, true, false, None);
         assert!(host.raw_at(first + 2, buffer, 32, 16));
         assert!(!held(first) && !held(first + 1) && held(first + 2));
         host.copy_bundle(first + 3, &[first + 1, first + 2]);

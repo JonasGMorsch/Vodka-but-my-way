@@ -27,6 +27,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod ownviews;
 mod cullfirst;
 pub mod nvprofile;
 mod pix;

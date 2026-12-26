@@ -469,14 +469,13 @@ impl RawSlot {
     }
 }
 
-/// `LARP_VIEW_CACHE_HOST_KEY` (default on; `0`, `off` or `false` turns it
-/// off): a host list finds the slots it made by what they show
+/// `LARP_VIEW_CACHE_HOST_KEY=1` (off by default, [`kept_cache`]): a host list finds the slots it made by what they show
 /// ([`HostViewKey`]), not by the title's epochs. Off, a raw view of constants
 /// alone is found again, and only until the next write, copy or barrier
 /// (`State::table_const_raw_srv`), as before.
 fn host_view_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| opt_flag("LARP_VIEW_CACHE_HOST_KEY"))
+    *ON.get_or_init(|| kept_cache("LARP_VIEW_CACHE_HOST_KEY"))
 }
 
 static PROMOTED_SRV_STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
@@ -1012,6 +1011,10 @@ pub(crate) struct State {
     cbv_cache_key: (u64, u64, u64),
     cbv_epoch: u64,
     cbv_gpu_cache: crate::host::FastMap<(u64, u32), CachedCbv>,
+    /// A bit for every range put in `cbv_gpu_cache` since it was last empty
+    /// ([`State::cbv_mark`]): most ranges of the fed heap never were, and are
+    /// taken out of it at every bind.
+    cbv_marks: [u64; 8],
     /// Raw slots always expire on an indirect epoch change.
     const_raw_srv: crate::host::FastMap<(usize, u64, u32), u32>,
     /// Heap, resource, byte offset, raw length and whether a CPU shadow was written.
@@ -1069,6 +1072,10 @@ pub(crate) struct State {
     /// (`promoted_srvs`, `promoted_table_srvs`, `promoted_bundle`, `promoted_cbvs`),
     /// invalidated in O(1) on any epoch, write, texture-readiness, heap, or reset change.
     promoted_stage_cache: PromotedStageCache,
+    /// The table list being built may leave the entries its stage does not
+    /// name for a later stage that does ([`Own::Deferred`]): 19% of the
+    /// entries of a fast drive are read by no stage of their pipeline.
+    defer_unread: bool,
     /// Highest heap pass stamp this list part must observe before close.
     pub(crate) heap_pass_owed: u64,
     /// View heap handle captured when this list part owed a heap pass.
@@ -1114,6 +1121,8 @@ mod bind_cut {
 struct DrawFlags {
     carry_stream_isolate: bool,
     transient_keep_on_stream: bool,
+    /// `LARP_DEFER_UNREAD` (default on): see [`State::defer_unread`].
+    defer_unread: bool,
     #[cfg(target_arch = "x86_64")]
     stand_prefetch: bool,
     promoted_stage_cache: bool,
@@ -1132,6 +1141,7 @@ impl Default for DrawFlags {
     fn default() -> Self {
         static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static KEEP_ON_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static UNREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         #[cfg(target_arch = "x86_64")]
         static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1141,6 +1151,9 @@ impl Default for DrawFlags {
             carry_stream_isolate: *ISOLATE.get_or_init(|| opt_flag("LARP_CARRY_STREAM_ISOLATE")),
             transient_keep_on_stream: *KEEP_ON_STREAM.get_or_init(|| {
                 crate::perf_flags::env_default_on("LARP_TRANSIENT_KEEP_ON_STREAM", "retain transient tables across streaming")
+            }),
+            defer_unread: *UNREAD.get_or_init(|| {
+                crate::perf_flags::env_default_on("LARP_DEFER_UNREAD", "leave table entries the stage does not read for a stage that does")
             }),
             #[cfg(target_arch = "x86_64")]
             stand_prefetch: *PREFETCH.get_or_init(|| {
@@ -2242,6 +2255,9 @@ fn promoted_take(got: crate::descriptor::stage::Got, steady_out: &mut bool) -> O
 struct HeldRawBufs {
     ids: [usize; 4],
     next: usize,
+    /// What the list's own views need to know of the buffers it holds:
+    /// kept no longer than those holds are known.
+    own: crate::ownviews::OwnViews,
 }
 
 impl HeldRawBufs {
@@ -3264,9 +3280,17 @@ impl PromotedStageCache {
     }
 }
 
+/// A cache off unless asked for, as it found too little on the fast drive to
+/// pay for its keeping (12/25, traces): the arguments of whole stages 398 of
+/// 10,451 a frame, some 110 ms of processor time a second; the views of a
+/// host list by what they show 122 of 3,900, some 35 ms. Tests cover it on.
+fn kept_cache(flag: &str) -> bool {
+    cfg!(any(test, feature = "diagnostics")) && opt_flag(flag) || std::env::var_os(flag).is_some() && opt_flag(flag)
+}
+
 fn promoted_stage_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| opt_flag("LARP_PROMOTED_STAGE_CACHE"))
+    *ON.get_or_init(|| kept_cache("LARP_PROMOTED_STAGE_CACHE"))
 }
 
 pub(crate) fn promoted_content_replay_enabled() -> bool {
@@ -6834,13 +6858,13 @@ fn heap_pass_ahead() -> bool {
 /// Passes caught up ahead of their owner, and their microseconds.
 pub(crate) static HEAP_AHEAD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// `LARP_HEAP_PASS_AHEAD=2`: the look-ups begin with the first list of the
+/// `LARP_HEAP_PASS_AHEAD=2` (the default; `0`: none ahead): the look-ups begin with the first list of the
 /// frame handed to a worker ([`heap_look_early`]), some milliseconds before a
 /// part needs the pass; who then runs it finds what changed since. Mode 1
 /// begins them when the pass is needed, so the parts waited for the helper.
 fn heap_look_early_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !cfg!(any(test, feature = "diagnostics")) && std::env::var("LARP_HEAP_PASS_AHEAD").is_ok_and(|v| v.trim() == "2"))
+    *ON.get_or_init(|| !cfg!(any(test, feature = "diagnostics")) && std::env::var("LARP_HEAP_PASS_AHEAD").map_or(true, |v| v.trim() == "2"))
 }
 
 /// The host heap of the last pass, by the address `HEAP_PICKS` keys it by.
@@ -7867,6 +7891,7 @@ impl State {
             heap_tables,
             dynamic,
             held,
+            defer_unread,
             held_raw_bufs,
             raw_list,
             live,
@@ -7909,6 +7934,7 @@ impl State {
             kept_unk,
             cbv_cache_key,
             cbv_epoch,
+            cbv_marks,
             cbv_gpu_cache,
             const_raw_srv,
             table_const_raw_srv,
@@ -8033,6 +8059,7 @@ impl State {
         *cbv_cache_key = Default::default();
         *cbv_epoch = 0;
         cbv_gpu_cache.clear();
+        *cbv_marks = [0; 8];
         const_raw_srv.clear();
         table_const_raw_srv.clear();
         *card_cbv_key = (0, 0, 0, 0, 0, 0);
@@ -8055,6 +8082,7 @@ impl State {
         *bundle_slots = SingleSlots::default();
         bundle_records.clear();
         promoted_stage_cache.invalidate();
+        *defer_unread = false;
         *heap_pass_owed = 0;
         *heap_pass_heap = 0;
         heap_use_notes.clear();
@@ -8155,6 +8183,7 @@ impl State {
             raw_list: _,
             live: _,
             seen: _,
+            defer_unread: _,
             staged_memo: _,
             transient_tables: _,
             root_uav_slots: _,
@@ -8193,6 +8222,7 @@ impl State {
             kept_unk: _,
             cbv_cache_key: _,
             cbv_epoch: _,
+            cbv_marks: _,
             cbv_gpu_cache: _,
             const_raw_srv: _,
             table_const_raw_srv: _,
@@ -12459,7 +12489,7 @@ impl State {
         self.held_raw_bufs.hold(id, || {
             self.held.push(HeldResource(KeptResource::new(buffer.clone(), direct_lease.cloned())));
         });
-        let made = host.raw_at_fast(slot, buffer, offset, len, write_shadow, false);
+        let made = host.raw_at_fast(slot, buffer, offset, len, write_shadow, false, Some(&mut self.held_raw_bufs.own));
         crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
         count_srv(site as usize);
         made
@@ -12710,8 +12740,26 @@ impl State {
         self.table_const_raw_srv.remove(&key);
     }
 
+    #[inline]
+    fn cbv_mark((address, size): (u64, u32)) -> (usize, u64) {
+        let hash = (address ^ u64::from(size).rotate_left(40)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55;
+        (hash as usize >> 6, 1 << (hash & 63))
+    }
+
+    /// Whether `cbv_gpu_cache` may have `range`: no means it has not.
+    #[inline]
+    fn cbv_maybe(&self, range: (u64, u32)) -> bool {
+        let (word, bit) = Self::cbv_mark(range);
+        self.cbv_marks[word] & bit != 0
+    }
+
     fn cache_cbv(&mut self, range: (u64, u32), gpu: u64, fill: Option<CbvFill>) {
         if gpu != 0 {
+            if self.cbv_gpu_cache.is_empty() {
+                self.cbv_marks = [0; 8];
+            }
+            let (word, bit) = Self::cbv_mark(range);
+            self.cbv_marks[word] |= bit;
             self.cbv_gpu_cache.insert(range, CachedCbv { gpu, epoch: self.cbv_epoch, fill });
         }
     }
@@ -12745,6 +12793,9 @@ impl State {
         allow_revalidate: bool,
         still_cpu: impl FnOnce() -> bool,
     ) -> Option<u64> {
+        if !self.cbv_maybe(range) {
+            return None;
+        }
         let cached = *self.cbv_gpu_cache.get(&range)?;
         if cached.epoch == self.cbv_epoch {
             return Some(cached.gpu);
@@ -12870,7 +12921,9 @@ impl State {
             hold_fed_once(&mut self.fed_held, list, shadow, address, len, Who::TableCbv);
             let gpu = shadow.gpu(address);
             if gpu.is_multiple_of(256) && shadow.room(address) >= len.next_multiple_of(256) {
-                self.cbv_gpu_cache.remove(&range);
+                if self.cbv_maybe(range) {
+                    self.cbv_gpu_cache.remove(&range);
+                }
                 return Ok(gpu);
             }
             // Frame heaps may already have been reused by submission. Only
@@ -14504,6 +14557,9 @@ impl State {
                 }
                 &selected[..]
             };
+            // A program that computes the place of an entry, or one of a
+            // replacement pack, may read more than it names.
+            self.defer_unread = self.flags.defer_unread && !table_plan.every_slot && !t.replaced;
             let reads = Reads {
                 named: &table_plan.named,
                 bits: &table_plan.named_bits,
@@ -15054,6 +15110,7 @@ impl State {
             #[cfg(target_arch = "x86_64")]
             let prefetch = self.flags.stand_prefetch && staged_here.is_some();
             let skip_carried = from_before && !streaming_changed && bind_cut::on(bind_cut::CARRIED);
+            let defer = self.defer_unread && halves.is_empty() && matches!(described, Described::Transient(_));
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
                 // (Not for what is carried from the list before, `carries`
@@ -15104,6 +15161,8 @@ impl State {
                     Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
+                // Read now for the first time: made as a new entry is.
+                let kept = kept.filter(|&(own, _)| own != Own::Deferred || !reads.has(k));
                 if from_before {
                     built.mark_found(k);
                 }
@@ -15115,6 +15174,11 @@ impl State {
                     Some(word) => {
                         built.bytes.push(k);
                         Entry { shift: 0, word, owed: false, lasts: Lasts::List, own: Own::Place }
+                    }
+                    // Nothing found, made or copied for it: the null slot,
+                    // owed to the first stage that names it (`work` below).
+                    None if defer && title.is_some() && kept.is_none() && !reads.has(k) => {
+                        Entry { shift: 0, word: host.title_null(), owed: true, lasts: Lasts::List, own: Own::Deferred }
                     }
                     None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, input.decoded)?,
                 };
@@ -17035,6 +17099,7 @@ impl State {
             if previous == Some(current) {
                 crate::tablefill::add(crate::tablefill::N::IndirectSameEpoch, 1);
             }
+            indirect_kinds::seen(exec_kind, max, counter.is_some(), clamped.is_some() || parts.is_some(), arguments, len);
             self.counted.last_indirect = Some(current);
         }
         if exec_kind == DISPATCH {
@@ -17151,6 +17216,50 @@ impl State {
             inc_drawn();
         }
         true
+    }
+}
+
+/// What the indirect executions are (`LARP_CARD_TIMES`): the driver takes
+/// some 2 us for each, against 0.75 for a draw told its counts.
+mod indirect_kinds {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// By kind (draw, indexed, dispatch, mesh), one record or more, counted
+    /// or not, and where the records lie: bytes only the title's own
+    /// processor writes (the fed heap but for the card's ranges in it),
+    /// bytes the card may have written, or bounded into scratch memory.
+    static SEEN: [AtomicU64; 48] = [const { AtomicU64::new(0) }; 48];
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn seen(kind: u32, max: u32, counted: bool, bounded: bool, at: u64, len: u64) {
+        let kind = match kind {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 3,
+        };
+        let place = if bounded {
+            2
+        } else if crate::heapfeed::holds(at, len) && !crate::heapfeed::touches_cards_own(at, len) {
+            0
+        } else {
+            1
+        };
+        SEEN[(kind * 4 + usize::from(max > 1) * 2 + usize::from(counted)) * 3 + place].fetch_add(1, Relaxed);
+        if (TOTAL.fetch_add(1, Relaxed) + 1).is_multiple_of(1 << 19) {
+            let mut text = String::new();
+            for (i, n) in SEEN.iter().enumerate() {
+                let n = n.swap(0, Relaxed);
+                if n >= 1 << 9 {
+                    let what = ["draw", "indexed", "dispatch", "mesh"][i / 12];
+                    let most = if i / 6 % 2 == 1 { "several" } else { "one" };
+                    let count = if i / 3 % 2 == 1 { ", counted" } else { "" };
+                    let place = ["title's bytes", "card's bytes", "bounded"][i % 3];
+                    text += &format!("{what} {most}{count}, {place}: {:.1}%; ", n as f64 * 100.0 / (1 << 19) as f64);
+                }
+            }
+            tracing::info!("indirect executions by kind, records and who wrote them (LARP_CARD_TIMES): {text}");
+        }
     }
 }
 
