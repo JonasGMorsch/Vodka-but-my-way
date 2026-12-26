@@ -229,6 +229,11 @@ pub fn drain_saves() {
     larp_gpu::windowplace::flush();
 }
 
+/// Ends the title in good order, for the direct renderer's window.
+pub fn end_for(why: &'static str) {
+    end_title(why, Box::new(|| {}));
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {

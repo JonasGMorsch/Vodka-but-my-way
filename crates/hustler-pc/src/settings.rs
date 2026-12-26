@@ -14,12 +14,20 @@ pub struct Told {
     /// Whether AMD's upscaler is the player's; none: they say nothing of it.
     pub amds_upscaler: fn() -> Option<bool>,
     pub sharpening: fn() -> Option<f32>,
+    /// A frame begins; whether the world is drawn.
+    pub frame: fn(bool),
 }
 
 static TOLD: OnceLock<Told> = OnceLock::new();
 
 pub(crate) fn told(by: Told) {
     let _ = TOLD.set(by);
+}
+
+pub(crate) fn frame_begins(world: bool) {
+    if let Some(t) = TOLD.get() {
+        (t.frame)(world);
+    }
 }
 
 pub(crate) fn output() -> Option<(u32, u32)> {

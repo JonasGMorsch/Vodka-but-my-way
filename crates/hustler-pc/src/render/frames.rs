@@ -39,6 +39,7 @@ pub fn world_drawn() -> bool {
 
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
+    crate::settings::frame_begins(world_drawn());
     BEGUN.fetch_add(1, Relaxed) + 1
 }
 

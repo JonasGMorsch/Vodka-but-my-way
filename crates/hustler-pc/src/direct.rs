@@ -27,7 +27,17 @@ pub fn card() -> Result<(), String> {
     crate::render::card()
 }
 
-/// Puts all of it in place. Behind [`card`], and behind V7's binding of the imports and those of its patches that move the engine's data.
+/// More room for the engine's list of what to draw. Before anything else is changed in the program.
+///
+/// # Safety
+/// The build of [`crate::title::BUILD`] is mapped at `base`, nothing of it runs yet and nothing in it is changed.
+pub unsafe fn room(base: usize) {
+    // SAFETY: by contract.
+    unsafe { crate::engine::scene_queue::room(base) }
+}
+
+/// Puts all of it in place. Behind [`card`], V7's binding of the imports and its recording threads; before V7's other patches, which leave alone
+/// what they do not find as they know it.
 ///
 /// # Safety
 /// The build of [`crate::title::BUILD`], described by `info`, is mapped at `base` for good, and nothing of it runs yet.

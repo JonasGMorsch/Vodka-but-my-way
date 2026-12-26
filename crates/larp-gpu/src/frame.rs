@@ -508,6 +508,13 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
+/// A frame of the direct renderer's begins (`LARP_DIRECT`): the count goes on,
+/// and so does how long the world has been drawn.
+pub fn begun_by_direct(world: bool) {
+    FRAME.fetch_add(1, Ordering::Relaxed);
+    crate::draw::direct_frame(world);
+}
+
 /// Frames begun so far (frame waits that ended).
 pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)

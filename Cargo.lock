@@ -272,6 +272,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "hustler-pc",
  "iced-x86",
  "larp-core",
  "larp-game",

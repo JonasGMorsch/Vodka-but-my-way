@@ -19,6 +19,8 @@ pub mod scene_queue;
 mod tables;
 mod textures;
 mod unheld;
+mod upscaler;
+mod watchdog;
 
 
 /// Where the engine has its functions and data.
@@ -61,8 +63,8 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
-/// Puts in place what the direct renderer rests on: textures named by handles, and the engine's own slips that show with it. Everything else of
-/// the kind is V7's (its title cuts, its job loop, its range and table fixes): what both have is to be measured before one of them goes.
+/// Puts in place what the direct renderer rests on: textures named by handles, and the engine's own slips that show with it (V7's versions of the
+/// range and table fixes answer to its translator's books, so these stand in for them). The title cuts, the job loop and the like are V7's.
 ///
 /// # Safety
 /// The program of this build ([`crate::title::BUILD`]) is mapped at `base` and nothing of it runs yet.
@@ -70,12 +72,16 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        ranges::install(base, hooks)?;
+        tables::install(base, hooks)?;
         textures::install(base)?;
+        upscaler::install(base, hooks)?;
         for (what, done) in [
             ("records of draws", records::install(base)),
             ("a view's list", unheld::install(base, hooks)),
             ("the count of what is drawn", scene_queue::install(base)),
             ("the room for recording jobs", phase_room::install(base)),
+            ("its watchdog", watchdog::install(base)),
         ] {
             if let Err(why) = done {
                 tracing::warn!(why, "direct: {what} is left as it is");

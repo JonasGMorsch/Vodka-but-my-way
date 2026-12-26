@@ -6069,6 +6069,13 @@ impl WorldDraws {
 
 static WORLD: WorldDraws = WorldDraws::new();
 
+/// A frame the direct renderer draws: whether of the world.
+pub(crate) fn direct_frame(world: bool) {
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+    let more = if world { 500 } else { 0 };
+    WORLD.presented(DRAWN.fetch_add(more, Ordering::Relaxed) + more);
+}
+
 /// Whether the latest present followed at least 500 host draws.
 pub(crate) fn presented(drawn: u64) -> bool {
     inline_bind::presented();
