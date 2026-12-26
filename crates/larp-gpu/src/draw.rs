@@ -21688,6 +21688,18 @@ mod tests {
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
         assert!(staged_here.is_some());
         let mut snapshot = TableSnapshot::default();
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
+        }
+        // SAFETY: this thread's own, to one processor.
+        let on = |processor: u32| unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << processor) };
+        assert_ne!(on(4), 0);
+        // What another core writes before each list, as the title's threads do.
+        let filled = slots.to_vec();
+        let mut other = vec![0u64; (1 << 20) / 8];
+        for handed in [false, true] {
         let (mut sums, mut times) = (Vec::new(), Vec::new());
         for _round in 0..40 {
             let (mut sum, mut spent) = (0u64, std::time::Duration::ZERO);
@@ -21698,6 +21710,22 @@ mod tests {
                 state.heaps[0] = heap_key;
                 state.live.begin();
                 let mut built: [Built; SLOTS] = Default::default();
+                if handed {
+                    let range = tables[0] * EACH..(tables[tables.len() - 1] + 1) * EACH;
+                    let (to, from) = (&mut slots[range.clone()], &filled[range]);
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            assert_ne!(on(10), 0);
+                            to.copy_from_slice(from);
+                        });
+                    });
+                    // This core did other work meanwhile: its own caches
+                    // hold nothing of the binds'.
+                    for word in other.iter_mut().step_by(8) {
+                        *word = word.wrapping_add(1);
+                    }
+                    std::hint::black_box(&mut other);
+                }
                 let from = std::time::Instant::now();
                 for &t in tables {
                     let serial = state.live.serial();
@@ -21736,7 +21764,9 @@ mod tests {
         }
         assert!(sums.windows(2).skip(1).all(|w| w[0] == w[1]), "the same tables, other words: {sums:x?}");
         times.sort_by(f64::total_cmp);
-        println!("a table of {EACH}: {:.0} ns at best, {:.0} in the middle; words {:x}", times[0], times[20], sums[1]);
+        let how = if handed { "from another core" } else { "in this core's cache" };
+        println!("a table of {EACH}, {how}: {:.0} ns at best, {:.0} in the middle; words {:x}", times[0], times[20], sums[1]);
+        }
         list.close();
         list.release();
         crate::shadow::unregister(1, start);
