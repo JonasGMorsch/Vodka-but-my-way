@@ -62,7 +62,7 @@ impl Gpu {
             let l: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).expect("list");
             let l: ID3D12GraphicsCommandList7 = l.cast().expect("list 7");
             f(&l);
-            l.Close().expect("the list closes");
+            l.Close().unwrap_or_else(|e| panic!("the list does not close: {e} {:?}", self.complaints()));
             self.execute(&l);
         }
     }

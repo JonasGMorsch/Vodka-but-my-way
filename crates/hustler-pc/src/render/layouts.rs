@@ -17,6 +17,7 @@
 //! exactly what is done in the layout it is written in ([`Layout::uses`]): "anything by anybody" on both sides took 2.6 us instead of a half
 //! (measured in `barriers_cost.rs`), and there are some hundred in a frame.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -267,16 +268,52 @@ pub(super) unsafe fn after_the_draws(list: &ID3D12GraphicsCommandList7) {
     unsafe { list.Barrier(&group) };
 }
 
-/// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
-fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
-    let all = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-    };
+/// What of all that was written so far has to be seen by what comes, beside the textures that change their layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Wait {
+    #[default]
+    Nothing,
+    /// What programs wrote: all the engine means when it says so itself. (What is written otherwise is written by commands of ours, copies and
+    /// structures for rays, and each of those asks for [`Wait::Everything`] itself. A target is written back when it changes its layout.) Everything
+    /// for everything has the card write back its colours and its depth too: 3.9 us in place of 1.9 behind a small dispatch, 9.4 in place of 8.3
+    /// behind a large one (`what_waits_cost`), and there are up to a thousand of them in a frame.
+    Programs,
+    Everything,
+}
+
+impl Wait {
+    fn api(self) -> D3D12_GLOBAL_BARRIER {
+        match self {
+            Wait::Programs => D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0),
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                // (The numbers the card took from memory are writes' too: they may be written anew behind this.)
+                AccessBefore: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0),
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            },
+            _ => D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            },
+        }
+    }
+
+    /// `LARP_PC_WAIT_PROGRAMS=0`: everything for everything each time, as before.
+    fn of_the_engine() -> Wait {
+        static KIND: std::sync::LazyLock<Wait> = std::sync::LazyLock::new(|| {
+            if std::env::var("LARP_PC_WAIT_PROGRAMS").is_ok_and(|v| v.trim() == "0") { Wait::Everything } else { Wait::Programs }
+        });
+        *KIND
+    }
+}
+
+/// One call's barriers: what was written so far is seen (`wait`), and these layouts change.
+fn put(list: &ID3D12GraphicsCommandList7, wait: Wait, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
+    let all = wait.api();
     let mut groups = Vec::with_capacity(2);
-    if memory {
+    if wait != Wait::Nothing {
         groups.push(D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: 1,
@@ -301,9 +338,9 @@ fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTUR
 #[cfg(test)]
 pub(crate) fn fill_at_home(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, copy: impl FnOnce(&ID3D12GraphicsCommandList7)) {
     let of = windows::core::Interface::as_raw(texture) as usize;
-    put(list, false, &[barrier(of, Layout::Home, Layout::Filled, None)]);
+    put(list, Wait::Nothing, &[barrier(of, Layout::Home, Layout::Filled, None)]);
     copy(list);
-    put(list, false, &[barrier(of, Layout::Filled, Layout::Home, None)]);
+    put(list, Wait::Nothing, &[barrier(of, Layout::Filled, Layout::Home, None)]);
 }
 
 /// Copies the parts of a texture whose twins take over, or give back.
@@ -362,6 +399,32 @@ pub(crate) struct Counts {
     pub(crate) handed: u64,
 }
 
+/// Since the start, over all recorders: calls by what they wait for beside layouts (nothing, programs, everything), without and with layouts that change;
+/// and changes by the layouts before and after. (A thousand calls in a frame: one place for all of them costs nothing that shows.)
+static CALLS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+static KINDS: [[AtomicU64; 7]; 7] = [const { [const { AtomicU64::new(0) }; 7] }; 7];
+
+fn count(wait: Wait, of: &[Change]) {
+    CALLS[wait as usize][usize::from(!of.is_empty())].fetch_add(1, Relaxed);
+    of.iter().for_each(|c| _ = KINDS[c.from as usize][c.to as usize].fetch_add(1, Relaxed));
+}
+
+/// For the log.
+pub(crate) fn line() -> String {
+    const NAMES: [&str; 7] = ["home", "written", "target", "depth", "depth read", "filled", "lent"];
+    let calls = CALLS.each_ref().map(|c| c.each_ref().map(|n| n.load(Relaxed)));
+    let mut kinds: Vec<(u64, String)> = Vec::new();
+    for (from, of) in KINDS.iter().enumerate() {
+        kinds.extend(of.iter().enumerate().map(|(to, n)| (n.load(Relaxed), format!("{} to {}", NAMES[from], NAMES[to]))).filter(|k| k.0 != 0));
+    }
+    kinds.sort_by(|a, b| b.cmp(a));
+    let kinds: Vec<String> = kinds.into_iter().map(|(n, what)| format!("{n} {what}")).collect();
+    format!(
+        "waits: for programs {} alone and {} with layouts, for everything {} and {}, for layouts only {}; {}",
+        calls[1][0], calls[1][1], calls[2][0], calls[2][1], calls[0][1], kinds.join(", ")
+    )
+}
+
 /// See the module. One for each context.
 #[derive(Default)]
 pub(crate) struct Tracker {
@@ -370,14 +433,14 @@ pub(crate) struct Tracker {
     /// The bound targets are in their layouts.
     settled: bool,
     pending: Pending,
-    /// What was written before must be seen by what comes.
-    memory: bool,
+    /// What of all that was written before must be seen by what comes.
+    wait: Wait,
     pub(crate) counts: Counts,
 }
 
 impl Tracker {
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
-    fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
+    fn turn(pending: &mut Pending, wait: &mut Wait, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
         let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
@@ -391,7 +454,9 @@ impl Tracker {
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
-                *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
+                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                    *wait = Wait::Everything;
+                }
                 range.each(mips, slices).for_each(|i| state.now[i] = target);
             }
             return;
@@ -399,7 +464,9 @@ impl Tracker {
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(i));
             if from != to {
-                *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
+                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) }) {
+                    *wait = Wait::Everything;
+                }
                 state.now[i] = to;
             }
         }
@@ -423,16 +490,21 @@ impl Tracker {
         let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
         if now {
-            Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
+            Self::turn(&mut self.pending, &mut self.wait, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
         }
     }
 
-    /// What was written before is seen by what comes.
+    /// What programs wrote before is seen by what comes: the engine says so.
+    pub(crate) fn programs(&mut self) {
+        self.wait = self.wait.max(Wait::of_the_engine());
+    }
+
+    /// What was written before is seen by what comes, whoever wrote it.
     pub(crate) fn memory(&mut self) {
-        self.memory = true;
+        self.wait = Wait::Everything;
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
@@ -453,7 +525,7 @@ impl Tracker {
         for b in targets {
             self.entry(&b.tex);
             let state = self.states.get_mut(&b.tex.id).expect("just there");
-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |_| b.layout);
+            Self::turn(&mut self.pending, &mut self.wait, state, b.range, |_| b.layout);
         }
         self.settled = true;
     }
@@ -470,34 +542,34 @@ impl Tracker {
     fn back(&mut self, b: &Bound) {
         if let Some(state) = self.states.get_mut(&b.tex.id) {
             let want = state.want.clone();
-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |i| want[i]);
+            Self::turn(&mut self.pending, &mut self.wait, state, b.range, |i| want[i]);
         }
     }
 
     /// A command of ours (a copy) reads the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            Self::turn(&mut self.pending, &mut self.memory, state, range, |_| Layout::Home);
+            Self::turn(&mut self.pending, &mut self.wait, state, range, |_| Layout::Home);
         }
     }
 
     /// The same for one that copies into the part.
     pub(crate) fn fill(&mut self, tex: &Arc<Tex>, range: Range) {
         self.entry(tex);
-        Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_| Layout::Filled);
+        Self::turn(&mut self.pending, &mut self.wait, self.states.get_mut(&tex.id).expect("just there"), range, |_| Layout::Filled);
     }
 
     /// A library gets the texture, whole, and gives it back as it was: [`Self::after_visit`].
     pub(crate) fn lend(&mut self, tex: &Arc<Tex>) {
         self.entry(tex);
-        Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), Range::whole(tex), |_| Layout::Lent);
+        Self::turn(&mut self.pending, &mut self.wait, self.states.get_mut(&tex.id).expect("just there"), Range::whole(tex), |_| Layout::Lent);
     }
 
     /// What was at home for a command goes back to what the engine said.
     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
             let want = state.want.clone();
-            Self::turn(&mut self.pending, &mut self.memory, state, range, |i| want[i]);
+            Self::turn(&mut self.pending, &mut self.wait, state, range, |i| want[i]);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
@@ -519,14 +591,14 @@ impl Tracker {
 
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
-        self.memory = true;
+        self.wait = Wait::Everything;
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         for state in self.states.values_mut() {
             if state.want.iter().any(|w| *w != Layout::Home) {
                 self.counts.entered += 1;
                 let (whole, want) = (Range::whole(&state.tex), state.want.clone());
-                Self::turn(&mut self.pending, &mut self.memory, state, whole, |i| want[i]);
+                Self::turn(&mut self.pending, &mut self.wait, state, whole, |i| want[i]);
             }
         }
     }
@@ -536,10 +608,10 @@ impl Tracker {
         let written = self.written();
         self.bound.clear();
         self.settled = false;
-        self.memory = true;
+        self.wait = Wait::Everything;
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
-            Self::turn(&mut self.pending, &mut self.memory, state, whole, |_| Layout::Home);
+            Self::turn(&mut self.pending, &mut self.wait, state, whole, |_| Layout::Home);
         }
         written
     }
@@ -547,7 +619,7 @@ impl Tracker {
     /// Nothing recorded in the list is worth running: it is as if it had not begun (nothing was sent, everything is at home).
     pub(crate) fn forget(&mut self) {
         self.pending = Pending::default();
-        self.memory = false;
+        self.wait = Wait::Nothing;
     }
 
     /// The textures that left home in this segment.
@@ -569,7 +641,7 @@ impl Tracker {
 
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
-        if self.pending.changes.is_empty() && !self.memory {
+        if self.pending.changes.is_empty() && self.wait == Wait::Nothing {
             return;
         }
         let changes = std::mem::take(&mut self.pending.changes);
@@ -602,15 +674,17 @@ impl Tracker {
                 }
             }
             let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
-            self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, &before));
+            let wait = if hands != 0 { Wait::Everything } else if n == 0 { self.wait } else { Wait::Nothing };
+            count(wait, of);
+            self.counts.emitted += u64::from(put(list, wait, &before));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
-                self.counts.emitted += u64::from(put(list, true, &after));
+                self.counts.emitted += u64::from(put(list, Wait::Everything, &after));
             }
         }
         self.counts.textures += changes.len() as u64;
-        self.memory = false;
+        self.wait = Wait::Nothing;
         self.pending.batch = 0;
     }
 }
@@ -640,6 +714,124 @@ mod tests {
         // Past the end: what there is of it.
         assert_eq!(Range::of_barrier([4, 9, 2, 9, 0, 9], &t), r([4, 1], [2, 1], [0, 1]));
         assert_eq!(r([1, 2], [1, 2], [0, 1]).each(5, 3).collect::<Vec<_>>(), [6, 7, 11, 12]);
+    }
+
+    /// A program that runs long and writes, one that adds up what is there, and a signature for both: two buffers and a number.
+    fn writer_and_reader(gpu: &Gpu) -> Option<[(ID3D12RootSignature, ID3D12PipelineState); 2]> {
+        let head = "#define S \"UAV(u0), UAV(u1), RootConstants(num32BitConstants=2, b0)\"\nRWByteAddressBuffer a : register(u0); RWByteAddressBuffer b : register(u1); cbuffer c : register(b0) { uint n; uint more; };";
+        let writes = format!("{head} [RootSignature(S)] [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {{ uint v = i; [loop] for (uint k = 0; k < more; k++) v = v * 1664525 + 1013904223; a.Store(4 * i, n + (v == 12345678 && more == 7777777 ? 1 : 0)); if (i < 3) b.Store(4 * i, i == 0 ? n : 1); }}");
+        let reads = format!("{head} [RootSignature(S)] [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {{ uint v = a.Load(4 * (i % 65536)); if (v != n) {{ uint was; b.InterlockedAdd(16, 1, was); }} uint all; b.InterlockedAdd(20, 1, all); }}");
+        let make = |source: &str| {
+            let code = crate::render::pipelines::tests::compiled("cs_6_6", source)?;
+            // SAFETY: plain creations from code that lives for the calls.
+            unsafe {
+                let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &code).expect("a signature in the program");
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let pso = gpu.device.CreateComputePipelineState(&desc).expect("a pipeline");
+                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+                Some((root, pso))
+            }
+        };
+        Some([make(&writes)?, make(&reads)?])
+    }
+
+    /// With the wait for programs' writes alone who comes next finds them: a program that reads them, and the card where it takes numbers of groups.
+    #[test]
+    fn what_programs_wrote_is_there_for_who_comes_next() {
+        let Some(gpu) = Gpu::get() else { return };
+        let Some([writer, reader]) = writer_and_reader(&gpu) else { return };
+        let of = |bytes| crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let (a, b) = (of(4 << 16), of(256));
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+        let mut indirect: Option<ID3D12CommandSignature> = None;
+        // SAFETY: a plain creation.
+        unsafe { gpu.device.CreateCommandSignature(&desc, None, &mut indirect) }.expect("a command signature");
+        let indirect = indirect.expect("a command signature");
+        let mut groups = 0;
+        for round in 0..8u32 {
+            // SAFETY: an open list, buffers that outlive it.
+            gpu.run(|l| unsafe {
+                for n in (1..=40).map(|n| n + round * 40) {
+                    let set = |of: &(ID3D12RootSignature, ID3D12PipelineState), more: u32| {
+                        l.SetComputeRootSignature(&of.0);
+                        l.SetPipelineState(&of.1);
+                        l.SetComputeRootUnorderedAccessView(0, a.GetGPUVirtualAddress());
+                        l.SetComputeRootUnorderedAccessView(1, b.GetGPUVirtualAddress());
+                        l.SetComputeRoot32BitConstants(2, 2, [n, more].as_ptr().cast(), 0);
+                    };
+                    set(&writer, 400);
+                    l.Dispatch(1024, 1, 1);
+                    put(l, Wait::Programs, &[]);
+                    set(&reader, 0);
+                    l.ExecuteIndirect(&indirect, 1, &b, 0, None, 0);
+                    put(l, Wait::Programs, &[]);
+                    l.Dispatch(1024, 1, 1);
+                    put(l, Wait::Programs, &[]);
+                }
+            });
+            groups += (1..=40).map(|n| n + round * 40).sum::<u32>() + 40 * 1024;
+        }
+        let said: Vec<u32> = gpu.read_buffer(&b, 16, 8).chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(said, [0, 64 * groups], "old numbers read, and how many looked");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Times for people: the kinds of wait behind dispatches that take long and that do not, alone and with a texture that changes its layout.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_waits_cost() {
+        const EACH: u32 = 400;
+        let Some(gpu) = Gpu::get() else { return };
+        let Some([writer, _]) = writer_and_reader(&gpu) else { return };
+        let of = |bytes| crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let (a, b, times) = (of(4 << 16), of(256), of(256));
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let big = |format, flags| textures.make(Shape { dimension: 3, width: 1280, height: 720, depth: 1, mips: 1, format, samples: 1, flags }).expect("a texture");
+        let (written, target, depth) = (big(10, TARGET | UNORDERED), big(28, TARGET), big(40, DEPTH));
+        let raw = |t: &Tex| windows::core::Interface::as_raw(&t.resource) as usize;
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        // SAFETY: a plain creation, and a plain query.
+        let rate = unsafe {
+            gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
+            gpu.queue.GetTimestampFrequency().unwrap() as f64
+        };
+        let queries = queries.unwrap();
+        println!("us for a dispatch and what is behind it: nothing, a wait for programs, for everything");
+        for (what, groups, more) in [("one group", 1, 1), ("64 groups", 64, 20), ("1024 groups", 1024, 100), ("1024 long ones", 1024, 1000)] {
+            for (name, change) in [("alone", None), ("home, written", Some((raw(&written), Layout::Written))), ("home, target", Some((raw(&target), Layout::Target))), ("home, depth", Some((raw(&depth), Layout::Depth)))] {
+                let us = [Wait::Nothing, Wait::Programs, Wait::Everything].map(|wait| {
+                    let least = (0..5).map(|_| {
+                        // SAFETY: an open list, buffers and textures that outlive it.
+                        gpu.run(|l| unsafe {
+                            l.SetComputeRootSignature(&writer.0);
+                            l.SetPipelineState(&writer.1);
+                            l.SetComputeRootUnorderedAccessView(0, a.GetGPUVirtualAddress());
+                            l.SetComputeRootUnorderedAccessView(1, b.GetGPUVirtualAddress());
+                            l.SetComputeRoot32BitConstants(2, 2, [1u32, more].as_ptr().cast(), 0);
+                            put(l, Wait::Everything, &[]);
+                            l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                            for n in 0..EACH {
+                                l.Dispatch(groups, 1, 1);
+                                let there = change.map(|(t, to)| if n % 2 == 0 { barrier(t, Layout::Home, to, None) } else { barrier(t, to, Layout::Home, None) });
+                                put(l, wait, there.as_slice());
+                            }
+                            put(l, Wait::Everything, &[]);
+                            l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                            l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                        });
+                        let t: Vec<u64> = gpu.read_buffer(&times, 0, 16).chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                        (t[1] - t[0]) as f64 / rate * 1e6 / f64::from(EACH)
+                    });
+                    least.fold(f64::MAX, f64::min)
+                });
+                println!("{what:>15}, {name:14} {:7.2} {:7.2} {:7.2}", us[0], us[1], us[2]);
+            }
+        }
     }
 
     /// Goes through what a frame does to textures; the debug layer checks every barrier against the ones before it.
@@ -725,7 +917,7 @@ mod tests {
         assert_eq!(t.counts.entered, 1);
         t.segment();
         t.enter();
-        assert!(t.pending.changes.is_empty() && t.memory);
+        assert!(t.pending.changes.is_empty() && t.wait == Wait::Everything);
         // Without a list only the wish is noted.
         t.state(&colour, level(3), true, false);
         assert!(t.pending.changes.is_empty());
@@ -800,9 +992,9 @@ mod tests {
             t.emit(l);
             // SAFETY: whole slices, both sides at home.
             let whole = windows::core::Interface::as_raw(&tex.resource) as usize;
-            put(l, false, &[barrier(whole, Layout::Home, Layout::Filled, None)]);
+            put(l, Wait::Nothing, &[barrier(whole, Layout::Home, Layout::Filled, None)]);
             (0..3).for_each(|s| unsafe { l.CopyTextureRegion(&texel_side(s), 0, 0, 0, &byte_side(u64::from(s) * SLICE), None) });
-            put(l, false, &[barrier(whole, Layout::Filled, Layout::Home, None)]);
+            put(l, Wait::Nothing, &[barrier(whole, Layout::Filled, Layout::Home, None)]);
             t.memory();
             // Slice 1: from home and home again.
             t.state(&tex, slice(1), true, true);
@@ -965,9 +1157,9 @@ mod tests {
             t.emit(l);
             // SAFETY: whole parts, both sides at home.
             let whole = windows::core::Interface::as_raw(&tex.resource) as usize;
-            put(l, false, &[barrier(whole, Layout::Home, Layout::Filled, None)]);
+            put(l, Wait::Nothing, &[barrier(whole, Layout::Home, Layout::Filled, None)]);
             (0..4).for_each(|p| unsafe { l.CopyTextureRegion(&texels(p), 0, 0, 0, &place(0, p), None) });
-            put(l, false, &[barrier(whole, Layout::Filled, Layout::Home, None)]);
+            put(l, Wait::Nothing, &[barrier(whole, Layout::Filled, Layout::Home, None)]);
             t.memory();
             // The stencil of the second slice alone, then both halves of the first.
             t.state(&tex, Range { mips: [0, 1], slices: [1, 1], planes: [1, 1] }, true, true);

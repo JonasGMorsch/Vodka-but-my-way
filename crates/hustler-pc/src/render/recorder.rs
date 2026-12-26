@@ -465,7 +465,7 @@ impl Renderer {
             n(&c.changes),
             n(&c.entered),
             n(&c.handed)
-        )
+        ) + "; " + &layouts::line()
     }
 }
 
@@ -979,7 +979,7 @@ impl Recorder {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
                 Said::Texture { layouts, object, sub } => self.texture_barrier(layouts, object, sub),
-                Said::Memory => self.tracker.memory(),
+                Said::Memory => self.tracker.programs(),
             }
         }
     }
@@ -989,8 +989,10 @@ impl Recorder {
         const WRITTEN: u32 = 3;
         let [before, after] = layouts;
         // What a copy or shaders wrote, without a change of our layout to wait for it.
-        if matches!(before, WRITTEN | 8 | 10) {
-            self.tracker.memory();
+        match before {
+            WRITTEN => self.tracker.programs(),
+            8 | 10 => self.tracker.memory(),
+            _ => {}
         }
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
