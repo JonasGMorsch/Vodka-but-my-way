@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod checked;
+mod readlog;
 mod inflate_cache;
 mod notice;
 mod scratch;
@@ -1224,6 +1225,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             score::landed(read, job.class, decoded, &mut protection);
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        readlog::ended(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish_at` publishes status completion (larp #5461).
         job.request.release_file();
