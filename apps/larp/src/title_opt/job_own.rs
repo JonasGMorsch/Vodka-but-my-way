@@ -17,8 +17,11 @@
 //!   searching, or else one or two that sleep are woken. Who finds a job while
 //!   searching does the same before running it, so a long line gets all of
 //!   them, each waking the next;
-//! - a worker with nothing to do searches for `LARP_JOBS_SPIN_US` (20) before
-//!   it sleeps, `LARP_JOBS_SEARCHERS` (2) at a time at most;
+//! - a worker with nothing to do searches for `LARP_JOBS_SPIN_US` (0) before
+//!   it sleeps, `LARP_JOBS_SEARCHERS` (1) at a time at most. More of either
+//!   shortened the line (4.9 to 3.4 ms a turn) and made the jobs slower by as
+//!   much (12.7 to 14.0 on the main thread's chain): the frame stayed, at 60
+//!   ms more CPU;
 //! - `LARP_JOBS_WORKERS` (8, the title's; to 16) is the first group's size.
 //!
 //! No job is left lying: who puts one looks for a searcher or a sleeper after
@@ -38,7 +41,7 @@ const SLOTS: u32 = 2048;
 /// How many of the first group may be in jobs of the second's queue at once.
 const GUESTS: u32 = 4;
 /// Workers that search at once, asleep a moment ago or about to sleep.
-const SEARCHERS: i32 = 2;
+const SEARCHERS: i32 = 1;
 /// What the first group is made from: highest priority, workers, their thread
 /// priority.
 const FIRST_MADE: usize = 0x618_8d28;
@@ -519,7 +522,7 @@ pub(super) fn install(base: usize) {
         return;
     }
     let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(or);
-    let spin = number("LARP_JOBS_SPIN_US", 20).min(1000);
+    let spin = number("LARP_JOBS_SPIN_US", 0).min(1000);
     let workers = number("LARP_JOBS_WORKERS", 8).clamp(8, 16) as u8;
     // SAFETY: the title's functions, with these signatures.
     let mut jobs = unsafe { new(base + POOLS, spin, std::mem::transmute::<usize, unsafe extern "win64" fn(usize)>(base + SLEEP), std::mem::transmute::<usize, unsafe extern "win64" fn(usize)>(base + RELEASE)) };
