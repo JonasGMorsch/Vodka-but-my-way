@@ -214,7 +214,7 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "replay"))]
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
@@ -222,7 +222,7 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 }
 
 /// A view heap of `count` slots whose title memory begins at `start`.
-#[cfg(test)]
+#[cfg(any(test, feature = "replay"))]
 pub(crate) fn test_view_heap_over(start: u64, count: u32) -> Box<Heap> {
     let mut heap = test_view_heap();
     (heap.start, heap.desc.count) = (start, count);

@@ -91,6 +91,8 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+#[cfg(all(windows, feature = "replay"))]
+pub use draw::tablebench;
 mod drivercache;
 pub mod dxgi;
 pub mod fence;

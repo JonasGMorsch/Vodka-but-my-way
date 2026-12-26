@@ -1818,7 +1818,7 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
 
 /// The eight words of a record of view `[i, generation]` that carries the
 /// `len` bytes at `at`.
-#[cfg(test)]
+#[cfg(any(test, feature = "replay"))]
 pub(crate) fn bytes_record([i, generation]: [u32; 2], at: u64, len: u32) -> [u32; 8] {
     let [a, b, c, d, e] = bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
     [crate::descriptor::VIEW_TAG, i, generation, a, b, c, d, e]

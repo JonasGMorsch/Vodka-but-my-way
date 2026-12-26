@@ -2942,7 +2942,7 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
 }
 
 /// Makes `copy` the fed heap's, of the title's `start..end`.
-#[cfg(test)]
+#[cfg(any(test, feature = "replay"))]
 pub(crate) fn fed_for_test(copy: Arc<Shadow>, start: u64, end: u64) {
     assert!(FED.set(copy).is_ok());
     RANGE[0].store(start, Ordering::Release);

@@ -1843,7 +1843,7 @@ impl HostHeap {
     }
 
     /// Says that the heap view shows `start..end`, with none made.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "replay"))]
     pub(crate) fn heap_view_for_test(&self, start: u64, end: u64) {
         self.heap_view.0[0].store(start, std::sync::atomic::Ordering::Release);
         self.heap_view.0[1].store(end, std::sync::atomic::Ordering::Release);

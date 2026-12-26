@@ -3078,7 +3078,7 @@ impl Shadow {
         Some(shadow)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(any(test, feature = "replay"), windows))]
     pub(crate) fn fed_for_test(start: u64, len: u64) -> Arc<Self> {
         Arc::new(Self::fed_copy(start, len).unwrap())
     }
