@@ -201,6 +201,10 @@ impl Programs {
         }
     }
 
+    pub(crate) fn made(&self) -> u64 {
+        self.pipelines.stats().made
+    }
+
     pub(crate) fn waiting(&self) -> u64 {
         self.pipelines.stats().waiting
     }

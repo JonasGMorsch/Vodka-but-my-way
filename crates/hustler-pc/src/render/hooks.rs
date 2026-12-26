@@ -99,6 +99,13 @@ pub(super) fn pipelines_waiting() -> u64 {
     STATE.get().map_or(0, |s| s.r.programs.waiting())
 }
 
+pub(super) fn holds() -> (u64, Vec<(&'static str, u64)>, u64) {
+    let Some(s) = STATE.get() else { return (0, Vec::new(), 0) };
+    let r = &s.r;
+    let parts = vec![("Streamed", r.views.files.on_card()), ("Textures", r.textures.bytes()), ("Geometry", r.space.counts.heaps.load(Relaxed)), ("Ray tracing", r.rays.bytes())];
+    (r.programs.made(), parts, r.space.counts.written.load(Relaxed))
+}
+
 pub(super) fn pictures_given_up() -> u64 {
     STATE.get().map_or(0, |s| s.r.textures.given_up())
 }

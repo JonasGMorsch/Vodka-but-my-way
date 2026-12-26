@@ -910,6 +910,11 @@ impl Rays {
         text
     }
 
+    /// Memory of the card behind the structures and the triangles kept beside them.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.structures.bytes().1 + self.pool.bytes().1
+    }
+
     /// The counters in one line.
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;

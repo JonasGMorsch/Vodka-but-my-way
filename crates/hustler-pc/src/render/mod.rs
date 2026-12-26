@@ -21,7 +21,8 @@ mod ahead;
 pub(crate) mod between;
 mod xess;
 pub mod bindings;
-pub(crate) mod buffers;
+pub(crate) mod amds_sensors;
+mod buffers;
 mod cached;
 mod card;
 pub(crate) mod clock;
@@ -157,6 +158,11 @@ pub fn pipelines_waiting() -> u64 {
     hooks::pipelines_waiting()
 }
 
+/// Pipelines that are made, the card's memory by what it is for (a name and bytes), and the bytes the processor has written into it since the start.
+pub(crate) fn holds() -> (u64, Vec<(&'static str, u64)>, u64) {
+    hooks::holds()
+}
+
 /// How many bytes of the card's memory are in pictures that the engine gave up and that are not gone yet.
 pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
@@ -174,7 +180,7 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 
 /// How busy the card is, in percent, if its driver says so.
 pub(crate) fn card_busy() -> Option<f32> {
-    driver_profile::busy()
+    driver_profile::busy().or_else(amds_sensors::busy)
 }
 
 /// Where so many bytes of the game's files go that somebody wants at this address.

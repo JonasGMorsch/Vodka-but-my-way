@@ -166,6 +166,17 @@ fn vram([budget, used, ..]: [u64; 4]) -> larp_overlay::Vram {
     }
 }
 
+/// What the direct renderer holds, the largest first, and the rest of what is used in one share.
+fn parts(of: &[(&'static str, u64)], used: u64) -> Vec<larp_overlay::Pool> {
+    let mut all: Vec<_> = of.iter().filter(|p| p.1 >= 100 << 20).map(|&(name, bytes)| larp_overlay::Pool { name: name.into(), bytes }).collect();
+    let rest = used.saturating_sub(all.iter().map(|p| p.bytes).sum());
+    if rest > 0 {
+        all.push(larp_overlay::Pool { name: "Other".into(), bytes: rest });
+    }
+    all.sort_by_key(|p| std::cmp::Reverse(p.bytes));
+    all
+}
+
 /// Keep up to six entries, including all omitted bytes in one share.
 /// DXGI and the allocator are sampled separately, so either total can lead.
 fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool> {
@@ -725,7 +736,9 @@ mod sampler {
         }
 
         fn full(&self) -> Full {
-            let copied = f32::from_bits(COPIED.load(Ordering::Relaxed));
+            let direct = overlay::direct::figures();
+            let holds = if direct.is_some() { overlay::direct::holds() } else { Default::default() };
+            let copied = if direct.is_some() { holds.copied_mb.unwrap_or(f32::NAN) } else { f32::from_bits(COPIED.load(Ordering::Relaxed)) };
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             Full {
                 gpu_percent: super::gpu_busy(),
@@ -733,14 +746,14 @@ mod sampler {
                 cpu: super::cpu_percent(),
                 ram: crate::host::private_resident(),
                 ram_total: physical_ram(),
-                vram: match overlay::direct::figures() {
-                    Some(f) => f.memory.map(|[used, budget]| larp_overlay::Vram { used, target: None, budget, pools: Vec::new() }),
+                vram: match direct {
+                    Some(f) => f.memory.map(|[used, budget]| larp_overlay::Vram { used, target: None, budget, pools: super::parts(&holds.parts, used) }),
                     None => groups.map(|[local, _]| super::vram(local)),
                 },
                 shared: groups.and_then(|[_, [budget, used, ..]]| (used >= 1 << 29).then_some((used, budget))),
                 frame_warp: crate::framewarp::overlay_stats().map(frame_warp),
-                pipelines: match overlay::direct::figures() {
-                    Some(f) => pipelines([0, 0, 0, f.waiting]),
+                pipelines: match direct {
+                    Some(f) => pipelines([holds.ready, 0, 0, f.waiting]),
                     None => pipelines(crate::pipeline::host_counts()),
                 },
             }

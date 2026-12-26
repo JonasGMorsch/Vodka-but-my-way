@@ -1345,6 +1345,11 @@ impl Files {
         }
     }
 
+    /// Memory of the card in the heaps of the files' textures.
+    pub(crate) fn on_card(&self) -> u64 {
+        self.card.memory().0
+    }
+
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);

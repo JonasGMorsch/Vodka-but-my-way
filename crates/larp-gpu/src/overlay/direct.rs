@@ -34,6 +34,43 @@ pub fn figures_from(of: fn() -> Figures) {
     let _ = FIGURES.set(of);
 }
 
+/// What such a renderer holds, asked for twice a second at the most (it adds it up).
+#[derive(Clone, Default)]
+pub(super) struct Holds {
+    /// Pipelines that are made.
+    pub(super) ready: u64,
+    /// The card's memory by what it is for.
+    pub(super) parts: Vec<(&'static str, u64)>,
+    /// Megabytes the processor wrote into the card's memory for a frame.
+    pub(super) copied_mb: Option<f32>,
+}
+
+type Ask = fn() -> (u64, Vec<(&'static str, u64)>, u64);
+static HOLDS: OnceLock<Ask> = OnceLock::new();
+
+pub fn holds_from(of: Ask) {
+    let _ = HOLDS.set(of);
+}
+
+pub(super) fn holds() -> Holds {
+    /// When it was asked, at which frame, the bytes there were.
+    type Last = (Instant, u64, u64);
+    static LAST: Mutex<Option<(Last, Holds)>> = Mutex::new(None);
+    let Some(of) = HOLDS.get() else { return Holds::default() };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(((when, ..), holds)) = &*last
+        && when.elapsed().as_millis() < 500
+    {
+        return holds.clone();
+    }
+    let (ready, parts, bytes) = of();
+    let frame = crate::frame::current();
+    let copied_mb = last.as_ref().and_then(|((_, n, before), _)| (frame > *n).then(|| (bytes.saturating_sub(*before) as f64 / (frame - n) as f64 / 1e6) as f32));
+    let holds = Holds { ready, parts, copied_mb };
+    *last = Some(((Instant::now(), frame, bytes), holds.clone()));
+    holds
+}
+
 pub(super) fn figures() -> Option<Figures> {
     FIGURES.get().map(|of| of())
 }

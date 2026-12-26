@@ -951,6 +951,11 @@ impl Textures {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
     }
 
+    /// Memory of the card behind all there are.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.bytes).sum()
+    }
+
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));

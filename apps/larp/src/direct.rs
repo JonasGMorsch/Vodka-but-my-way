@@ -82,6 +82,7 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
         let (shown, busy, memory, sizes, waiting) = direct::figures();
         larp_gpu::overlay::direct::Figures { shown, maker: if wishes().by_intel { "XeSS" } else { "FSR" }, busy, memory, sizes, waiting }
     });
+    larp_gpu::overlay::direct::holds_from(direct::holds);
     larp_gpu::pager::room_from(direct::room_left);
     direct::card().map_err(Error::msg)?;
     // SAFETY: the image is of the build `hash` names, mapped for good, and none of its code runs yet.

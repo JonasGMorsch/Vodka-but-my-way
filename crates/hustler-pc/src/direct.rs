@@ -24,6 +24,11 @@ pub fn figures() -> (Option<f32>, Option<f32>, Option<[u64; 2]>, Option<[u32; 4]
     (r::screen::rate(), r::card_busy(), r::card_memory_used(), r::upscaling(), r::pipelines_waiting())
 }
 
+/// And what it holds: pipelines that are made, the card's memory by what it is for, the bytes the processor has written into it since the start.
+pub fn holds() -> (u64, Vec<(&'static str, u64)>, u64) {
+    crate::render::holds()
+}
+
 /// Bytes in use and all there may be: of the engine's streamed memory, of the card's.
 pub fn room_left() -> Option<[[u64; 2]; 2]> {
     Some([crate::system::in_use()?, crate::render::card_memory_used()?])
