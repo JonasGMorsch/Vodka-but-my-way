@@ -21,7 +21,7 @@ use zlib_rs::crc32::crc32;
 
 use super::files::File;
 use super::Patience;
-use super::saves::roomy;
+use super::roomy;
 
 const LETTERS: &[u8; 16] = b"larp dstorage\0\0\0";
 /// How the two files are laid out.

@@ -437,8 +437,7 @@ macro_rules! of_c {
     ($name:literal: $kind:ty) => {{
         static AT: OnceLock<usize> = OnceLock::new();
         let at = *AT.get_or_init(|| {
-            let symbol = larp_pe::ImportSymbol::Name { hint: 0, name: $name.into() };
-            super::program::of_windows("ucrtbase.dll", &symbol).expect(concat!("Windows' library for C has ", $name))
+            super::of_windows(c"ucrtbase.dll", concat!($name, "\0")).expect(concat!("Windows' library for C has ", $name))
         });
         // SAFETY: the function of that name.
         unsafe { std::mem::transmute::<usize, $kind>(at) }

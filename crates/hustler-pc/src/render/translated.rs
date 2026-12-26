@@ -25,7 +25,7 @@ pub fn for_card(amd: bool, rdna2: bool) {
 
 /// Translates a program as it is.
 pub fn translate(container: &[u8]) -> Result<HostShader, String> {
-    emit::with_direct_tables(false, || emit::translate(container)).map_err(|e| format!("not translated: {e}"))
+    emit::translate(container).map_err(|e| format!("not translated: {e}"))
 }
 
 /// The stages by their number in the data.
@@ -104,7 +104,7 @@ pub fn write(s: &HostShader) -> Result<Vec<u8>, String> {
     word(&mut out, u32::from(s.promoted_bundle));
     rows(&mut out, s.promoted_samplers.iter().map(|&(r, slot, first, count)| [u32::from(r), u32::from(slot), first, u32::from(count)]));
     rows(&mut out, s.promoted_table_uavs.iter().map(|&(u, slot, entry, shape)| [u32::from(u), u32::from(slot), entry, u32::from(shape)]));
-    word(&mut out, u32::from(s.packed_shifts) | u32::from(s.direct_tables) << 1);
+    word(&mut out, u32::from(s.packed_shifts));
     word(&mut out, u32::from(s.raw_uav_shift_base));
     // (The reader steps over the digest.)
     let digest = blake3::hash(&out);

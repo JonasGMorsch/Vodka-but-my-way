@@ -318,7 +318,7 @@ pub(super) fn behind() -> Duration {
             Some(Duration::from_nanos((hundreds(kernel) + hundreds(user)) * 100))
         }
     };
-    larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).filter_map(|t| of(t.id())).sum()
+    larp_loader::threads_named("D3D Background").into_iter().filter_map(of).sum()
 }
 
 /// Waits until those threads have nothing more to do. `look` gets the time they have taken, again and again, and says whether to go on waiting.

@@ -7,40 +7,19 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
-mod aim;
 pub(crate) mod bones;
-pub mod budget;
-pub mod crowds;
-pub mod effects;
-pub mod first_person;
-mod glass;
 pub(crate) mod jobs;
 #[cfg(test)]
 mod mapped;
-mod near_far;
-pub(crate) mod order;
 mod phase_room;
 mod queue_put;
-pub mod rain;
-mod rain_range;
 mod ranges;
 mod records;
-mod reflection_tiles;
-pub(crate) mod reflections;
 pub mod scene_queue;
-mod small;
-pub mod sun;
 mod tables;
 mod textures;
-pub mod threads;
-mod trees;
 mod unheld;
-pub mod view_angle;
-mod watchdog;
-mod water_order;
-mod weather;
 
-pub use small::leave_out_levels;
 
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
@@ -82,55 +61,26 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
-/// Puts all of them in place.
+/// Puts in place what the direct renderer rests on: textures named by handles, and the engine's own slips that show with it. Everything else of
+/// the kind is V7's (its title cuts, its job loop, its range and table fixes): what both have is to be measured before one of them goes.
 ///
 /// # Safety
-/// The program of this build ([`crate::title::BUILD`]) is mapped at `base` and nothing of it runs yet; the settings are loaded.
+/// The program of this build ([`crate::title::BUILD`]) is mapped at `base` and nothing of it runs yet.
 pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
-        ranges::install(base, hooks)?;
-        tables::install(base, hooks)?;
         textures::install(base)?;
-        small::install(base, hooks)?;
-        jobs::install(base)?;
-        bones::install(base)?;
-        // (Without it the engine is what it was: that is no reason not to start.)
-        if let Err(why) = records::install(base) {
-            tracing::warn!(why, "the engine: its records of draws are left as they are");
-        }
-        order::install(base, hooks)?;
-        effects::install(base)?;
-        first_person::install(base, hooks)?;
-        view_angle::install(base)?;
-        crowds::install(base, hooks)?;
-        rain_range::install(base, hooks)?;
-        reflections::install(base)?;
-        reflection_tiles::install(base, hooks)?;
-        sun::install(base)?;
-        trees::install(base);
-        // (Fidelity's, `5352069` and `2e9d1d2`: each looks at all it rests on before it changes anything, and the engine does without it.)
         for (what, done) in [
-            ("ripples", water_order::install(base)),
-            ("the area of full detail", near_far::install(base)),
-            ("glass", glass::install(base)),
+            ("records of draws", records::install(base)),
             ("a view's list", unheld::install(base, hooks)),
-            ("its watchdog", watchdog::install(base)),
-            ("aiming", aim::install(base)),
-            // (Clancy's, 2.1.)
-            ("a queue's put", queue_put::install(base)),
             ("the count of what is drawn", scene_queue::install(base)),
             ("the room for recording jobs", phase_room::install(base)),
         ] {
             if let Err(why) = done {
-                tracing::warn!(why, "the engine: {what} is left as it is");
+                tracing::warn!(why, "direct: {what} is left as it is");
             }
         }
     }
-    // (The first only if it is asked for: `LARP_WEATHER_FIX=1`. The other does what the setting `rain` says.)
-    weather::install(base);
-    rain::install(base, weather::installed());
-    tracing::info!("the engine: every change is in place");
     Ok(())
 }

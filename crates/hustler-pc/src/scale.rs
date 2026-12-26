@@ -105,13 +105,7 @@ pub(crate) fn live() -> bool {
 pub(crate) fn ask(scale: Option<f32>) {
     if REQUEST.load(Acquire) != 0 && !matches!(asked(std::env::var("LARP_PC_SCALE").ok().as_deref()), Ok(Some(_))) {
         let scale = scale.unwrap_or(TWO_THIRDS);
-        if crate::engine::reflections::may_draw(scale) {
-            SCALE.ask(scale);
-        } else {
-            // (What was asked for before it and has not been taken yet is not wanted any more either.)
-            SCALE.has().map(|has| SCALE.ask(has));
-            tracing::info!("the title draws its world at {scale} of the output's width and height from the next start on: full reflections are not for so large a picture");
-        }
+        SCALE.ask(scale);
     }
 }
 

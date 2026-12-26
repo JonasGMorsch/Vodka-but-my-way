@@ -1,0 +1,46 @@
+//! Direct draws inside V7 (`LARP_DIRECT=1`): the engine's graphics functions call Direct3D 12 themselves, on the engine's threads, and none of the
+//! console's command lists is written, read or translated. This is the one door between V7 and the renderer; without the switch nothing here runs
+//! and V7's translator draws as before.
+//!
+//! The renderer is Hustler's (Macko/hustler-amd, GPL-3.0-or-later, itself a fork of VODKA). V7 brings the loader, the patches of the game's
+//! code, the sound, input, saves and settings.
+use std::path::PathBuf;
+
+pub use crate::render::Places;
+pub use crate::settings::Told;
+pub use crate::system::{Game, Messages};
+
+/// Whether the direct renderer draws in this run.
+pub fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DIRECT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Where the finished programs are (`LARP_PC_RENDER_PACK`), and what is kept of pipelines.
+pub fn places(pipelines: PathBuf) -> Result<Places, String> {
+    let programs = std::env::var_os("LARP_PC_RENDER_PACK").map(PathBuf::from).ok_or("direct: LARP_PC_RENDER_PACK names no pack of programs")?;
+    Ok(Places { programs, pipelines })
+}
+
+/// The device this process draws with, made before anybody asks for one.
+pub fn card() -> Result<(), String> {
+    crate::render::card()
+}
+
+/// Puts all of it in place. Behind [`card`], and behind V7's binding of the imports and those of its patches that move the engine's data.
+///
+/// # Safety
+/// The build of [`crate::title::BUILD`], described by `info`, is mapped at `base` for good, and nothing of it runs yet.
+pub unsafe fn install(hash: &str, base: usize, info: &larp_pe::ImageInfo, places: &Places, told: Told, game: Game) -> Result<(), String> {
+    if hash != crate::title::BUILD {
+        return Err("direct: it is known for one build of the game, and this is another".into());
+    }
+    crate::settings::told(told);
+    // SAFETY: by contract.
+    unsafe {
+        crate::scale::install(base)?;
+        crate::engine::install(base)?;
+        crate::render::install(base, places)?;
+        crate::system::install(base, info, game)
+    }
+}
