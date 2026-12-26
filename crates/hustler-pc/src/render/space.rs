@@ -1355,10 +1355,10 @@ impl Space {
         }
     }
 
-    /// How long until the next piece of the pool is laid. `None`: there is none, or the card's memory is short.
+    /// How long until the next piece of the pool is laid. `None`: there is none, or little of the card's memory is left.
     fn piece_due(b: &Backing) -> Option<Duration> {
         let since = b.laid.map_or(Duration::MAX, |at| at.elapsed());
-        (!b.pieces.is_empty() && !card::short()).then(|| pace().saturating_sub(since))
+        (!b.pieces.is_empty() && !card::tight()).then(|| pace().saturating_sub(since))
     }
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
