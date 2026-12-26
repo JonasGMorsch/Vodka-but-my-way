@@ -3442,6 +3442,12 @@ mod tests {
         sweep_to(|_| 0);
     }
 
+    /// One step of what [`super::reclaim_kept`] has its own thread do while
+    /// memory is short, done here.
+    fn reclaim_kept() {
+        sweep_kept(cached_caps());
+    }
+
     #[test]
     fn a_falling_cap_gives_back_in_steps_and_rises_only_past_the_margin() {
         const GB: u64 = 1 << 30;
