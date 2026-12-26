@@ -18,7 +18,7 @@ fn every_kind_gets_its_share() {
     for lane in [SOMETIME, SOON, URGENT] {
         add(&mut lanes, lane, 100);
     }
-    let next = |lanes: &mut Lanes| match lanes.next()?.read.from {
+    let next = |lanes: &mut Lanes| match lanes.next(false)?.read.from {
         Source::Memory(at) => Some(at - 1),
         Source::File(..) => None,
     };

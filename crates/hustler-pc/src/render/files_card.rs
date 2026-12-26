@@ -32,6 +32,23 @@ const STEP: [u64; 2] = [4 << 10, 64 << 10];
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
 /// So many of either are made before somebody wants them ([`Card::work_ahead`]).
 const SPARES: [usize; 2] = [8, 4];
+/// `LARP_PC_TEXTURE_SPARES=<small>,<large>`: how many heaps of either kind to keep made ahead.
+fn spare_count(kind: usize) -> usize {
+    static SET: LazyLock<[usize; 2]> = LazyLock::new(|| {
+        let mut out = SPARES;
+        if let Ok(v) = std::env::var("LARP_PC_TEXTURE_SPARES") {
+            let mut parts = v.split(',');
+            if let Some(a) = parts.next().and_then(|s| s.trim().parse().ok()) {
+                out[0] = a;
+            }
+            if let Some(b) = parts.next().and_then(|s| s.trim().parse().ok()) {
+                out[1] = b;
+            }
+        }
+        out
+    });
+    SET[kind]
+}
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
 /// Textures that move at a time, and their bytes; the same when the card is short of memory.
@@ -548,7 +565,7 @@ impl Card {
             let wanting = {
                 let mut spares = lock(&self.spares);
                 loop {
-                    let wanting = if self.short.load(Relaxed) { None } else { (0..2).rev().find(|&k| spares[k].len() < SPARES[k]) };
+                    let wanting = if self.short.load(Relaxed) { None } else { (0..2).rev().find(|&k| spares[k].len() < spare_count(k)) };
                     if wanting.is_some() {
                         break wanting;
                     }
@@ -1135,7 +1152,7 @@ impl Worker {
         if !short {
             let mut spares = lock(&card.spares);
             gone.retain(|h: &Heap| {
-                let Some(k) = (0..2).find(|&k| h.bytes == HEAP[k] && spares[k].len() < SPARES[k]) else { return true };
+                let Some(k) = (0..2).find(|&k| h.bytes == HEAP[k] && spares[k].len() < spare_count(k)) else { return true };
                 spares[k].push(h.heap.clone());
                 false
             });

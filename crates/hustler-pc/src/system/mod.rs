@@ -116,7 +116,21 @@ pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game<
         let store = store::Store::open(folder, *bytes).map(|store| if let Some(lent) = &game.lent { store.lent(lent) } else { store });
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
     });
-    reads::install(std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6), store)?;
+    let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // `LARP_PC_READ_BEHIND=1`: extra lower-priority reading threads behind the first ones (default: old single group of 2-6).
+    let reading = if std::env::var("LARP_PC_READ_BEHIND").is_ok_and(|v| v.trim() == "1") {
+        // SAFETY: a plain query into our own structure.
+        let memory = unsafe {
+            let mut status: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = std::mem::zeroed();
+            status.dwLength = size_of_val(&status) as u32;
+            (windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys >> 30)
+        };
+        let workers = std::env::var("LARP_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        reads::Threads::of(workers, processors, memory)
+    } else {
+        reads::Threads { first: (processors / 4).clamp(2, 6), behind: 0 }
+    };
+    reads::install(reading, store)?;
     window::tell(game.messages);
     ending::by(game.leave);
     let ours = [memory::imports(base), files::imports(), window::imports(), layouts::imports(), crate::render::libraries::imports()].concat();

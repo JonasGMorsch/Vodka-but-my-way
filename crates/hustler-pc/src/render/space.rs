@@ -88,6 +88,16 @@ fn left_twice() -> bool {
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (if cfg!(test) { 32 << 20 } else { 64 << 20 }) / GRANULE as usize;
+/// `LARP_PC_HEAP_AHEAD_MB=<n>`: keep this many MiB of free granules in heaps ahead of need (default 64; tests keep their own).
+fn low() -> usize {
+    static SET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        if cfg!(test) {
+            return LOW;
+        }
+        std::env::var("LARP_PC_HEAP_AHEAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(LOW, |mib| ((mib << 20) / GRANULE) as usize)
+    });
+    *SET
+}
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = if cfg!(test) { 12 } else { 2 };
 /// The most blocks of the title's memory that the card is shown.
@@ -1206,7 +1216,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || !b.wanted.is_empty() || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free.len() < low() || !b.wanted.is_empty() || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1236,7 +1246,7 @@ impl Space {
         let (gone, more, wanted) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b), b.free.len() < low());
                 if more || !gone.is_empty() || !b.wanted.is_empty() {
                     break (gone, more, b.wanted.pop_front());
                 }
@@ -1399,7 +1409,7 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if b.free.len() < low() && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);

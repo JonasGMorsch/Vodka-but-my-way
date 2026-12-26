@@ -282,6 +282,14 @@ enum Keep {
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
 const BRING: Duration = Duration::from_millis(50);
+/// `LARP_PC_TEXTURE_WAIT_MS=<n>`: how long a draw or copy waits for a file's texture that is still on its way (default 50; 0: never wait,
+/// show what is there now). A texture not ready yet leaves the draw with what it has rather than holding the frame up.
+fn bring_limit() -> Duration {
+    static SET: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_PC_TEXTURE_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(BRING, Duration::from_millis)
+    });
+    *SET
+}
 
 /// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, that is worth waiting for (nobody has in vain), and it is one
 /// the title writes itself. Above these the slot counts what came to it.
@@ -484,7 +492,7 @@ impl Views {
 
     /// The whole texture of the files that the title has a handle of, for a list that is recorded now.
     pub(crate) fn whole_file(&self, handle: u64) -> Option<FileTexture> {
-        let t = self.files.now(handle, None, BRING)?;
+        let t = self.files.now(handle, None, bring_limit())?;
         self.past(Keep::File(t.clone()));
         Some(t)
     }
@@ -1336,7 +1344,7 @@ impl Views {
         self.counts.files.fetch_add(1, Relaxed);
         let no_view = || self.why_of("a view the file's texture does not have", || format!("slot {slot}: {words:?} of {handle:#x}"));
         if Self::of_ring(slot) {
-            match self.files.now(handle, words, BRING) {
+            match self.files.now(handle, words, bring_limit()) {
                 Some(t) => {
                     self.texture(slot, t.resource(), Some(&t.words), false);
                     self.past(Keep::File(t));
@@ -1422,7 +1430,7 @@ impl Views {
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
         let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
-        let came = self.files.wait(BRING, || there(waits.load(Acquire)));
+        let came = self.files.wait(bring_limit(), || there(waits.load(Acquire)));
         let took = began.elapsed().as_micros() as u64;
         let c = &self.counts;
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
