@@ -16,7 +16,7 @@
 //! read either way too.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::AcqRel, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -63,8 +63,15 @@ impl Marks {
             // (A word with marks is known as one already, unless a drain is
             // at it: that one took the word's mark first, and this sets it
             // again, for the next.)
-            self.lines[word].fetch_or(now, AcqRel);
-            self.words[word / 64].fetch_or(1 << (word % 64), AcqRel);
+            self.lines[word].fetch_or(now, SeqCst);
+            // One such word covers much of the heap, for all of the title's
+            // threads, and mostly knows of this one: then it is only read. A
+            // drain takes it before the lines, all in one order: seen as
+            // marked before the drain took it, the lines above are its too.
+            let (words, bit) = (&self.words[word / 64], 1 << (word % 64));
+            if words.load(SeqCst) & bit == 0 {
+                words.fetch_or(bit, SeqCst);
+            }
         }
     }
 
@@ -75,11 +82,11 @@ impl Marks {
             if some.load(Relaxed) == 0 {
                 continue;
             }
-            let mut some = some.swap(0, AcqRel);
+            let mut some = some.swap(0, SeqCst);
             while some != 0 {
                 let word = i * 64 + some.trailing_zeros() as usize;
                 some &= some - 1;
-                let mut marks = self.lines[word].swap(0, AcqRel);
+                let mut marks = self.lines[word].swap(0, SeqCst);
                 while marks != 0 {
                     let a = marks.trailing_zeros() as usize;
                     let b = a + (marks >> a).trailing_ones() as usize;
@@ -113,7 +120,7 @@ pub(super) struct Source {
 
 static SOURCE: OnceLock<Option<Source>> = OnceLock::new();
 
-/// `LARP_HEAP_PULL`: 0 off, 1 the card takes what is announced; 2 also what
+/// `LARP_HEAP_PULL`: 0 off, 1 (as it is) the card takes what is announced; 2 also what
 /// a large write-back leaves as it was ([`super::unchanged`]): the look for
 /// that costs the title's threads more than the copy costs the card.
 fn asked() -> u8 {
@@ -122,7 +129,7 @@ fn asked() -> u8 {
         if cfg!(feature = "diagnostics") {
             return 0;
         }
-        std::env::var("LARP_HEAP_PULL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+        std::env::var("LARP_HEAP_PULL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1)
     })
 }
 
@@ -315,7 +322,7 @@ mod tests {
                         written[line].fetch_add(1, Relaxed);
                         marks.mark(line * LINE, line * LINE + 1);
                     }
-                    left.fetch_sub(1, AcqRel);
+                    left.fetch_sub(1, SeqCst);
                 });
             }
             let mut out = Vec::new();

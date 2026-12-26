@@ -5318,6 +5318,30 @@ impl StagedMemo {
     }
 }
 
+/// A table just set is read at the draw behind it, its records written by
+/// another thread and in no cache of this one: ask for them now, while the
+/// other arguments are set. `LARP_TABLE_AHEAD` (on): 0 leaves them.
+#[inline]
+fn ask_for_table(handle: u64, count: Option<u16>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| crate::perf_flags::env_default_on("LARP_TABLE_AHEAD", "ask for a table's records where it is set"));
+        // As many lines as a core waits for at once with room to spare; the
+        // rest follow in order, which it finds by itself.
+        const LINES: u64 = 6;
+        let bytes = count.map_or(128, |n| u64::from(n) * 32).min(LINES * 64);
+        if handle == 0 || bytes == 0 || !*ON {
+            return;
+        }
+        for line in handle / 64..=(handle.saturating_add(bytes - 1)) / 64 {
+            // SAFETY: a hint; it reads nothing and never faults.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>((line * 64) as *const i8) };
+        }
+    }
+}
+
 /// The staged slots (`crate::descriptor::stage::numbered_in`) a draw state's
 /// tables named in its host list, a bit each: named (the state's lists
 /// named the slot since it was made live, [`State::live`]), and made
@@ -8629,6 +8653,7 @@ impl State {
     ) {
         let set_idx = usize::from(compute);
         let s = slot as usize;
+        ask_for_table(handle, count);
         if self.table_slots[set_idx].len() <= s {
             self.table_slots[set_idx].resize_with(s + 1, SlotTable::default);
         }
