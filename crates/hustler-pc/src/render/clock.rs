@@ -8,6 +8,7 @@
 //! `LARP_PC_RENDER_TIMES_FILE=<file>`: one line for each frame too, to look at the slow ones by themselves ([`Frames`]).
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -17,9 +18,12 @@ use super::recorder::Open;
 use crate::d3d::err;
 
 /// Timestamps of a list at most: what comes behind the last but one counts for the kind before.
-const MARKS: usize = 64;
+/// (With 64 a list of many dispatches booked most of its time under whatever came 63rd.)
+const MARKS: usize = 1024;
 /// Lists that have some, by their number.
-const LISTS: usize = 2048;
+const LISTS: usize = 512;
+/// Marks full lists did not take.
+static FULL: AtomicU64 = AtomicU64::new(0);
 /// Kinds a report names, on the graphics queue and on the compute queue.
 const NAMED: [usize; 2] = [36, 14];
 
@@ -136,6 +140,9 @@ impl Clock {
 
     /// What is recorded from here on is work of this kind; `name` says what that is, the first time.
     pub(crate) fn mark(&self, open: &mut Open, kind: u64, name: impl FnOnce() -> String) {
+        if open.number < LISTS && open.marks.len() >= MARKS - 1 && open.marks.last() != Some(&kind) {
+            FULL.fetch_add(1, Relaxed);
+        }
         if open.number >= LISTS || open.marks.len() >= MARKS - 1 || open.marks.last() == Some(&kind) {
             return;
         }
@@ -206,7 +213,7 @@ impl Clock {
         let names = lock(&self.names);
         let frames = s.frames.max(1) as f64;
         let ms = |ticks: u64| ticks as f64 / self.rate / frames;
-        let mut text = format!("the card's time per frame over {} frames ({} lists had no clock):", s.frames, s.without);
+        let mut text = format!("the card's time per frame over {} frames ({} lists had no clock, {} marks did not fit):", s.frames, s.without, FULL.swap(0, Relaxed));
         for (n, q) in s.queues.iter().enumerate() {
             let mut kinds: Vec<(u64, u64, u64)> = s.kinds.iter().filter(|((of, _), _)| *of == n).map(|((_, k), (t, c))| (*t, *c, *k)).collect();
             kinds.sort_by_key(|k| std::cmp::Reverse(k.0));
