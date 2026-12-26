@@ -1156,8 +1156,12 @@ impl Default for DrawFlags {
                 crate::perf_flags::env_default_on("LARP_DEFER_UNREAD", "leave table entries the stage does not read for a stage that does")
             }),
             #[cfg(target_arch = "x86_64")]
+            // `LARP_STAND_PREFETCH=1` (off: finding what to ask for costs
+            // 2.8 ms a frame and saves 1.6 of waiting behind it).
             stand_prefetch: *PREFETCH.get_or_init(|| {
-                crate::perf_flags::env_default_on("LARP_STAND_PREFETCH", "prefetch staged descriptors")
+                let on = std::env::var("LARP_STAND_PREFETCH").is_ok_and(|v| v.trim() == "1");
+                tracing::info!(on, "perf: prefetch staged descriptors (LARP_STAND_PREFETCH)");
+                on
             }),
             promoted_stage_cache: promoted_stage_cache_enabled(),
             bundle_record_cache: bundle_record_cache_enabled(),
@@ -19152,14 +19156,11 @@ mod tests {
     }
 
     #[test]
-    fn streaming_and_prefetch_default_on_with_independent_opt_outs() {
+    fn streaming_defaults_on_with_an_opt_out() {
         crate::perf_flags::check_default_on(
-            "draw::tests::streaming_and_prefetch_default_on_with_independent_opt_outs",
-            ["LARP_TRANSIENT_KEEP_ON_STREAM", #[cfg(target_arch = "x86_64")] "LARP_STAND_PREFETCH"],
-            || {
-                let flags = DrawFlags::default();
-                [flags.transient_keep_on_stream, #[cfg(target_arch = "x86_64")] flags.stand_prefetch]
-            },
+            "draw::tests::streaming_defaults_on_with_an_opt_out",
+            ["LARP_TRANSIENT_KEEP_ON_STREAM"],
+            || [DrawFlags::default().transient_keep_on_stream],
         );
     }
 
