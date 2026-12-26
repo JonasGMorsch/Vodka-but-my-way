@@ -113,15 +113,29 @@ pub(super) struct Source {
 
 static SOURCE: OnceLock<Option<Source>> = OnceLock::new();
 
-fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !cfg!(feature = "diagnostics") && std::env::var("LARP_HEAP_PULL").is_ok_and(|v| v.trim() == "1"))
+/// `LARP_HEAP_PULL`: 0 off, 1 the card takes what is announced; 2 also what
+/// a large write-back leaves as it was ([`super::unchanged`]): the look for
+/// that costs the title's threads more than the copy costs the card.
+fn asked() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(feature = "diagnostics") {
+            return 0;
+        }
+        std::env::var("LARP_HEAP_PULL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
+/// Whether every announcement is marked, with no look at what it changed.
+#[inline]
+pub(super) fn takes_all() -> bool {
+    asked() == 2 && matches!(SOURCE.get(), Some(Some(_)))
 }
 
 /// Opens the title's heap `[start, start + len)`, before its range is known
 /// to those who announce.
 pub(super) fn open(start: usize, len: usize) {
-    if !asked() {
+    if asked() == 0 {
         return;
     }
     SOURCE.get_or_init(|| {

@@ -17456,6 +17456,9 @@ impl Host {
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
+        if queue == crate::queues::GRAPHICS && crate::cardzones::times() {
+            crate::cardtruth::after(self, &self.queues[queue], &self.fences[queue], || self.signal(submitted, queue).ok());
+        }
         self.signal(submitted, queue)
     }
 
@@ -21115,6 +21118,7 @@ impl HostList {
     /// (after [`Self::note_gpu_write`], which marks the list).
     pub(crate) fn note_card_write(&self, address: usize, len: usize) {
         if len != 0 {
+            crate::heapfeed::card_will_write(address, len);
             Deferred::join(&mut self.deferred().card_writes, address, address.saturating_add(len));
         }
     }

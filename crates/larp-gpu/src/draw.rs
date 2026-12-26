@@ -17272,15 +17272,20 @@ impl State {
 }
 
 /// The groups of the one-record mesh execution at title address `at`, if the
-/// title's own processor wrote them (`LARP_MESH_RECORDS`, on; `=0` off): in
-/// the fed heap, outside the ranges the card writes. On the console the card
-/// reads such a record late, yet it is final when the execution is recorded:
-/// of 5.8 million on a fast drive none was another at the submission, and
-/// 95% asked for no group at all, some 1,700 a frame that were bound and
-/// sent for nothing. None: the card is to read it.
+/// title's own processor wrote them (`LARP_MESH_RECORDS=1`; off): in the fed
+/// heap, outside the ranges the card writes and where it wrote lately.
+///
+/// Off, for trees near the camera went missing with it (seen by eye on a day
+/// drive, there with it off). Title memory was the same at the recording and
+/// at the submission for all of 5.8 million records, but that says nothing of
+/// records the card's shaders fill: title memory keeps the 0 from before.
+/// `crate::cardtruth` compares with what the card holds; not to be turned on
+/// again before that finds none. None: the card is to read it.
 #[inline]
 pub(crate) fn told_groups(at: u64, len: u64) -> Option<[u32; 3]> {
-    if len < 12 || !mesh_records() || !crate::heapfeed::holds(at, 12) || crate::heapfeed::touches_cards_own(at, 12) {
+    if len < 12 || !mesh_records() || !crate::heapfeed::holds(at, 12) || crate::heapfeed::touches_cards_own(at, 12)
+        || crate::heapfeed::card_wrote_lately(at, 12)
+    {
         return None;
     }
     let mut bytes = [0u8; 12];
@@ -17305,7 +17310,21 @@ fn a_mesh_call_past_the_hosts_limits_stays_indirect() {
 
 fn mesh_records() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::perf_flags::env_default_on("LARP_MESH_RECORDS", "mesh records of the title's own processor read at the recording, empty ones left out"))
+    *ON.get_or_init(|| {
+        let on = asked_for(std::env::var("LARP_MESH_RECORDS").ok().as_deref());
+        tracing::info!(on, "perf: mesh records of the title's own processor read at the recording, empty ones left out (LARP_MESH_RECORDS)");
+        on
+    })
+}
+
+/// On only where said so (`crate::perf_flags`' are on where nothing is said).
+fn asked_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "on"))
+}
+
+#[test]
+fn mesh_records_are_the_cards_unless_asked_for() {
+    assert!(!asked_for(None) && !asked_for(Some("0")) && !asked_for(Some("")) && asked_for(Some("1")));
 }
 
 /// What the indirect executions are (`LARP_CARD_TIMES`): the driver takes
@@ -17366,6 +17385,10 @@ pub(crate) mod indirect_kinds {
             let Some(i) = lists.iter().position(|(id, _)| *id == list) else { return };
             lists.swap_remove(i).1
         };
+        crate::cardtruth::want(records.iter().filter(|r| r.kind > 2).map(|r| crate::cardtruth::Wanted {
+            at: r.at,
+            told: [r.words[0], r.words[1], r.words[2]],
+        }));
         for r in &records {
             let times = &TIMES[usize::from(r.kind > 2)];
             if empty(r.kind, &r.words) {

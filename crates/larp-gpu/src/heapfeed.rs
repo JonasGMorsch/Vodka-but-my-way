@@ -63,6 +63,8 @@ use crate::staging::{Made, Piece, Staging, Want};
 mod compact;
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
+/// Where the card wrote not long ago.
+mod cardlast;
 /// `LARP_HEAP_PULL`: the copy queue reads title memory where it lies.
 mod pull;
 /// `LARP_HEAP_UNCHANGED`: large write-backs against what they last sent.
@@ -2857,6 +2859,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
                 "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT)"
             );
         }
+        cardlast::open(start, end - start);
         pull::open(start, end - start);
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
@@ -2883,6 +2886,17 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+}
+
+/// A list being recorded writes `[at, at + len)` of title memory on the card.
+pub(crate) fn card_will_write(at: usize, len: usize) {
+    cardlast::wrote(at, at.saturating_add(len));
+}
+
+/// Whether the card wrote in `[at, at + len)` not long ago, or a list
+/// recorded lately will: title memory does not say what is there.
+pub(crate) fn card_wrote_lately(at: u64, len: u64) -> bool {
+    cardlast::touches(at as usize, at.saturating_add(len) as usize)
 }
 
 /// Whether the mesh record at title address `at` is the title's own
@@ -3028,7 +3042,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     let end = address.saturating_add(len);
-    if !unchanged::on() {
+    if !unchanged::on() || pull::takes_all() {
         return written_all(address, end, event);
     }
     unchanged::announced((address, end), published_range(&RANGE), event == Event::WriteBack, |a, b| written_all(a, b, event));
@@ -3037,7 +3051,7 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// The card itself writes `ranges` of title memory in a submission whose
 /// uploads are taken ([`unchanged`]).
 pub(crate) fn card_wrote(ranges: &[(usize, usize)]) {
-    if unchanged::on() {
+    if unchanged::on() && !pull::takes_all() {
         unchanged::card_wrote(ranges, published_range(&RANGE));
     }
 }
@@ -3233,6 +3247,7 @@ pub(crate) fn cards_own_summary() -> (usize, usize) {
 }
 
 pub fn flipped() {
+    cardlast::frame();
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]

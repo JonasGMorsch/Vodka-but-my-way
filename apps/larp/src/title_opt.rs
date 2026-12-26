@@ -32,6 +32,7 @@ fn recomp_owns(_rva: usize) -> bool {
 }
 
 mod filters;
+mod job_log;
 mod job_wait;
 mod lookups;
 mod occluders;
@@ -1387,7 +1388,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         u8::from(tanf_on),
         u8::from(scan_on),
     );
-    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on || cuts != 0 || job_wait::wanted() || queue_put::wanted()) {
+    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on || cuts != 0 || job_wait::wanted() || job_log::wanted() || queue_put::wanted()) {
         return;
     }
     if blake3_hex != TITLE_IMAGE_BLAKE3 {
@@ -1397,6 +1398,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
 
     TITLE_BASE.store(base, Ordering::Release);
     job_wait::install(base);
+    job_log::install(base);
     queue_put::install(base);
 
     if pso_on {
