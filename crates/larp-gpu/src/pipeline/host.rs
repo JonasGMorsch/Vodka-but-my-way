@@ -1166,6 +1166,72 @@ pub(crate) struct HostPipeline {
     /// Parallel to built.stages, empty unless sharing or content replay needs it.
     pub(crate) view_uses: Box<[StageViews]>,
     pub(crate) share_inputs: bool,
+    /// Where all that a bind reads of it lies.
+    reads: Lines,
+}
+
+/// Cache lines, as distances from the first: what a bind reads of a pipeline
+/// lies in some twenty allocations made one by one, found through one another
+/// and mostly in no cache of the core. Asked for together where the title sets
+/// the pipeline, they come side by side; read at the draw, one after the other.
+#[derive(Default)]
+struct Lines {
+    first: usize,
+    rest: Box<[u32]>,
+}
+
+impl Lines {
+    /// No more than this: a sixth of a core's nearest cache.
+    const MOST: usize = 96;
+
+    fn of(stages: &[Stage], views: &[StageViews]) -> Self {
+        fn span<T: ?Sized>(lines: &mut Vec<usize>, at: &T) {
+            let (start, len) = (std::ptr::from_ref(at).cast::<u8>() as usize, std::mem::size_of_val(at));
+            if len != 0 {
+                lines.extend(start / 64..=(start + len - 1) / 64);
+            }
+        }
+        let mut lines = Vec::new();
+        let l = &mut lines;
+        span(l, stages);
+        span(l, views);
+        for stage in stages {
+            let (t, plan) = (stage.translated(), &*stage.plan);
+            span(l, &stage.shader.compile_started.translation);
+            span(l, &t.stores);
+            span(l, &t.host.user_data);
+            span(l, &t.host.user_data[..]);
+            span(l, &stage.root_cbvs[..]);
+            span(l, &stage.root_srvs[..]);
+            span(l, &stage.root_uavs[..]);
+            span(l, &stage.promoted_cbvs[..]);
+            span(l, &stage.promoted_srvs[..]);
+            span(l, &stage.promoted_table_srvs[..]);
+            span(l, &stage.promoted_table_uavs[..]);
+            span(l, &stage.promoted_samplers[..]);
+            for bundle in stage.promoted_bundle.iter().chain(&stage.promoted_uav_bundle) {
+                span(l, &bundle.entries[..]);
+            }
+            span(l, plan);
+            span(l, &plan.tables[..]);
+            for table in &plan.tables {
+                span(l, &table.named_bits[..]);
+                span(l, &table.slot_bits[..]);
+                span(l, &table.indexed[..]);
+                span(l, &table.halves[..]);
+            }
+        }
+        for view in views {
+            span(l, &view.uses[..]);
+            span(l, &view.list_sources[..]);
+        }
+        // (In the order of their use, but for those met before.)
+        let mut met = std::collections::HashSet::new();
+        lines.retain(|&line| met.insert(line));
+        lines.truncate(Self::MOST);
+        let first = lines.iter().copied().min().unwrap_or(0);
+        Self { first, rest: lines.iter().filter_map(|&line| u32::try_from(line - first).ok()).collect() }
+    }
 }
 
 /// Index into the finished stage's consumer arrays. They already carry
@@ -1567,13 +1633,32 @@ impl HostPipeline {
             [stage] if built.compute => super::rr_raw::RawSibling::of(stage, &built.root),
             _ => None,
         };
+        let reads = Lines::of(&built.stages, &view_uses);
         Some(HostPipeline {
-            built, indirect, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+            built, indirect, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs, reads,
         })
     }
 }
 
 impl HostPipeline {
+    /// Asks for all that a bind of it reads (`LARP_PLAN_AHEAD`, on).
+    #[inline]
+    pub(crate) fn ask_ahead(&self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            // SAFETY: hints; they read nothing and never fault.
+            let ask = |line: usize| unsafe { _mm_prefetch::<_MM_HINT_T0>((line * 64) as *const i8) };
+            let own = std::ptr::from_ref(self) as usize;
+            for line in own / 64..=(own + size_of::<Self>() - 1) / 64 {
+                ask(line);
+            }
+            for &line in &self.reads.rest {
+                ask(self.reads.first + line as usize);
+            }
+        }
+    }
+
     /// The pipeline a dispatch under `token` runs: the raw form while the frame is raw.
     #[inline]
     pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {

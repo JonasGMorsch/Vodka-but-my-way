@@ -5327,6 +5327,15 @@ impl StagedMemo {
     }
 }
 
+/// `LARP_PLAN_AHEAD` (on; 0 is off): what a bind reads of a pipeline is asked
+/// for where the title sets it (`HostPipeline::ask_ahead`).
+#[inline]
+fn plan_ahead() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::perf_flags::env_default_on("LARP_PLAN_AHEAD", "ask for a pipeline's plan where it is set"));
+    *ON
+}
+
 /// A table just set is read at the draw behind it, its records written by
 /// another thread and in no cache of this one: ask for them now, while the
 /// other arguments are set. `LARP_TABLE_AHEAD=1`
@@ -8437,6 +8446,15 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+    }
+
+    /// Before [`State::set_pipeline`] of a pipeline known to live (its first
+    /// bind was just looked at): asks for what its next bind reads.
+    #[inline]
+    pub(crate) fn ask_for_pipeline(&self, pipeline: This) {
+        if self.pipeline != pipeline as usize && plan_ahead() && let Some(p) = crate::pipeline::peek_host_pipeline(pipeline) {
+            p.ask_ahead();
+        }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {

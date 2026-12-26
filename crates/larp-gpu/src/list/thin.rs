@@ -5428,7 +5428,10 @@ fn translate_run<'a>(
                 let _zone = larp_tracy::zone_fine!("list: set pipeline");
                 let pipeline = word(w, 0) as This;
                 crate::pipeline::bound(pipeline);
-                super::with_back_state(back, |_, s| s.set_pipeline(pipeline));
+                super::with_back_state(back, |_, s| {
+                    s.ask_for_pipeline(pipeline);
+                    s.set_pipeline(pipeline)
+                });
             }
             TABLE => {
                 let _zone = larp_tracy::zone_fine!("list: table");
