@@ -206,6 +206,8 @@ struct Backing {
     leaving: VecDeque<(u64, u64)>,
     /// In which frame each of those was left the last time.
     left: HashMap<u64, u64>,
+    /// Streamed ranges to put memory behind ahead of use ([`Space::want_back`]): address, bytes, and whether they stay for good.
+    wanted: VecDeque<(u64, u64, bool)>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -286,6 +288,8 @@ struct Part {
     granules: Box<[AtomicUsize]>,
     /// Whether the window before the granule's own has it too (in its second half: something that crosses the seam lies there).
     also_before: Box<[AtomicBool]>,
+    /// A granule whose memory stays for good ([`Space::back_for_good`]).
+    pinned: Box<[AtomicBool]>,
     /// For each granule the block of the title's own memory that stands for it (its number and one, and [`LOOSE`] or [`NAMED`]; 0: none).
     shown_at: Box<[AtomicU16]>,
     /// How often each granule was written, or got other memory.
@@ -495,6 +499,7 @@ impl Space {
                 meant: HashMap::new(),
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
+                wanted: VecDeque::new(),
             }),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
@@ -524,6 +529,7 @@ impl Space {
                 in_earlier: (0..PER).map(|_| AtomicU8::new(0)).collect(),
                 granules: (0..PER).map(|_| AtomicUsize::new(0)).collect(),
                 also_before: (0..PER).map(|_| AtomicBool::new(false)).collect(),
+                pinned: (0..PER).map(|_| AtomicBool::new(false)).collect(),
                 shown_at: (0..PER).map(|_| AtomicU16::new(0)).collect(),
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
                 second: (0..PER).map(|_| AtomicU32::new(0)).collect(),
@@ -1042,6 +1048,54 @@ impl Space {
         self.back_locked(&mut self.lock(), address, len, false)
     }
 
+    /// Puts memory behind the bytes and keeps it there for good: a buffer that leaves them later does not hand their tiles back. The engine
+    /// takes a region of its streamed memory before it reads the file into it (`system::streamed`), so mapping there runs before any list uses it.
+    pub(crate) fn back_for_good(&self, address: u64, len: u64) -> Result<(), String> {
+        if len == 0 || !Self::holds(address, len) || len > STEP {
+            return Ok(());
+        }
+        let mut b = self.lock();
+        self.back_locked(&mut b, address, len, false)?;
+        self.pin_locked(&mut b, address, len);
+        Ok(())
+    }
+
+    fn pin_locked(&self, b: &mut Backing, address: u64, len: u64) {
+        for (g, _) in Self::touched(address, len) {
+            let p = self.part_of(g / PER);
+            if !p.pinned[(g % PER) as usize].swap(true, Acquire) {
+                *b.held.entry(g).or_default() += 1;
+            }
+        }
+    }
+
+    /// Writes down streamed bytes that will be used soon, for the worker thread to put memory behind them (in pieces, creating heaps ahead
+    /// there, never on the thread that loads the files). `pin`: the memory stays for good ([`Self::back_for_good`]).
+    pub(crate) fn want_back(&self, address: u64, len: u64, pin: bool) {
+        if len == 0 || !Self::holds(address, len) || len > STEP {
+            return;
+        }
+        if !self.worker.load(Acquire) {
+            let _ = if pin { self.back_for_good(address, len) } else { self.back(address, len) };
+            return;
+        }
+        const PIECE: u64 = 16 << 20;
+        let end = address + len;
+        let (mut at, mut push) = (address, false);
+        {
+            let mut b = self.lock();
+            while at < end {
+                let piece = (end - at).min(PIECE);
+                b.wanted.push_back((at, piece, pin));
+                at += piece;
+                push = true;
+            }
+        }
+        if push {
+            self.called.notify_one();
+        }
+    }
+
     /// A buffer lies in the bytes from now on that only the card uses, and the processor where the engine says so: memory stands behind them until it
     /// is let go. `Ok(true)`: some of them were the title's own memory shown in place, and are the card's now, elsewhere: whatever names them by the
     /// card's address has to be told.
@@ -1152,7 +1206,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free.len() < LOW || !b.wanted.is_empty() || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1179,12 +1233,12 @@ impl Space {
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
     fn round(&self, wait: bool) -> Result<bool, String> {
-        let (gone, more) = {
+        let (gone, more, wanted) = {
             let mut b = self.lock();
             loop {
                 let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
-                if more || !gone.is_empty() {
-                    break (gone, more);
+                if more || !gone.is_empty() || !b.wanted.is_empty() {
+                    break (gone, more, b.wanted.pop_front());
                 }
                 if !wait {
                     return Ok(false);
@@ -1197,6 +1251,15 @@ impl Space {
             let heap = self.heap_of(heap_bytes(), UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
             self.counts.ahead.fetch_add(1, Relaxed);
             Self::deal(&mut self.lock(), heap);
+        }
+        if let Some((address, len, pin)) = wanted {
+            let mut b = self.lock();
+            match self.back_locked(&mut b, address, len, false) {
+                Ok(()) if pin => self.pin_locked(&mut b, address, len),
+                Ok(()) => {}
+                // (Memory is short or the range lies elsewhere: whoever needs it later asks again through the usual way.)
+                Err(why) => tracing::debug!(why, "streamed memory was not put behind ahead of use"),
+            }
         }
         Ok(true)
     }
@@ -1810,6 +1873,29 @@ mod tests {
         assert!(space.place(60 * gib).is_none() && space.va(60 * gib) == 0);
         assert!(space.place_of_any(60 * gib + 8).is_some_and(|p| p.1 == 8) && !space.backed(60 * gib, 4) && space.place_of_any(SPAN).is_none());
         println!("{}", space.line());
+    }
+
+    #[test]
+    fn memory_backed_for_good_stays_and_serves_later_buffers() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let a = 5u64 << 30;
+        space.back_for_good(a, 2 * GRANULE).expect("backed for good");
+        assert!(space.backed(a, 8));
+        let first = space.pointer(a).expect("memory behind it");
+        (0..3 * FRAMES).for_each(|_| {
+            space.frame();
+        });
+        assert!(space.backed(a, 2 * GRANULE), "nothing held it and it stays");
+        space.hold(a, 3 * GRANULE).expect("held");
+        space.let_go(a, 3 * GRANULE);
+        (0..2 * FRAMES).for_each(|_| {
+            space.frame();
+        });
+        assert!(space.backed(a, 2 * GRANULE), "a buffer that left does not hand it back");
+        assert_eq!(space.pointer(a), Some(first), "the next buffer gets the same memory");
+        assert!(!space.backed(a + 2 * GRANULE, GRANULE), "what was not backed for good is free again");
+        assert_eq!(space.counts.given_back.load(Relaxed), GRANULE);
     }
 
     #[test]

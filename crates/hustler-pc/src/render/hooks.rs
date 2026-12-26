@@ -837,6 +837,11 @@ pub(super) fn streamed_out(address: usize, bytes: usize) {
     listening("streamed memory's end", |s| s.buffers.streamed_out(address as u64, bytes as u64));
 }
 
+/// The engine has taken streamed memory: have the space's worker put card memory behind it ahead of its first use, for good if `pin`.
+pub(super) fn streamed_in(address: usize, bytes: usize, pin: bool) {
+    listening("streamed memory's start", |s| s.r.space.want_back(address as u64, bytes.max(1) as u64, pin));
+}
+
 /// The engine fills the vertices of a mesh it changes (a car's dents, say) in three functions, and without a lock. The mesh keeps its copy of now at
 /// +32, and that its vertex buffer at +32.
 fn vertices(as_it_was: &AtomicUsize, mesh: usize, b: u64, c: u64, d: u64) -> u64 {

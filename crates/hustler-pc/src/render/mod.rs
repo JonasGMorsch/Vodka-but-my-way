@@ -200,3 +200,24 @@ pub(crate) fn landed(landing: Landing, bytes: usize, ok: bool) {
 pub(crate) fn memory_goes(address: usize, bytes: usize) {
     hooks::streamed_out(address, bytes);
 }
+
+/// `LARP_PC_BACK_STREAMED=1`: the engine has taken a region of its streamed memory, before it reads the file into it. Put card memory
+/// behind it then: no tile mappings are waited for while a street is drawn.
+fn back_streamed() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_BACK_STREAMED").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// `LARP_PC_BACK_STREAMED_PIN=1`: that memory stays for good, even after the buffers in it leave (the next buffer at the same address finds
+/// it there and never waits for a mapping again). Without it, a buffer that leaves hands its tiles back some frames later as usual.
+fn back_streamed_pin() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_BACK_STREAMED_PIN").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// Streamed memory has been handed out, at `address` for `bytes` bytes.
+pub(crate) fn memory_comes(address: usize, bytes: usize) {
+    if back_streamed() {
+        hooks::streamed_in(address, bytes, back_streamed_pin());
+    }
+}

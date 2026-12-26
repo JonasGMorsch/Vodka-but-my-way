@@ -440,6 +440,12 @@ impl Pool {
             list.put(i, at);
         }
         list.put_first();
+        // (`LARP_PC_BACK_STREAMED=1`): card memory is put behind the card's chunks now, before anything reads or draws them.
+        for i in 0..list.count() {
+            if list.side(i) == Side::Card {
+                crate::render::memory_comes(list.address(i), list.bytes(i) as usize);
+            }
+        }
         self.counts.out += 1;
         true
     }
