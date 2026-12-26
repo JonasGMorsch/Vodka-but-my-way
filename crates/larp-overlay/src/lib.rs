@@ -27,6 +27,16 @@ pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};
 
+/// A panel as it lies over a picture, for whoever blends it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Flat {
+    /// Its upper left corner in the picture.
+    pub at: [u32; 2],
+    pub size: [u32; 2],
+    /// Row by row: blue in the lowest byte, green, red, and how much it covers. The colours are multiplied by that.
+    pub texels: Vec<u32>,
+}
+
 /// A number with its thousands separated: "3,798".
 pub fn count(value: u64) -> String {
     let mut digits = value.to_string();

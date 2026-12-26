@@ -21,7 +21,7 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn new(place: Place, size: (u32, u32)) -> Self {
+    pub(super) fn new(place: Place, size: (u32, u32)) -> Self {
         let (percent, position) = match place {
             Place::Corner => (super::panel_scale(), super::panel_position()),
             Place::Middle => (super::menu_scale(), PanelPosition::TopLeft),

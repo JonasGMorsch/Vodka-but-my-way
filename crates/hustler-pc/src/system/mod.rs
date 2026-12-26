@@ -36,8 +36,14 @@ pub struct Game<'a> {
     pub temporary: PathBuf,
     /// Where textures are kept as they are once unpacked, and how many bytes of them; nothing: they are unpacked each time.
     pub unpacked: Option<(PathBuf, u64)>,
+    /// Where the older layer keeps the same: it is read there too.
+    pub lent: Option<PathBuf>,
     /// How many bytes of the world the game should aim to have in memory; nothing: as many as it wants to.
     pub stream_budget: Option<u64>,
+    /// Has Intel's frame generation make its lists for a compute queue, and says whether it does.
+    pub intel_computes: fn(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool,
+    /// What lies over a picture of this size: the performance panel, the menu, notices.
+    pub panels: fn([u32; 2]) -> Vec<std::sync::Arc<larp_overlay::Flat>>,
     /// Who gets the window's messages for keys and the mouse.
     pub messages: Messages,
     /// Ends the game in good order.
@@ -89,9 +95,11 @@ pub(crate) fn roomy(folder: &Path) -> bool {
 /// The program of [`crate::title::BUILD`], which `info` describes, is mapped at `base`; its imports are bound and nothing of it runs yet.
 pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game<'_>) -> Result<(), String> {
     BASE.store(base, Relaxed);
+    let _ = crate::panels::OVER.set(game.panels);
+    let _ = crate::render::INTEL_COMPUTES.set(game.intel_computes);
     let asked = streamed::Asked { target: game.stream_budget, awaited: reads::into };
     let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
-        let store = store::Store::open(folder, *bytes);
+        let store = store::Store::open(folder, *bytes).map(|store| if let Some(lent) = &game.lent { store.lent(lent) } else { store });
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
     });
     reads::install(std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6), store)?;

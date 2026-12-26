@@ -5,6 +5,11 @@
 //! the name. `index.bin` has an entry of a fixed size for each: the key, where it begins, three lengths and sums, and a sum over the entry. It is
 //! written behind the data, so whatever the program was doing when it ended, an entry is whole or it is none. Both begin with sixteen letters and
 //! a sum over the unpacking code and its tables: with another one, they start anew.
+//!
+//! Unzipped streams are kept the same way, from [`STREAM`] bytes on. The older layer keeps both in files laid out alike, streams in pairs of
+//! `zlib-<number>.dat` and `.idx`: what it has is read from there ([`Store::lent`]) and neither written again nor touched.
+//!
+//! A sum is looked at once in a run. After that the bytes go from Windows straight to their place.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -12,7 +17,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -33,6 +38,10 @@ const ENTRY: usize = KEY + 8 + 4 * 4;
 const MARK: u32 = u32::from_le_bytes(*b"LDSR");
 /// The mark, the name's length, the key.
 const HEAD: usize = 4 + 4 + KEY;
+/// A stream of fewer bytes is unpacked sooner than it is looked up and read.
+pub(super) const STREAM: u32 = 16 << 10;
+/// What stands for the format in the key of a stream.
+const STREAMS: u32 = 1;
 /// So many bytes may wait to be written. What is more is not kept.
 const WAITING: usize = 64 << 20;
 
@@ -41,13 +50,13 @@ const WAITING: usize = 64 << 20;
 pub(super) struct Key([u8; KEY]);
 
 impl Key {
-    pub(super) fn new(file: &File, at: u64, stored: u32, bytes: u32, format: u8) -> Key {
+    pub(super) fn new(file: &File, at: u64, stored: u32, bytes: u32, format: Option<u8>) -> Key {
         let name = file.name.bytes().fold(0xCBF2_9CE4_8422_2325, |sum: u64, byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3));
         let mut key = [0; KEY];
         for (place, word) in key[..32].chunks_exact_mut(8).zip([name, file.bytes, file.time, at]) {
             place.copy_from_slice(&word.to_le_bytes());
         }
-        for (place, word) in key[32..].chunks_exact_mut(4).zip([stored, 0, bytes, u32::from(format) << 1]) {
+        for (place, word) in key[32..].chunks_exact_mut(4).zip([stored, 0, bytes, format.map_or(STREAMS, |f| u32::from(f) << 1)]) {
             place.copy_from_slice(&word.to_le_bytes());
         }
         Key(key)
@@ -61,6 +70,22 @@ struct Place {
     name: u32,
     bytes: u32,
     sum: u32,
+    /// The file it is in: 0 ours, then the lent ones.
+    of: u16,
+}
+
+/// One that is there.
+#[derive(Debug)]
+struct Known {
+    place: Place,
+    /// Its sum was right in this run.
+    right: AtomicBool,
+}
+
+impl From<Place> for Known {
+    fn from(place: Place) -> Known {
+        Known { place, right: AtomicBool::new(false) }
+    }
 }
 
 impl Place {
@@ -84,7 +109,7 @@ impl Place {
     /// Nothing: this is no whole entry.
     fn of(entry: &[u8]) -> Option<(Key, Place)> {
         let word = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap_or_default());
-        let place = Place { at: u64::from(word(KEY)) | u64::from(word(KEY + 4)) << 32, name: word(KEY + 8), bytes: word(KEY + 12), sum: word(KEY + 16) };
+        let place = Place { at: u64::from(word(KEY)) | u64::from(word(KEY + 4)) << 32, name: word(KEY + 8), bytes: word(KEY + 12), sum: word(KEY + 16), of: 0 };
         (crc32(0, &entry[..ENTRY - 4]) == word(ENTRY - 4)).then_some((Key(entry[..KEY].try_into().ok()?), place))
     }
 
@@ -117,7 +142,9 @@ struct Queue {
 pub(super) struct Store {
     /// The data once more, for reading.
     data: File,
-    known: RwLock<HashMap<Key, Place>>,
+    /// The older layer's files.
+    lent: Vec<File>,
+    known: RwLock<HashMap<Key, Known>>,
     queue: Mutex<Queue>,
     more: Condvar,
     files: Mutex<Files>,
@@ -203,7 +230,8 @@ impl Store {
         tracing::info!("files: {} textures of earlier runs, {} MiB, in {}", known.len(), ends[0] >> 20, folder.display());
         Ok(Store {
             data: File::open(&path, "")?,
-            known: RwLock::new(known),
+            lent: Vec::new(),
+            known: RwLock::new(known.into_iter().map(|(key, place)| (key, Known::from(place))).collect()),
             queue: Mutex::default(),
             more: Condvar::new(),
             files: Mutex::new(Files { data, index, ends }),
@@ -213,9 +241,47 @@ impl Store {
         })
     }
 
+    /// With what the older layer kept in this folder, which stays as it is.
+    pub(super) fn lent(mut self, folder: &Path) -> Store {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
+            .map(|all| all.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "idx")).collect())
+            .unwrap_or_default();
+        found.sort_unstable();
+        let pairs = std::iter::once(["index.bin", "data.bin"].map(|n| folder.join(n))).chain(found.into_iter().map(|p| [p.clone(), p.with_extension("dat")]));
+        let known = self.known.get_mut().unwrap_or_else(|e| e.into_inner());
+        let (before, mut bytes) = (known.len(), 0);
+        for [index, data] in pairs {
+            let begins = |path: &Path| {
+                let mut head = [0; START];
+                let file = OpenOptions::new().read(true).open(path)?;
+                Ok::<_, io::Error>(matches!(file.seek_read(&mut head, 0), Ok(START)) && head == start())
+            };
+            if !matches!((begins(&index), begins(&data)), (Ok(true), Ok(true))) {
+                continue;
+            }
+            let path: Vec<u16> = data.as_os_str().encode_wide().chain([0]).collect();
+            let (Ok(entries), Ok(file), Ok(there)) = (std::fs::read(&index), File::open(&path, ""), std::fs::metadata(&data)) else { continue };
+            self.lent.push(file);
+            let of = self.lent.len() as u16;
+            for (key, place) in entries[START..].chunks_exact(ENTRY).filter_map(Place::of) {
+                if place.at >= START as u64 && place.at.saturating_add(place.all() as u64) <= there.len() {
+                    known.entry(key).or_insert_with(|| Known::from(Place { of, ..place }));
+                }
+            }
+            bytes += there.len();
+        }
+        tracing::info!("files: {} more things of the older layer's, unpacked, {} MiB in {} files of {}", known.len() - before, bytes >> 20, self.lent.len(), folder.display());
+        self
+    }
+
     /// Puts what was kept for `key` into `out`, and says how many bytes it has.
     pub(super) fn get(&self, key: &Key, name: &str, out: &mut [u8], room: &mut Vec<u8>) -> Option<usize> {
-        let place = *self.known.read().unwrap_or_else(|e| e.into_inner()).get(key)?;
+        let (place, right) = self.known.read().unwrap_or_else(|e| e.into_inner()).get(key).map(|k| (k.place, k.right.load(Relaxed)))?;
+        let data = if place.of == 0 { &self.data } else { &self.lent[usize::from(place.of) - 1] };
+        if right && place.bytes as usize <= out.len() {
+            let from = place.at + (HEAD + place.name as usize) as u64;
+            return data.read(from, &mut out[..place.bytes as usize]).is_ok().then_some(place.bytes as usize);
+        }
         let (all, bytes) = (place.all(), place.bytes as usize);
         if room.len() < all {
             room.resize(all, 0);
@@ -223,7 +289,7 @@ impl Store {
         let there = &mut room[..all];
         let right = bytes <= out.len()
             && place.name as usize == name.len()
-            && self.data.read(place.at, there).is_ok()
+            && data.read(place.at, there).is_ok()
             && there[..all - bytes] == place.head(key, name)
             && crc32(0, &there[all - bytes..]) == place.sum;
         if !right {
@@ -231,6 +297,9 @@ impl Store {
             return None;
         }
         out[..bytes].copy_from_slice(&there[all - bytes..]);
+        if let Some(known) = self.known.read().unwrap_or_else(|e| e.into_inner()).get(key) {
+            known.right.store(true, Relaxed);
+        }
         Some(bytes)
     }
 
@@ -279,7 +348,7 @@ impl Store {
         let mut end = files.ends[0];
         let (mut entries, mut places, mut keys) = (Vec::new(), Vec::new(), HashSet::new());
         for New { key, name, bytes } in new {
-            let place = Place { at: end, name: name.len() as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
+            let place = Place { at: end, name: name.len() as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes), of: 0 };
             let there = self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(key) || !keys.insert(*key);
             if there || end + place.all() as u64 > self.most {
                 continue;
@@ -287,7 +356,7 @@ impl Store {
             write_at(&files.data, &[&place.head(key, name)[..], bytes].concat(), end)?;
             end += place.all() as u64;
             entries.extend_from_slice(&place.entry(key));
-            places.push((*key, place));
+            places.push((*key, Known::from(place)));
         }
         write_at(&files.index, &entries, files.ends[1])?;
         files.ends = [end, files.ends[1] + entries.len() as u64];
@@ -298,7 +367,7 @@ impl Store {
 
     pub(super) fn line(&self) -> String {
         let known = self.known.read().unwrap_or_else(|e| e.into_inner()).len();
-        format!("{known} textures kept, {} of them new, {} MiB", self.new.load(Relaxed), lock(&self.files).ends[0] >> 20)
+        format!("{known} textures and streams kept, {} of them new, {} MiB", self.new.load(Relaxed), lock(&self.files).ends[0] >> 20)
     }
 }
 

@@ -67,12 +67,12 @@ unsafe extern "system" fn present1(this: *mut c_void, interval: u32, flags: u32,
 }
 
 /// Watches the presents from here on, for the rest of the run.
-pub(super) fn watch(factory: &IDXGIFactory5, queue: &ID3D12CommandQueue) -> Result<(), String> {
+pub(super) fn watch(factory: &IDXGIFactory5, device: &ID3D12Device) -> Result<(), String> {
     static DONE: OnceLock<Result<(), String>> = OnceLock::new();
-    DONE.get_or_init(|| put(factory, queue)).clone()
+    DONE.get_or_init(|| put(factory, device)).clone()
 }
 
-fn put(factory: &IDXGIFactory5, queue: &ID3D12CommandQueue) -> Result<(), String> {
+fn put(factory: &IDXGIFactory5, device: &ID3D12Device) -> Result<(), String> {
     if on("LARP_XESS_AS_IT_COMES") {
         return Ok(());
     }
@@ -89,7 +89,9 @@ fn put(factory: &IDXGIFactory5, queue: &ID3D12CommandQueue) -> Result<(), String
     // SAFETY: a chain without a window, only for its class's table; that stays as long as DXGI does. A place in it is written as a whole, with a function of
     // the type it has, and what stood there is known before.
     unsafe {
-        let chain = factory.CreateSwapChainForComposition(queue, &desc, None).map_err(err("a chain to see DXGI's presents by"))?;
+        // (A queue of its own: a chain of DXGI's wants a graphics one, which the shown pictures' need not be.)
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).map_err(err("a queue to see DXGI's presents by"))?;
+        let chain = factory.CreateSwapChainForComposition(&queue, &desc, None).map_err(err("a chain to see DXGI's presents by"))?;
         let table = *chain.as_raw().cast::<*mut usize>();
         for (i, ours) in [present as *const () as usize, present1 as *const () as usize].into_iter().enumerate() {
             let place = table.add(PLACES[i]);

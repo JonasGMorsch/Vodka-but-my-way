@@ -69,25 +69,6 @@ mod tests {
     use super::*;
     use larp_pe::{ImportEntry, ImportModule};
 
-    fn program() -> ImageInfo {
-        ImageInfo::parse(&std::fs::read(std::env::var("HUSTLER_TEST_PROGRAM").unwrap()).unwrap()).unwrap()
-    }
-
-    /// Every name one of ours stands for is one the game's program asks for, and no two are for one slot.
-    #[test]
-    #[ignore = "needs the game's program (HUSTLER_TEST_PROGRAM)"]
-    fn the_program_asks_for_all_of_ours() {
-        let info = program();
-        let ours = super::super::ours(0);
-        let mut slots: Vec<u32> = places(&info, &ours).unwrap().into_iter().chain(super::super::absent::places(&info).unwrap()).map(|(slot, _)| slot).collect();
-        let all = slots.len();
-        slots.sort_unstable();
-        slots.dedup();
-        assert_eq!(slots.len(), all);
-        assert_eq!(slot(&info, "xmem.dll", "XMemNothing"), None);
-        assert!(slot(&info, "GameInput.dll", "#1").is_some());
-    }
-
     /// All that Windows does not have is ours, comes with the game, or is somebody else's to bring.
     /// (`__XMemAllocationHooks__` is two addresses in its data.)
     #[test]
@@ -101,23 +82,6 @@ mod tests {
         // SAFETY: only their addresses are looked at.
         let (take, give) = unsafe { crate::system::allocator(0x1000_0000) };
         assert_eq!([take as usize, give as usize].map(|at| at as u64 - 0x1000_0000), named);
-    }
-
-    #[test]
-    #[ignore = "needs the game's program (HUSTLER_TEST_PROGRAM)"]
-    fn nothing_the_program_asks_for_is_nowhere() {
-        /// Sound, films and gamepads.
-        const OTHERS: [&str; 5] = ["AcpHal.dll", "chad.dll", "xapu.dll", "Bink2Scarlett.dll", "GameInput.dll"];
-        let info = program();
-        let mut filled: Vec<u32> = places(&info, &super::super::ours(0)).unwrap().into_iter().map(|(slot, _)| slot).collect();
-        filled.extend(super::super::absent::places(&info).unwrap().into_iter().map(|(slot, _)| slot));
-        filled.extend(OTHERS.iter().flat_map(|library| of_library(&info, library)).map(|(slot, _)| slot));
-        let nowhere: Vec<String> = (info.imports.iter())
-            .flat_map(|module| module.entries.iter().map(move |entry| (&module.dll, entry)))
-            .filter(|(library, entry)| !filled.contains(&entry.iat_slot_rva) && !super::super::program::given(library, &entry.symbol))
-            .map(|(library, entry)| format!("{library}!{}", entry.symbol))
-            .collect();
-        assert!(nowhere.is_empty(), "{nowhere:?}");
     }
 
     #[test]

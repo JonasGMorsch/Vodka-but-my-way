@@ -191,11 +191,15 @@ impl Paced {
         format: DXGI_FORMAT,
         intel: Option<u32>,
     ) -> Result<Paced, String> {
-        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
+        // (Intel's pictures between are dispatches only: on a compute queue the engine's drawing goes on beside them. `LARP_XEFG_QUEUE=graphics`: not so.)
+        let computes = intel.is_some() && std::env::var("LARP_XEFG_QUEUE").as_deref() != Ok("graphics") && xess::there() && super::super::INTEL_COMPUTES.get().is_some_and(|make| make(device));
+        let kind = if computes { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+        tracing::info!("frame generation: shown from a {} queue", if computes { "compute" } else { "graphics" });
+        let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
         // SAFETY: a plain creation.
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue to show from"))?;
         let chain = Chain::new(device, &queue, window, size, format, intel)?;
-        let show = Show { chain, queue, air: Air::new(device, D3D12_COMMAND_LIST_TYPE_DIRECT)? };
+        let show = Show { chain, queue, air: Air::new(device, kind)? };
         let shared = Arc::new(Shared { line: Mutex::default(), told: Condvar::new(), show: Mutex::new(show), generated: AtomicU64::new(0) });
         let work = {
             let (shared, device) = (shared.clone(), device.clone());

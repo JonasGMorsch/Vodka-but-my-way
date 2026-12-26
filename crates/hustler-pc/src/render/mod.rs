@@ -116,6 +116,9 @@ pub fn contact_sheet(path: &std::path::Path) {
 }
 
 /// The function that stands for one of the console's library for its upscaler, if there is FSR.
+/// Who makes Intel's frame generation work on a compute queue ([`crate::system::Game::intel_computes`]).
+pub(crate) static INTEL_COMPUTES: std::sync::OnceLock<fn(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool> = std::sync::OnceLock::new();
+
 pub(crate) fn upscaler(name: &str) -> Option<usize> {
     hooks::upscaler::import(name)
 }

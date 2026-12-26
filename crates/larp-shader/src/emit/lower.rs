@@ -469,7 +469,7 @@ pub(super) fn with_mesh_inputs<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T
     f()
 }
 
-fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8)> {
+pub(super) fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8)> {
     let mut id = 0;
     outputs.iter().map(|out| {
         let mut cols = out.cols;

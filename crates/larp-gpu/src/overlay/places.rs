@@ -92,6 +92,13 @@ impl Place {
         drop(previous);
     }
 
+    /// What is to be drawn at this place now.
+    pub(super) fn job(self, output: Output, room: Room) -> Option<Arc<Job>> {
+        let slot = self.slot();
+        let slot = slot.as_ref()?;
+        Some(Arc::new(Job { scene: slot.scene.clone(), output, room, pool: slot.pool.clone() }))
+    }
+
     pub(super) fn panel(self, host: &Host, output: Output, room: Room) -> Option<(Arc<Prepared>, Arc<Job>)> {
         let mut guard = self.slot();
         let slot = guard.as_mut()?;
@@ -173,13 +180,45 @@ impl Job {
 
     /// A failure to fit or a caught panic is cached. Transient failures retry next present.
     fn draw(&self, host: &Host) -> Result<Option<Arc<Prepared>>, ()> {
+        let Some((picture, fit)) = self.picture() else { return Ok(None) };
+        copy::prepare(host, &self.pool, self.output, &picture, fit).map(Some).ok_or(())
+    }
+
+    /// Whether `other` asks for the very same picture.
+    pub(super) fn same(&self, other: &Job) -> bool {
+        Arc::ptr_eq(&self.scene, &other.scene) && self.output == other.output && self.room == other.room
+    }
+
+    /// Whether this one's picture may stay on the screen until `other`'s is drawn.
+    pub(super) fn fits(&self, other: &Job) -> bool {
+        self.same(other)
+            || self.output.size == other.output.size
+                && self.output.position == other.output.position
+                && !matches!(&*other.scene, Scene::Notice(_))
+    }
+
+    /// The picture by itself; nothing if it does not fit.
+    pub(super) fn flat(&self) -> Option<larp_overlay::Flat> {
+        let (picture, fit) = self.picture()?;
+        if picture.width + fit.x > self.output.size.0 || picture.height + fit.y > self.output.size.1 {
+            return None;
+        }
+        let texel = |(&[r, g, b], &a): (&[u8; 3], &u8)| u32::from_le_bytes([b, g, r, a]);
+        Some(larp_overlay::Flat {
+            at: [fit.x, fit.y],
+            size: [picture.width, picture.height],
+            texels: picture.pixels.iter().zip(&picture.alpha).map(texel).collect(),
+        })
+    }
+
+    fn picture(&self) -> Option<(larp_overlay::Picture, fit::Fit)> {
         let size = self.output.size;
         let fit = match &*self.scene {
             Scene::Settings(_) => fit::settings(size, self.output.percent),
             Scene::Perf(view) => fit::corner(size, view.size(), self.output.percent, self.output.position),
             Scene::Notice(view) => fit::notice(size, self.room, view),
         };
-        let Some(fit) = fit else { return Ok(None) };
+        let fit = fit?;
         static THEME: OnceLock<Theme> = OnceLock::new();
         let theme = THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()));
         let theme = &theme.for_opacity(self.output.opacity);
@@ -188,7 +227,7 @@ impl Job {
             Scene::Perf(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
             Scene::Notice(view) => view.draw_with_opacity(theme, fit.scale, fit.most, self.output.opacity),
         };
-        copy::prepare(host, &self.pool, self.output, &picture, fit).map(Some).ok_or(())
+        Some((picture, fit))
     }
 }
 

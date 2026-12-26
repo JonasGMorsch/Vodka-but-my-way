@@ -1,0 +1,30 @@
+# Which programs are ours on an AMD card, over CoinToss's render.pack of v1.0.0; measured on a RX 7900 XT, 24 December 2026.
+* 0
+* 1
+* 2
+* 4
+ab5455fc6abb804f 3
+962a7cfc5520cf4f 3
+488b12f581b37bfc 3
+7b2c3c1db2298f44 3
+04d46e7934e1fe24 3
+be87288ad49b521b 3
+1f8e2bb1d26f9a53 3
+6d7fe7745ab9c6d8 3
+8d7bf99583310094 3
+5c6224a6bc3a4066 3
+5cf00dc39042edaf 3
+9d1d228b02e56a96 3
+bfad8c6743ac5977 3
+0a5ecfee6b79e13b 3
+0e90505eff274aa4 3
+2bf91065944bcff4 3
+d3c2bcd69864ab66 3
+2809db6c31de483d 3
+191ecaed66eea3b1 3
+e535cfd7baac93b8 3
+# These stay the pack's: the first makes car windows dark, the others belong together.
+-b37565055f2f7d3b 2
+-573d1857e903fab5 2
+-cf43bdbfc75c9296 4
+-656fdcac1e85f2ea 4

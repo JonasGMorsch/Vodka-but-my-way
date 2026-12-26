@@ -13,7 +13,7 @@ use larp_formats::bcpack::{self, Tables};
 use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddressAll};
 
 use super::files::File;
-use super::store::{Key, Store};
+use super::store::{Key, STREAM, Store};
 use crate::render::{Landing, landed, landing};
 
 /// What was done to a file's bytes, and has to be undone.
@@ -356,8 +356,8 @@ impl Reads {
         }
         let Room { packed, other, unpacker } = room;
         let key = match (read.packing, read.from, &self.store) {
-            (Packing::Blocks(format), Source::File(file, at), Some(store)) => {
-                let key = Key::new(file, at, read.stored, read.bytes, format);
+            (packing @ (Packing::Blocks(_) | Packing::Stream), Source::File(file, at), Some(store)) if packing != Packing::Stream || read.bytes >= STREAM => {
+                let key = Key::new(file, at, read.stored, read.bytes, if let Packing::Blocks(format) = packing { Some(format) } else { None });
                 let began = Instant::now();
                 let n = store.get(&key, &file.name, out, other);
                 self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);

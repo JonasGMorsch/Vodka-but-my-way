@@ -1,0 +1,21 @@
+[package]
+name = "hustler-pack"
+description = "Makes render.pack and render.pipelines out of the shader containers a run of the older layer kept of the user's own game."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "make-pack"
+path = "src/main.rs"
+
+[dependencies]
+# (The reader of what is written here: every program is read back before it goes into the file.)
+hustler-pc.workspace = true
+larp-shader.workspace = true
+blake3.workspace = true
+
+[lints]
+workspace = true

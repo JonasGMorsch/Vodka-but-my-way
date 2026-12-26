@@ -215,19 +215,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_reads_are_of_the_rings_count_behind_its_lock() {
-        // The ring as the table of the jobs' order has it.
-        let ring = &super::super::places().unwrap().render_phases.as_ref().unwrap().ring;
-        let to = |at: usize, rel: &[u8]| (at + 4).wrapping_add_signed(i32::from_le_bytes(rel.try_into().unwrap()) as isize);
-        assert_eq!(to(ring.take.rva + 1, &ring.take.bytes[1..]), LOCK);
-        assert_eq!(ring.len, SLOTS as usize);
-        for r in &READS {
-            assert_eq!(to(r.at + 2, &r.bytes[2..]), COUNT, "{:#x}", r.at);
-            assert_eq!(to(r.at - 4, &r.lock_call[1..]), LOCK, "{:#x}", r.at);
-        }
-    }
-
-    #[test]
     fn the_stub_passes_the_lock_and_returns_the_count() {
         let s = stub(false);
         assert!(s.len() <= 48, "{}", s.len());

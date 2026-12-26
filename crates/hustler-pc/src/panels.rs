@@ -1,18 +1,13 @@
-//! Panels over the picture, as the direct renderer's screen takes them. V7's own panels are drawn by its layer; until they are handed over here
-//! there are none.
-use std::sync::Arc;
+//! Panels over the picture: V7 draws them, the direct renderer's screen blends them ([`crate::system::Game::panels`]).
+use std::sync::{Arc, OnceLock};
 
 /// A panel as it lies over a picture.
-pub(crate) struct Pane {
-    /// Its upper left corner in the picture.
-    pub(crate) at: [u32; 2],
-    pub(crate) size: [u32; 2],
-    /// Row by row: blue in the lowest byte, green, red, and how much it covers. The colours are multiplied by that.
-    pub(crate) texels: Vec<u32>,
-}
+pub(crate) use larp_overlay::Flat as Pane;
 
-pub(crate) fn over(_size: [u32; 2]) -> Vec<Arc<Pane>> {
-    Vec::new()
+pub(crate) static OVER: OnceLock<fn([u32; 2]) -> Vec<Arc<Pane>>> = OnceLock::new();
+
+pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
+    OVER.get().map_or_else(Vec::new, |over| over(size))
 }
 
 /// The window shown while pipelines are compiled before play: the log says how far it is instead.

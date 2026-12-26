@@ -513,6 +513,7 @@ pub(crate) extern "system" fn schedule(
 pub fn begun_by_direct(world: bool) {
     FRAME.fetch_add(1, Ordering::Relaxed);
     crate::draw::direct_frame(world);
+    crate::overlay::direct::frame();
 }
 
 /// Frames begun so far (frame waits that ended).

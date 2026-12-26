@@ -42,6 +42,8 @@ fn wishes() -> Wishes {
 
 /// Card, engine, renderer, memory and files. After the recording threads, before every other patch of V7's.
 pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temporary: &Path, cache: PathBuf, stream_budget: Option<u64>, libraries: Vec<(usize, &larp_pe::ImageInfo)>) -> Result<()> {
+    // (What V7 unpacked in earlier runs, 25 GB here: read in place, not written twice. `LARP_DIRECT_LENT=0`: not looked at.)
+    let lent = cache.parent().map(|all| all.join("dstorage")).filter(|there| there.is_dir() && number("LARP_DIRECT_LENT") != Some(0.0));
     let cache = kept(cache);
     let [unpacked, pipelines] = ["dstorage", "pipelines"].map(|name| cache.join(name));
     for folder in [&unpacked, &pipelines] {
@@ -59,7 +61,10 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
         folder: folder.to_owned(),
         temporary: temporary.to_owned(),
         unpacked: (bytes > 0.0).then_some((unpacked, bytes as u64)),
+        lent,
         stream_budget,
+        intel_computes: larp_gpu::xefg::lists_for_compute,
+        panels: larp_gpu::overlay::direct::over,
         messages: larp_gpu::window_input,
         leave: |code| {
             larp_hle::modules::lifecycle::end_for(if code == 0 { "the window was closed" } else { "the card is gone" });
@@ -69,6 +74,10 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
             }
         },
     };
+    larp_gpu::overlay::direct::figures_from(|| {
+        let (shown, busy, memory, sizes, waiting) = direct::figures();
+        larp_gpu::overlay::direct::Figures { shown, maker: if wishes().by_intel { "XeSS" } else { "FSR" }, busy, memory, sizes, waiting }
+    });
     direct::card().map_err(Error::msg)?;
     // SAFETY: the image is of the build `hash` names, mapped for good, and none of its code runs yet.
     unsafe { direct::install(hash, image.base(), image.info(), &places, told, game) }.map_err(Error::msg)

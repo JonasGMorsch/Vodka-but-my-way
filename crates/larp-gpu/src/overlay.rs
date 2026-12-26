@@ -6,6 +6,7 @@
 pub mod advisor;
 mod blend;
 mod copy;
+pub mod direct;
 mod fit;
 pub mod perf;
 mod places;

@@ -18,6 +18,10 @@ pub fn for_card(amd: bool, rdna2: bool) {
     emit::set_host_amd(amd);
     emit::set_host_nvidia(!amd);
     emit::set_host_rdna2(amd && rdna2);
+    // V7's measured choices for the RX 6000 cards (`larp-gpu`, `vendor.rs`): a profile for each heavy program, and loops without the parts that
+    // make a driver keep registers in memory.
+    let (native, rx_6000) = (amd, amd && rdna2);
+    emit::set_translator_facts(emit::TranslatorFacts { join_edges: native, loop_exit: rx_6000, loop_tails: rx_6000, rdna2_tuning: rx_6000, ..Default::default() });
     emit::set_host_max_wave(if amd { 64 } else { 32 });
     emit::set_view_heap_limit(VIEWS - 1);
     emit::set_view_title_limit(TITLE_VIEWS);

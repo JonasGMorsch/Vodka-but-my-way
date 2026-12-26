@@ -16,6 +16,14 @@ pub fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_DIRECT").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// What the performance panel shows of the renderer: pictures a second (if some are generated), how busy the card is, its memory (the game's, Windows'
+/// limit), the upscaler's sizes, pipelines not made yet.
+#[allow(clippy::type_complexity)]
+pub fn figures() -> (Option<f32>, Option<f32>, Option<[u64; 2]>, Option<[u32; 4]>, u64) {
+    use crate::render as r;
+    (r::screen::rate(), r::card_busy(), r::card_memory_used(), r::upscaling(), r::pipelines_waiting())
+}
+
 /// Where the finished programs are (`LARP_PC_RENDER_PACK`), and what is kept of pipelines.
 pub fn places(pipelines: PathBuf) -> Result<Places, String> {
     let programs = std::env::var_os("LARP_PC_RENDER_PACK").map(PathBuf::from).ok_or("direct: LARP_PC_RENDER_PACK names no pack of programs")?;

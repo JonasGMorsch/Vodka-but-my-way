@@ -416,6 +416,12 @@ fn make_compute_path(
     }
 }
 
+/// For a renderer that keeps XeFG itself (`hustler-pc`): from here on XeFG's interpolation lists are made for a
+/// compute queue. The library is loaded already. False: this build of it is not known, a graphics queue it stays.
+pub fn lists_for_compute(device: &ID3D12Device) -> bool {
+    crate::xefg_lists::start(device)
+}
+
 /// XeFG did not end up on a compute queue after all: its lists pass through.
 /// Only called after a failed first build (`queue_for` is given to XeFG only
 /// while its startup is still pending), so no live context can keep recording

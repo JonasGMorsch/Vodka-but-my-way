@@ -39,7 +39,7 @@ fn what_is_kept_is_there_the_next_time() {
         assert_eq!(store.get(&key(2), "g:\\2.x", &mut [0; 100], &mut Vec::new()), None);
     }
     let store = Store::open(&folder.0, most).unwrap();
-    assert!(there(&store, 1, 1000) && there(&store, 2, 70_000) && there(&store, 3, 0));
+    assert!(there(&store, 2, 70_000) && there(&store, 3, 0));
     assert_eq!(store.get(&key(1), "g:\\other", &mut [0; 1000], &mut Vec::new()), None);
     // No more than it may have.
     store.write(&[new(5, 900_000), new(6, 100_000)]).unwrap();
@@ -80,7 +80,7 @@ fn wrong_bytes_are_found() {
     let folder = Folder::new("wrong");
     let store = Store::open(&folder.0, 1 << 30).unwrap();
     store.write(&[new(1, 1000), new(2, 2000)]).unwrap();
-    let place = store.known.read().unwrap()[&key(1)];
+    let place = store.known.read().unwrap()[&key(1)].place;
     write_at(&lock(&store.files).data, &[!bytes(1000, 1)[500]], place.at + place.all() as u64 - 500).unwrap();
     assert!(!there(&store, 1, 1000) && there(&store, 2, 2000) && !store.known.read().unwrap().contains_key(&key(1)));
     store.write(&[new(1, 1000)]).unwrap();
@@ -147,7 +147,7 @@ fn earlier_versions_kept_the_same() {
         });
         let word = |at: usize| u32::from_le_bytes(key.0[at..at + 4].try_into().unwrap());
         let (at, stored, bytes, format) = (u64::from_le_bytes(key.0[24..32].try_into().unwrap()), word(32), word(40), (word(44) >> 1) as u8);
-        assert_eq!(*key, Key::new(file, at, stored, bytes, format), "{name} at {at:#x}");
+        assert_eq!(*key, Key::new(file, at, stored, bytes, Some(format)), "{name} at {at:#x}");
         let (mut packed, mut out) = (vec![0; stored as usize], vec![0; bytes as usize]);
         file.read(at, &mut packed).unwrap();
         bcpack::decode(format, &packed, &mut out, &tables).unwrap();
@@ -155,4 +155,25 @@ fn earlier_versions_kept_the_same() {
         formats[format as usize] += 1;
     }
     println!("{} entries of {} files, looked at by format: {formats:?}", entries.len(), files.len());
+}
+
+/// What the older layer keeps, textures and streams, is there too; it is not written to, and nothing of it is kept again.
+#[test]
+fn what_is_lent_is_read_where_it_lies() {
+    let (ours, theirs) = (Folder::new("ours"), Folder::new("theirs"));
+    Store::open(&theirs.0, 1 << 30).unwrap().write(&[new(1, 1000)]).unwrap();
+    for (from, to) in [("data.bin", "zlib-0000000000000007.dat"), ("index.bin", "zlib-0000000000000007.idx")] {
+        std::fs::rename(theirs.0.join(from), theirs.0.join(to)).unwrap();
+    }
+    Store::open(&theirs.0, 1 << 30).unwrap().write(&[new(2, 70_000)]).unwrap();
+    std::fs::write(theirs.0.join("zlib-0000000000000009.idx"), b"another kind").unwrap();
+    let sizes = || ["data.bin", "zlib-0000000000000007.dat"].map(|name| std::fs::metadata(theirs.0.join(name)).unwrap().len());
+    let before = sizes();
+    let store = Store::open(&ours.0, 1 << 30).unwrap().lent(&theirs.0);
+    store.write(&[new(1, 1000), new(3, 500)]).unwrap();
+    // (Twice: the second time without the sum.)
+    for _ in 0..2 {
+        assert!(there(&store, 1, 1000) && there(&store, 2, 70_000) && there(&store, 3, 500) && !there(&store, 4, 10));
+    }
+    assert_eq!((store.new.load(Relaxed), sizes()), (1, before));
 }

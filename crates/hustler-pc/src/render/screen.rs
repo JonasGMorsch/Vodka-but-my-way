@@ -1201,7 +1201,7 @@ impl Chain {
                 ..Default::default()
             };
             let (swap, intel) = match intel {
-                Some(kind) => steps::watch(&factory, queue).and_then(|()| Intel::chain(device, queue, &factory, hwnd, &desc, kind)).map(|(swap, intel)| (swap, Some(intel)))?,
+                Some(kind) => steps::watch(&factory, device).and_then(|()| Intel::chain(device, queue, &factory, hwnd, &desc, kind)).map(|(swap, intel)| (swap, Some(intel)))?,
                 None => {
                     let swap = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?;
                     (swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?, None)
