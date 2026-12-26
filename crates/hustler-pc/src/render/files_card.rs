@@ -784,7 +784,16 @@ impl Card {
 
     /// Asks for a texture to be filled. Those of one handle are done in the order they were asked for.
     pub(super) fn send(&self, job: Job) {
-        lock(&self.jobs).push_back(job);
+        let first = {
+            let mut jobs = lock(&self.jobs);
+            jobs.push_back(job);
+            jobs.len() == 1
+        };
+        // (Behind others the worker finds it by itself: it stops looking only when it saw none, or when enough lists are on their way, and looks
+        // again when one of those is through.)
+        if !first {
+            return;
+        }
         // SAFETY: our event.
         let _ = unsafe { SetEvent(self.woken[0].0) };
     }

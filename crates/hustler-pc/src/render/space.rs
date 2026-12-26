@@ -36,9 +36,9 @@
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -97,6 +97,12 @@ fn low() -> usize {
         std::env::var("LARP_PC_HEAP_AHEAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(LOW, |mib| ((mib << 20) / GRANULE) as usize)
     });
     *SET
+}
+/// How long the worker leaves Windows alone after it has laid a piece of the pool ([`Space::lay_ahead`]): 32 MiB keep Windows busy for 8 ms, and
+/// mappings that lists wait for come behind that. `LARP_PC_POOL_PACE_MS=<n>`: another time.
+fn pace() -> Duration {
+    static SET: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_POOL_PACE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100));
+    Duration::from_millis(*SET)
 }
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = if cfg!(test) { 12 } else { 2 };
@@ -218,6 +224,9 @@ struct Backing {
     left: HashMap<u64, u64>,
     /// Streamed ranges to put memory behind ahead of use ([`Space::want_back`]): address, bytes, and whether they stay for good.
     wanted: VecDeque<(u64, u64, bool)>,
+    /// Pieces of the pool that are to get a heap each, for good ([`Space::lay_ahead`]), and when the last one did.
+    pieces: VecDeque<u64>,
+    laid: Option<Instant>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -328,6 +337,8 @@ pub(crate) struct Space {
     shown: Box<[OnceLock<Shown>]>,
     backing: Mutex<Backing>,
     mapper: Arc<Mapper>,
+    /// Another for what is laid ahead: no queue that runs lists waits for this one.
+    beside: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
     called: Condvar,
@@ -375,6 +386,10 @@ pub(crate) struct Counts {
     pub(crate) no_second: AtomicU64,
     /// Granules seen from a window that begins earlier.
     pub(crate) earlier: AtomicU64,
+    /// Pieces of the pool that got a heap ahead of need, their granules, and those of them that had memory already.
+    pub(crate) laid: AtomicU64,
+    pub(crate) laid_granules: AtomicU64,
+    pub(crate) laid_late: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and a mutex.
@@ -443,6 +458,7 @@ fn stretch() -> Option<(u64, u64)> {
 impl Drop for Space {
     fn drop(&mut self) {
         self.mapper.settle();
+        self.beside.settle();
     }
 }
 
@@ -510,8 +526,11 @@ impl Space {
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
                 wanted: VecDeque::new(),
+                pieces: VecDeque::new(),
+                laid: None,
             }),
             mapper: Mapper::new(device)?,
+            beside: Mapper::new(device)?,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
@@ -894,6 +913,12 @@ impl Space {
         }
         let mut b = self.lock();
         if Self::touched(address, len).any(|(g, _)| b.places.contains_key(&g)) {
+            // (A piece of the pool that is just being laid: whoever asks wants it now.)
+            for (g, _) in Self::touched(address, len) {
+                if self.granule(g) == 0 && b.places.contains_key(&g) {
+                    self.back_locked(&mut b, g * GRANULE, GRANULE, false)?;
+                }
+            }
             return Ok(false);
         }
         if let Err(why) = self.show_locked(address, len, &wants) {
@@ -1082,7 +1107,7 @@ impl Space {
     /// Writes down streamed bytes that will be used soon, for the worker thread to put memory behind them (in pieces, creating heaps ahead
     /// there, never on the thread that loads the files). `pin`: the memory stays for good ([`Self::back_for_good`]).
     pub(crate) fn want_back(&self, address: u64, len: u64, pin: bool) {
-        if len == 0 || !Self::holds(address, len) || len > STEP {
+        if len == 0 || !Self::holds(address, len) || len > STEP || !pin && self.backed(address, len) {
             return;
         }
         if !self.worker.load(Acquire) {
@@ -1104,6 +1129,95 @@ impl Space {
         if push {
             self.called.notify_one();
         }
+    }
+
+    /// Has the worker lay heaps behind the pieces of a pool from `from` until past `to`, but not past `end`, one piece after the other, for good: a
+    /// whole heap in one row. How far that goes (`from`: nobody would do it yet).
+    ///
+    /// Windows takes 5 ms to make a heap and 3.5 ms to map it as a whole, but 25 ms where its tiles go here and there: 0.05 ms for each stretch, however
+    /// short. It does all of that one after the other, and lists wait until what was mapped before them is done. When the camera begins to move the
+    /// engine takes 400 MiB in half a second: that stood in the way of the card for 50 ms in one frame.
+    pub(crate) fn lay_ahead(&self, from: u64, to: u64, end: u64) -> u64 {
+        if !self.worker.load(Acquire) {
+            return from;
+        }
+        let whole = heap_bytes();
+        let mut at = from.next_multiple_of(whole);
+        let mut b = self.lock();
+        while at < to && at + whole <= end && Self::holds(at, whole) {
+            b.pieces.push_back(at);
+            at += whole;
+        }
+        drop(b);
+        self.called.notify_one();
+        at
+    }
+
+    /// Lays one piece. Nobody waits for it: what somebody needs of it meanwhile gets mapped the usual way, to the same tile.
+    fn lay(&self, at: u64) -> Result<(), String> {
+        let window = &self.window(at / STEP)?.resource;
+        let made = self.heap_of(heap_bytes(), UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
+        let (heap, cpu, first) = (made.heap.clone(), made.cpu, at / GRANULE);
+        let (n, mine) = {
+            let mut b = self.lock();
+            let b = &mut *b;
+            let n = Self::deal(b, made);
+            // (What has memory stays as it is, and so does what is seen from elsewhere too.)
+            let seen = |b: &Backing, g| b.second.as_ref().is_some_and(|s| s.at.contains_key(&g)) || self.seen_earlier(g).next().is_some();
+            let nothing = |b: &Backing, g| !b.places.contains_key(&g) && self.granule(g) == 0 && self.shown_at(g) == 0 && !seen(b, g);
+            let mine: Vec<u32> = (0..(heap_bytes() / GRANULE) as u32).filter(|&t| nothing(b, first + u64::from(t))).collect();
+            for &t in &mine {
+                let g = first + u64::from(t);
+                b.free.remove(&(n, t));
+                b.places.insert(g, (n, t));
+                // (What its place showed before does not lead there any more: nobody is to clear it when that heap goes.)
+                b.shown.remove(&((g / PER) as u32, 0, (g % PER) as u32));
+                *b.held.entry(g).or_default() += 1;
+                self.part_of(g / PER).pinned[(g % PER) as usize].store(true, Release);
+            }
+            b.heaps[n as usize].used += mine.len() as u32;
+            (n, mine)
+        };
+        let to = |t: u32| ((first + u64::from(t)) % PER) as u32;
+        let rows: Vec<Row> = mine.chunk_by(|a, b| a + 1 == *b).map(|r| Row { to: to(r[0]), from: r[0], tiles: r.len() as u32 }).collect();
+        // (Something asked for these places before may still be on its way.)
+        self.mapper.settle();
+        self.beside.map(window, Some(&heap), &rows);
+        self.beside.settle();
+        let mut b = self.lock();
+        for &t in &mine {
+            let g = first + u64::from(t);
+            // (Somebody was here meanwhile.)
+            if self.granule(g) != 0 || b.places.get(&g) != Some(&(n, t)) {
+                continue;
+            }
+            let place = ((g / PER) as u32, 0, to(t));
+            b.shown.insert(place, (n, t));
+            b.heaps[n as usize].shows[t as usize].push(place);
+            self.set_granule(g, cpu + t as usize * GRANULE as usize);
+        }
+        drop(b);
+        self.counts.backed.fetch_add(mine.len() as u64 * GRANULE, Relaxed);
+        self.counts.laid.fetch_add(1, Relaxed);
+        self.counts.laid_granules.fetch_add(mine.len() as u64, Relaxed);
+        self.counts.laid_late.fetch_add(heap_bytes() / GRANULE - mine.len() as u64, Relaxed);
+        Ok(())
+    }
+
+    /// The processor's own things come to lie in these bytes of a pool: what was laid there ahead goes, once no list reads it any more.
+    pub(crate) fn not_ahead(&self, address: u64, len: u64) {
+        if !Self::holds(address, len) {
+            return;
+        }
+        let pinned: Vec<u64> = {
+            let mut b = self.lock();
+            let mine = Self::touched(address, len).map(|(g, _)| g);
+            let mine: Vec<u64> = mine.filter(|g| self.part(g / PER).is_some_and(|p| p.pinned[(g % PER) as usize].swap(false, AcqRel))).collect();
+            // (One of the pieces that are still to come would lay it again.)
+            b.pieces.retain(|at| address + len <= *at || at + heap_bytes() <= address);
+            mine
+        };
+        pinned.into_iter().for_each(|g| self.let_go(g * GRANULE, GRANULE));
     }
 
     /// A buffer lies in the bytes from now on that only the card uses, and the processor where the engine says so: memory stands behind them until it
@@ -1216,7 +1330,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < low() || !b.wanted.is_empty() || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free.len() < low() || !b.wanted.is_empty() || Self::piece_due(&b).is_some_and(|d| d.is_zero()) || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1241,19 +1355,33 @@ impl Space {
         }
     }
 
+    /// How long until the next piece of the pool is laid. `None`: there is none, or the card's memory is short.
+    fn piece_due(b: &Backing) -> Option<Duration> {
+        let since = b.laid.map_or(Duration::MAX, |at| at.elapsed());
+        (!b.pieces.is_empty() && !card::short()).then(|| pace().saturating_sub(since))
+    }
+
     /// One round of that; `wait`: until there is something to do. Whether there was.
     fn round(&self, wait: bool) -> Result<bool, String> {
-        let (gone, more, wanted) = {
+        let (gone, more, wanted, piece) = {
             let mut b = self.lock();
             loop {
                 let (gone, more) = (self.past(&mut b), b.free.len() < low());
+                let due = Self::piece_due(&b);
                 if more || !gone.is_empty() || !b.wanted.is_empty() {
-                    break (gone, more, b.wanted.pop_front());
+                    break (gone, more, b.wanted.pop_front(), None);
+                }
+                if due.is_some_and(|d| d.is_zero() || !wait) {
+                    b.laid = Some(Instant::now());
+                    break (gone, more, None, b.pieces.pop_front());
                 }
                 if !wait {
                     return Ok(false);
                 }
-                b = self.called.wait(b).unwrap_or_else(|e| e.into_inner());
+                b = match due {
+                    Some(d) => self.called.wait_timeout(b, d).unwrap_or_else(|e| e.into_inner()).0,
+                    None => self.called.wait(b).unwrap_or_else(|e| e.into_inner()),
+                };
             }
         };
         self.let_heaps_go(gone);
@@ -1261,6 +1389,9 @@ impl Space {
             let heap = self.heap_of(heap_bytes(), UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
             self.counts.ahead.fetch_add(1, Relaxed);
             Self::deal(&mut self.lock(), heap);
+        }
+        if let Some(at) = piece {
+            self.lay(at)?;
         }
         if let Some((address, len, pin)) = wanted {
             let mut b = self.lock();
@@ -1289,14 +1420,15 @@ impl Space {
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
     }
 
-    /// The granules of a heap are there for whoever needs some.
-    fn deal(b: &mut Backing, heap: Heap) {
+    /// The granules of a heap are there for whoever needs some. The heap's number.
+    fn deal(b: &mut Backing, heap: Heap) -> u32 {
         let n = b.vacant.pop_first().unwrap_or(b.heaps.len() as u32);
         match b.heaps.get_mut(n as usize) {
             Some(t) => *t = Tiles::dealt(heap),
             None => b.heaps.push(Tiles::dealt(heap)),
         }
         b.free.extend((0..(heap_bytes() / GRANULE) as u32).map(|t| (n, t)));
+        n
     }
 
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
@@ -1783,6 +1915,12 @@ impl Space {
             c.second.load(Relaxed),
             c.no_second.load(Relaxed),
             c.earlier.load(Relaxed)
+        ) + &format!(
+            "; {} pieces of the pool laid ahead ({} granules, {} had memory already), {} to come",
+            c.laid.load(Relaxed),
+            c.laid_granules.load(Relaxed),
+            c.laid_late.load(Relaxed),
+            self.lock().pieces.len()
         )
             + &self.arena.get().map_or(String::new(), |b| {
                 let cached = b.cached.as_ref().map_or(String::new(), |c| format!(", the last {} MiB with a copy on the card: {}", c.len() >> 20, c.line()));
@@ -1909,6 +2047,92 @@ mod tests {
     }
 
     #[test]
+    fn pieces_of_a_pool_get_memory_ahead_of_need() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let pool = (7u64 << 30) + 3 * GRANULE;
+        assert_eq!(space.lay_ahead(pool, pool + 1, pool + 4 * HEAP), pool, "nobody would lay them");
+        space.worker.store(true, Release);
+        while space.counts.ahead.load(Relaxed) * HEAP < 32 << 20 {
+            space.round(false).expect("a heap");
+        }
+        // Two pieces: the first whole one, and the one the end lies in. One granule has memory already, and one is seen from below too.
+        let first = pool.next_multiple_of(HEAP);
+        space.hold(first + 5 * GRANULE, 100).expect("held");
+        space.short(first + 9 * GRANULE, 100).expect("a second address");
+        let before = space.pointer(first + 5 * GRANULE);
+        assert_eq!(space.lay_ahead(pool, first + HEAP + 1, pool + 4 * HEAP), first + 2 * HEAP);
+        while space.round(false).expect("a round") {}
+        let count = |c: &AtomicU64| c.load(Relaxed);
+        assert_eq!([&space.counts.laid, &space.counts.laid_granules, &space.counts.laid_late].map(count), [2, 2 * HEAP / GRANULE - 2, 2]);
+        assert!(space.backed(first, 5 * GRANULE) && space.backed(first + 10 * GRANULE, 2 * HEAP - 10 * GRANULE));
+        assert!(!space.backed(first + 9 * GRANULE, 1) && !space.backed(first + 2 * HEAP, 1) && space.pointer(first + 5 * GRANULE) == before);
+        // No mapping is left to do for who uses it, and the card reads what is written there.
+        let (mappings, sent) = (count(&space.counts.mappings), space.mapper.sent());
+        let at = first + HEAP - 3 * GRANULE;
+        let bytes = bytes_of(3, 6 * GRANULE as u32);
+        assert_eq!(space.hold(at, 6 * GRANULE), Ok(false));
+        // SAFETY: our own vector.
+        unsafe { space.write(at, bytes.as_ptr(), bytes.len() as u64) }.expect("written");
+        assert_eq!((count(&space.counts.mappings), space.mapper.sent()), (mappings, sent));
+        let (buffer, from) = space.place(at).expect("a place");
+        assert!(gpu.read_buffer(buffer, from, bytes.len() as u64)[..] == bytes[..], "the card reads something else");
+        // It stays when they go, and is not the title's to show.
+        space.let_go(at, 6 * GRANULE);
+        (0..3 * FRAMES).for_each(|_| space.frame());
+        assert!(space.backed(at, 6 * GRANULE) && space.show(at, 100, Wants::Perhaps) == Ok(false));
+        // The processor's things come there: it goes, but for what somebody else still holds.
+        space.hold(at, 1).expect("held");
+        space.not_ahead(at, 2 * GRANULE);
+        (0..3 * FRAMES).for_each(|_| space.frame());
+        assert_eq!([0, 1, 2].map(|n| space.backed(at + n * GRANULE, 1)), [true, false, true]);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+        println!("{}", space.line());
+    }
+
+    /// Whoever needs some of a piece that is being laid gets it, and it is the same memory in the end.
+    #[test]
+    fn a_piece_may_be_used_while_it_is_laid() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let pool = 7u64 << 30;
+        let done = AtomicBool::new(false);
+        let byte = |n: u64| (n % 251) as u8 + 1;
+        const PIECES: u64 = 12;
+        let granules = PIECES * HEAP / GRANULE;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                (0..PIECES).for_each(|n| space.lay(pool + n * HEAP).expect("laid"));
+                done.store(true, Release);
+            });
+            for thread in 0..3 {
+                let space = &space;
+                s.spawn(move || {
+                    for n in (thread..granules).step_by(3) {
+                        let bytes = [byte(n); 64];
+                        space.hold(pool + n * GRANULE, 64).expect("held");
+                        // SAFETY: our own bytes.
+                        unsafe { space.write(pool + n * GRANULE, bytes.as_ptr(), 64) }.expect("written");
+                    }
+                });
+            }
+        });
+        assert!(done.load(Acquire));
+        for n in 0..granules {
+            // SAFETY: memory of the space's, one granule of it.
+            assert_eq!(unsafe { space.pointer(pool + n * GRANULE).expect("memory").read_volatile() }, byte(n), "granule {n}");
+        }
+        for n in (0..granules).step_by(7) {
+            let (buffer, from) = space.place(pool + n * GRANULE).expect("a place");
+            assert_eq!(gpu.read_buffer(buffer, from, 4)[..], [byte(n); 4], "granule {n} on the card");
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+        println!("{}", space.line());
+    }
+
+    #[test]
     fn memory_goes_with_the_last_buffer_and_serves_the_next() {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).expect("the space");
@@ -2018,6 +2242,39 @@ mod tests {
             let began = std::time::Instant::now();
             (0..32).for_each(|n| drop(textures.of(0x1000 * (n + 1), &shape).expect("a texture")));
             println!("{name}: {:.0} us each; {}", began.elapsed().as_secs_f64() * 1e6 / 32.0, textures.line().chars().take(40).collect::<String>());
+        }
+    }
+
+    /// Times for people: how long Windows takes until mappings are done, by how many tiles go in one batch and how they lie.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_mappings_cost_until_they_are_done() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let window = space.window(9).expect("a window").resource.clone();
+        let heaps: Vec<Heap> = (0..8).map(|_| space.heap_of(32 << 20, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).expect("a heap")).collect();
+        let mut place = 0u32;
+        for (name, apart_to, apart_from) in [("in a row", 1u32, 1u32), ("places apart", 3, 1), ("both apart", 3, 7)] {
+            for batch in [1u32, 16, 64, 128, 512] {
+                let mut took = Vec::new();
+                for heap in &heaps {
+                    for first in (0..512).step_by(batch as usize) {
+                        let row = |i: u32| Row { to: place + (first + i) * apart_to, from: (first + i) * apart_from % 512, tiles: 1 };
+                        let rows: Vec<Row> = (0..batch).map(row).collect();
+                        let began = std::time::Instant::now();
+                        space.mapper.map(&window, Some(&heap.heap), &rows);
+                        space.mapper.settle();
+                        took.push(began.elapsed().as_secs_f64() * 1e6);
+                        if took.len() > 200 {
+                            break;
+                        }
+                    }
+                    place = (place + 512 * apart_to) % 24000;
+                }
+                took.sort_by(f64::total_cmp);
+                let (half, most) = (took[took.len() / 2], took[took.len() * 95 / 100]);
+                println!("{name:>13}, {batch:3} tiles: {half:7.0} us, 95% below {most:7.0}; {:5.1} us a tile", half / f64::from(batch));
+            }
         }
     }
 

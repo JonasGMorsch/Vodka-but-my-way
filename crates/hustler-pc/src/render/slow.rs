@@ -19,6 +19,8 @@ pub(crate) enum On {
     Textures,
     /// A texture of the files gets its memory on the card.
     Making,
+    /// A texture the engine draws into is made at its first use.
+    Targets,
     /// Memory is shown to the card.
     Mapping,
     /// Heaps that had not been made ahead. (Part of [`On::Mapping`].)
@@ -39,10 +41,11 @@ pub(crate) enum On {
     Driver,
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
+    "making what is drawn into",
     "mapping memory",
     "making memory for that",
     "buffers",

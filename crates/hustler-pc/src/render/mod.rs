@@ -93,6 +93,7 @@ mod stock;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+mod textures_ahead;
 mod tokens;
 pub mod translated;
 mod trial;
@@ -213,6 +214,17 @@ fn back_streamed() -> bool {
 fn back_streamed_pin() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_BACK_STREAMED_PIN").is_ok_and(|v| v.trim() == "1"));
     *ON
+}
+
+/// Heaps are to lie behind the pool of streamed memory from `from` until past `to`, but not past `end`, before anybody takes it. How far that is
+/// asked for now (`from`: nobody is there yet).
+pub(crate) fn memory_ahead(from: usize, to: usize, end: usize) -> usize {
+    hooks::streamed_ahead(from, to, end)
+}
+
+/// The processor's own things have been put where that was asked for.
+pub(crate) fn memory_not_ahead(address: usize, bytes: usize) {
+    hooks::streamed_not_ahead(address, bytes);
 }
 
 /// Streamed memory has been handed out, at `address` for `bytes` bytes.

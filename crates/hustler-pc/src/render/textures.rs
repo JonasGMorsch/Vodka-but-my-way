@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -21,7 +21,9 @@ use windows::core::{HSTRING, Interface};
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, What};
+use super::slow::{self, On};
 use super::space::{Space, Wants};
+use super::textures_ahead::Ahead;
 use crate::d3d::err;
 
 pub(crate) const TARGET: u32 = 1;
@@ -29,6 +31,8 @@ pub(crate) const DEPTH: u32 = 2;
 pub(crate) const UNORDERED: u32 = 4;
 /// `D3D12_RESOURCE_FLAGS` the PC knows of the title's.
 const PC_FLAGS: u32 = 0xf;
+/// Making one that takes so long is told of: whoever records waits for it.
+const LONG: Duration = Duration::from_millis(5);
 /// Frames after which no list uses a texture that was let go.
 const FRAMES: u64 = 6;
 /// Of so many MiB made or given up in one frame the log hears.
@@ -61,7 +65,7 @@ fn for_all(format: u32, flags: u32) -> bool {
 }
 
 /// The title's description of a texture, read out of `D3D12_RESOURCE_DESC`'s words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
     pub(crate) dimension: u32,
     pub(crate) width: u64,
@@ -449,8 +453,21 @@ struct Gone {
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
 
+/// All that a texture of the card's is made from: what the title says of it, what it will clear it to, and the card's format, those it may be viewed
+/// in besides, and flags ([`Textures::plan`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Plan {
+    title: Shape,
+    clear: Option<[u32; 5]>,
+    format: u32,
+    casts: Vec<u32>,
+    flags: u32,
+}
+
 /// See the module.
 pub(crate) struct Textures {
+    /// Some that nobody wanted yet.
+    ahead: Ahead<Plan, Tex>,
     cards: Cards,
     by_object: RwLock<Map<usize, Arc<Tex>>>,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
@@ -510,6 +527,7 @@ impl Textures {
             r.is_err() || s.Support1.0 & both != both
         });
         Ok(Textures {
+            ahead: Ahead::default(),
             cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
             by_object: RwLock::default(),
             targets: RwLock::default(),
@@ -587,8 +605,31 @@ impl Textures {
     /// `formats`: the others the title says it will view it in. `clear`: what the title says it will clear it to. The card clears to that without touching the texels, to other values not always.
     /// (`LARP_PC_CLEAR_VALUES=0`: it is not told.)
     fn make_for(&self, title: Shape, (clear, formats): (Option<[u32; 5]>, &[u32])) -> Result<Tex, String> {
+        let (format, casts, flags) = self.plan(&title, formats);
+        let plan = Plan { title, clear, format, casts, flags };
+        if let Some(t) = self.ahead.take(&plan) {
+            return Ok(t);
+        }
+        let began = Instant::now();
+        let made = self.make_as(&plan);
+        let took = began.elapsed();
+        slow::spent(On::Targets, took);
+        slow::span(began, "makes what is drawn into", || format!(" {}x{}x{} format {} flags {}", title.width, title.height, title.depth, title.format, title.flags));
+        if took >= LONG && super::frames::world_drawn() {
+            tracing::info!("PC renderer: {:.1} ms to make a texture the engine draws into: {title:?}", took.as_secs_f64() * 1e3);
+        }
+        made
+    }
+
+    /// Makes some before they are wanted, until the process ends.
+    pub(crate) fn work_ahead(&self) {
+        self.ahead.work(|plan| self.make_as(plan).ok().map(|t| { let bytes = t.bytes; (t, bytes) }), super::card::short);
+    }
+
+    fn make_as(&self, plan: &Plan) -> Result<Tex, String> {
+        let (title, clear, format, flags) = (plan.title, plan.clear, plan.format, plan.flags);
+        let mut casts = plan.casts.clone();
         static TOLD: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_PC_CLEAR_VALUES").map_or(true, |v| v.trim() != "0"));
-        let (format, mut casts, flags) = self.plan(&title, formats);
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
             Width: title.width,
@@ -961,7 +1002,7 @@ impl Textures {
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
-             reads or might, for which {} copies carried {} MiB ({} times nobody had asked for one)",
+             reads or might, for which {} copies carried {} MiB ({} times nobody had asked for one); {} lay ready, {} of a known shape did not, {} do now",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -973,7 +1014,10 @@ impl Textures {
             c.in_place.load(Relaxed),
             c.rows.load(Relaxed),
             c.row_bytes.load(Relaxed) >> 20,
-            c.rows_spared.load(Relaxed)
+            c.rows_spared.load(Relaxed),
+            self.ahead.found.load(Relaxed),
+            self.ahead.lacked.load(Relaxed),
+            self.ahead.there().0
         )
     }
 }

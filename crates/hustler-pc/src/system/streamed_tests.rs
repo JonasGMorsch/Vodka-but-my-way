@@ -16,9 +16,13 @@ fn awaited(at: usize, bytes: usize) -> bool {
 }
 
 fn pool(bytes: usize, budget: usize) -> Pool {
+    pool_with(bytes, budget, 0)
+}
+
+fn pool_with(bytes: usize, budget: usize, ahead: usize) -> Pool {
     let figure = |value: usize| -> &'static AtomicU64 { Box::leak(Box::new(AtomicU64::new(value as u64))) };
     let starved = Box::leak(Box::new(AtomicU8::new(0)));
-    Pool::new(memory::range(bytes, 0, false).unwrap(), bytes, Figures { used: figure(0), most: figure(0), budget: figure(budget), starved }, awaited)
+    Pool::new(memory::range(bytes, 0, false).unwrap(), bytes, Figures { used: figure(0), most: figure(0), budget: figure(budget), starved }, awaited, ahead)
 }
 
 /// A list as the engine makes it.
@@ -243,6 +247,28 @@ fn runs_of_slots() {
 }
 
 #[test]
+fn the_sides_lie_apart_and_close_when_memory_is_laid_ahead() {
+    let mut p = pool_with(64 * MB, 64 * MB, 8 * MB);
+    let end = p.at + 64 * MB;
+    // Five pages take five, and the next begins behind the three that are left of the eight if it needs eight itself.
+    let mut a = Asks::new(&[5 * PAGE, 100], &[5 * PAGE, 3 * PAGE, 100]);
+    assert!(p.hand_out(a.list()));
+    assert_eq!([0, 1].map(|i| end - a.at(i)), [8 * PAGE, PAGE], "the processor's from the end down");
+    assert_eq!([2, 3, 4].map(|i| a.at(i) - p.at), [0, 8 * PAGE, 5 * PAGE], "the card's from the beginning on");
+    assert_eq!((p.card_to - p.at, end - p.processor_from), (11 * PAGE, 8 * PAGE));
+    // (Nobody lays anything in a test: it is asked for again.)
+    assert_eq!((p.laid, p.counts.crossed), (p.at, 0));
+    // The processor's where memory was laid.
+    p.laid = p.at + 32 * MB;
+    let mut c = Asks::new(&[14 * MB], &[]);
+    assert!(p.hand_out(c.list()) && c.at(0) == p.at + 32 * MB && p.counts.crossed == 0);
+    let mut d = Asks::new(&[16 * MB], &[]);
+    assert!(p.hand_out(d.list()) && d.at(0) == p.at + 16 * MB && p.counts.crossed == 1);
+    [a.list(), c.list(), d.list()].into_iter().for_each(|list| p.give_back(list));
+    assert!(is_empty(&p) && WRONG.get() == 0);
+}
+
+#[test]
 fn budgets_shrink_with_the_target() {
     let mb = |n: u64| n << 20;
     assert_eq!(lowered(mb(1000), mb(2500), mb(5000)), mb(500));
@@ -252,6 +278,11 @@ fn budgets_shrink_with_the_target() {
 /// Lists of all kinds come and go in any order: nobody has what somebody else has, and in the end nothing is in use.
 #[test]
 fn all_kinds_of_lists_in_any_order() {
+    any_order(0);
+    any_order(8 * MB);
+}
+
+fn any_order(ahead: usize) {
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
     let mut next = |below: usize| {
         state ^= state << 13;
@@ -259,7 +290,7 @@ fn all_kinds_of_lists_in_any_order() {
         state ^= state << 17;
         (state >> 20) as usize % below
     };
-    let mut p = pool(256 * MB, 48 * MB);
+    let mut p = pool_with(256 * MB, 48 * MB, ahead);
     let mut live: Vec<(Asks, u8)> = Vec::new();
     let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
     let (mut out, mut refused) = (0, 0);
@@ -297,6 +328,11 @@ fn all_kinds_of_lists_in_any_order() {
         assert_eq!(used(&p), (own as usize + p.shared.len()) * PAGE);
         assert!(used(&p) <= 48 * MB, "over the budget");
         assert!(p.kept.pages as usize * PAGE <= KEPT, "too much kept");
+        if ahead != 0 {
+            let side = |of: Side| p.blocks.iter().filter(move |(_, b)| b.side == of).map(|(at, b)| (*at, b.pages())).chain(p.shared.iter().filter(move |(_, s)| s.side == of).map(|(at, _)| (*at, 1)));
+            let (card, processor) = (side(Side::Card).map(|(at, n)| at + n).max(), side(Side::Processor).map(|(at, _)| at).min());
+            assert!(card.is_none_or(|to| p.address(to) <= p.card_to) && processor.is_none_or(|from| p.address(from) >= p.processor_from));
+        }
     }
     assert!(out > 1000 && refused > 100, "{out} out, {refused} refused");
     live.iter_mut().for_each(|(asks, _)| p.give_back(asks.list()));

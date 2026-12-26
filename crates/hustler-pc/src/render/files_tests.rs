@@ -609,3 +609,64 @@ fn blocks_of_memory_are_used_again() {
     drop(other);
     assert_eq!(lock(&all.0).1, 8192 + 4096);
 }
+
+/// Times for people: what the thread that begins a frame needs for a thousand new textures while six others bring the bytes of the last ones, as when
+/// the camera starts to move. (`LARP_PC_BOOKS_LOOK_US=0`: nobody looks for the books before sleeping.)
+#[test]
+#[ignore = "a measurement"]
+fn what_a_thousand_new_textures_cost() {
+    const EACH: usize = 1000;
+    let Some(b) = Bench::new() else { return };
+    let files: Vec<File> = [(128, 8), (256, 9), (64, 7)].iter().map(|&(n, mips)| File::new(described(3, n, n, 1, mips, 98), n)).collect();
+    let (files, port, tell) = (Arc::new(files), b.port.clone(), Arc::new((Mutex::new(VecDeque::<(usize, usize)>::new()), Condvar::new())));
+    {
+        let port = port.clone();
+        std::thread::spawn(move || port.work());
+    }
+    for _ in 0..6 {
+        let (files, port, tell) = (files.clone(), port.clone(), tell.clone());
+        std::thread::spawn(move || loop {
+            let (at, which) = {
+                let mut all = lock(&tell.0);
+                loop {
+                    match all.pop_front() {
+                        Some(one) => break one,
+                        None => all = tell.1.wait(all).unwrap(),
+                    }
+                }
+            };
+            let bytes = &files[which].tiled;
+            let Landing::Texture(memory, 0) = port.landing(at, bytes.len()) else { panic!("no place") };
+            // SAFETY: memory of the read, whose request this is.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+            port.bytes_landed(&memory, 0, bytes.len(), true);
+        });
+    }
+    let (mut took, mut before) = (Vec::new(), Vec::new());
+    for round in 0..24u32 {
+        let began = Instant::now();
+        let mut now = Vec::with_capacity(EACH);
+        for n in 0..EACH {
+            let which = n % files.len();
+            let handle = port.hand_out(&files[which].range(Kind::Whole, 0, Some(round << 16 | n as u32)));
+            port.view(handle, n as u32, round, None);
+            if port.wants_reads(handle) {
+                let at = port.read_into(handle, 0, files[which].tiled.len() as u64) as usize;
+                lock(&tell.0).push_back((at, which));
+                tell.1.notify_one();
+            }
+            port.issued(handle);
+            now.push(handle);
+        }
+        took.push(began.elapsed().as_secs_f64() * 1e3);
+        while now.iter().any(|&h| port.books().get(h).is_some_and(|r| r.flying > 0 || !r.changes.is_empty())) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::mem::replace(&mut before, now).into_iter().for_each(|h| port.release(h));
+        port.frame();
+    }
+    took.drain(..4);
+    took.sort_by(f64::total_cmp);
+    println!("a thousand new textures: {:.1} ms in the middle, {:.1} at best, {:.1} at worst", took[took.len() / 2], took[0], took[took.len() - 1]);
+    b.quiet();
+}

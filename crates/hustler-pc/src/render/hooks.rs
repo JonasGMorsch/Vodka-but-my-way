@@ -842,6 +842,18 @@ pub(super) fn streamed_in(address: usize, bytes: usize, pin: bool) {
     listening("streamed memory's start", |s| s.r.space.want_back(address as u64, bytes.max(1) as u64, pin));
 }
 
+/// The pool of streamed memory will go on from `from` to past `to`: heaps are laid there ahead of need, not past `end`. How far.
+pub(super) fn streamed_ahead(from: usize, to: usize, end: usize) -> usize {
+    let mut laid = from;
+    listening("streamed memory ahead", |s| laid = s.r.space.lay_ahead(from as u64, to as u64, end as u64) as usize);
+    laid
+}
+
+/// What is the processor's alone comes to lie where heaps were laid.
+pub(super) fn streamed_not_ahead(address: usize, bytes: usize) {
+    listening("the processor's streamed memory", |s| s.r.space.not_ahead(address as u64, bytes.max(1) as u64));
+}
+
 /// The engine fills the vertices of a mesh it changes (a car's dents, say) in three functions, and without a lock. The mesh keeps its copy of now at
 /// +32, and that its vertex buffer at +32.
 fn vertices(as_it_was: &AtomicUsize, mesh: usize, b: u64, c: u64, d: u64) -> u64 {

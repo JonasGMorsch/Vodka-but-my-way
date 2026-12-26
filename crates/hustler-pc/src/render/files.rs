@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -452,6 +452,11 @@ impl Record {
         self.flying > 0 && (self.own.is_some() || finer(words, tex))
     }
 
+    /// What the levels from `first` on are kept under, if others may have them, too.
+    fn name_from(&self, first: u32) -> Option<Name> {
+        self.content.filter(|_| !self.cpu_read && self.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first })
+    }
+
     fn mips(&self) -> u32 {
         self.layout.as_ref().map_or(0, |l| l.desc.mips)
     }
@@ -586,6 +591,36 @@ struct Counts {
     alone: AtomicU64,
 }
 
+/// `LARP_PC_BOOKS_LOOK_US` (40; 0: not at all; 200 at the most): how long somebody looks for the books before sleeping. They are held for a
+/// microsecond or two, but by eight threads: when the camera started to move, the thread that begins the frame went to sleep 340 times in one of its
+/// 36 ms over them, and to be woken takes longer than they are held.
+static BOOKS_LOOK: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_micros(std::env::var("LARP_PC_BOOKS_LOOK_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40).min(200)));
+
+/// Has `m`, and looks for it for so long before sleeping.
+fn soon<T>(m: &Mutex<T>, look: Duration) -> MutexGuard<'_, T> {
+    let take = || match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    if let Some(g) = take() {
+        return g;
+    }
+    if !look.is_zero() {
+        let until = Instant::now() + look;
+        while Instant::now() < until {
+            for _ in 0..8 {
+                (0..6).for_each(|_| std::hint::spin_loop());
+                if let Some(g) = take() {
+                    return g;
+                }
+            }
+        }
+    }
+    lock(m)
+}
+
 /// See the module.
 pub(crate) struct Files {
     card: Arc<Card>,
@@ -697,7 +732,7 @@ impl Files {
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
-        lock(&self.books)
+        soon(&self.books, *BOOKS_LOOK)
     }
 
     /// Counts something that should not be, and says the first of its kind whole.
@@ -734,8 +769,13 @@ impl Files {
     // ---- What the engine wants.
 
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-        let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
+        let name = r.name_from(first);
         let found = name.and_then(|n| store.find(n, &r.key));
+        self.opened(r, first, new, name, found);
+    }
+
+    /// The same once it is known whether the card has it (`found`).
+    fn opened(&self, r: &mut Record, first: u32, new: (u32, u32), name: Option<Name>, found: Option<Arc<Tex>>) {
         self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
         let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
         r.changed += 1;
@@ -1432,9 +1472,11 @@ impl Files {
         let mut r = Record::new(key, self.layout(&key), range.kind);
         (r.cpu_read, r.shifted, r.content) = (range.cpu_read, range.shifted, range.content);
         let new = (range.first, r.mips().max(range.first));
-        let mut books = self.books();
-        self.open(&mut books.store, &mut r, range.first, new);
-        books.insert(r).unwrap_or(HANDLE)
+        // (Nobody knows the handle yet: what is not in the books is done without them.)
+        let name = r.name_from(range.first);
+        let found = name.and_then(|n| self.books().store.find(n, &r.key));
+        self.opened(&mut r, range.first, new, name, found);
+        self.books().insert(r).unwrap_or(HANDLE)
     }
 
     pub(super) fn set_levels(&self, handle: u64, first: u32) {

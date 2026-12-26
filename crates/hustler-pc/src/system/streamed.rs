@@ -6,6 +6,10 @@
 //!
 //! A chunk of up to 61,441 bytes takes slots of 4 KiB in a page it shares with others of its kind. A larger one takes whole pages, from an address
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
+//!
+//! The renderer lays the card's memory behind the pool before it is needed ([`crate::render::memory_ahead`]), in large pieces and for good. So the
+//! card's chunks lie from the lowest address on, the processor's from the highest one down, and what a large chunk leaves of its power of two is
+//! others'. `LARP_PC_POOL_AHEAD_MB=<n>`: so much more than was ever in use ([`AHEAD`]); 0: nothing of that, the lowest room for either.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -21,6 +25,13 @@ const LARGE: u64 = 61_442;
 const ORDERS: usize = 21;
 /// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it.
 const KEPT: usize = 256 << 20;
+/// How much more than ever was in use has the card's memory behind it: what the engine takes in half a second when the camera begins to move is 400 MiB.
+const AHEAD: usize = 512 << 20;
+
+fn ahead() -> usize {
+    std::env::var("LARP_PC_POOL_AHEAD_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(AHEAD, |mb| mb.min(8 << 10) << 20)
+}
+
 /// How often in a row a list may be refused before the thread that asks waits for something to come back, and how long it does. (It asks again at
 /// once, and those who would give something back have to get their turn.)
 const PATIENCE: u32 = 16;
@@ -133,6 +144,28 @@ impl Free {
             self.0[have].insert(at + (1 << have));
         }
         Some(at)
+    }
+
+    /// The highest one.
+    fn take_high(&mut self, order: usize) -> Option<u32> {
+        let (mut at, mut have) = (order..ORDERS).filter_map(|k| Some((*self.0[k].last()?, k))).max()?;
+        self.0[have].remove(&at);
+        while have > order {
+            have -= 1;
+            self.0[have].insert(at);
+            at += 1 << have;
+        }
+        Some(at)
+    }
+
+    /// `pages` from `at` on, however many.
+    fn give_run(&mut self, mut at: u32, mut pages: u32) {
+        while pages != 0 {
+            let order = (at.trailing_zeros().min(pages.ilog2()) as usize).min(ORDERS - 1);
+            self.give(at, order);
+            at += 1 << order;
+            pages -= 1 << order;
+        }
     }
 
     fn give(&mut self, mut at: u32, mut order: usize) {
@@ -273,6 +306,12 @@ struct Pool {
     /// Whether something is being read into these bytes.
     awaited: fn(usize, usize) -> bool,
     refused_in_a_row: u32,
+    /// How much is asked for ahead ([`AHEAD`]; 0: the two sides are not kept apart either).
+    ahead: usize,
+    /// Until where the card's chunks came, from where on the processor's lie, and until where memory was asked for ahead.
+    card_to: usize,
+    processor_from: usize,
+    laid: usize,
     counts: Counts,
 }
 
@@ -283,10 +322,12 @@ struct Counts {
     over_budget: u64,
     no_room: u64,
     landed_late: u64,
+    /// Chunks of the processor's that came to lie where memory was asked for ahead.
+    crossed: u64,
 }
 
 impl Pool {
-    fn new(at: usize, bytes: usize, figures: Figures, awaited: fn(usize, usize) -> bool) -> Pool {
+    fn new(at: usize, bytes: usize, figures: Figures, awaited: fn(usize, usize) -> bool, ahead: usize) -> Pool {
         let pages = (bytes / PAGE) as u32;
         Pool {
             at,
@@ -300,6 +341,10 @@ impl Pool {
             figures,
             awaited,
             refused_in_a_row: 0,
+            ahead,
+            card_to: at,
+            processor_from: at + pages as usize * PAGE,
+            laid: at,
             counts: Counts::default(),
         }
     }
@@ -333,9 +378,13 @@ impl Pool {
     }
 
     /// 2^`order` pages, `pages` of them with memory.
-    fn take(&mut self, order: usize, pages: u32) -> Option<u32> {
+    fn take(&mut self, order: usize, pages: u32, side: Side) -> Option<u32> {
         self.land();
-        let page = if order < ORDERS { self.free.take(order) } else { None };
+        let page = match side {
+            _ if order >= ORDERS => None,
+            Side::Processor if self.ahead != 0 => self.free.take_high(order),
+            _ => self.free.take(order),
+        };
         let Some(page) = page else {
             self.counts.no_room += 1;
             return None;
@@ -345,8 +394,30 @@ impl Pool {
             self.counts.no_room += 1;
             return None;
         }
+        if self.ahead != 0 {
+            self.free.give_run(page + pages, (1 << order) - pages);
+            let (from, bytes) = (self.address(page), pages as usize * PAGE);
+            match side {
+                Side::Card => self.card_to = self.card_to.max(from + bytes),
+                Side::Processor => {
+                    self.processor_from = self.processor_from.min(from);
+                    if from < self.laid {
+                        self.counts.crossed += 1;
+                        crate::render::memory_not_ahead(from, bytes);
+                    }
+                }
+            }
+        }
         self.charge(pages);
         Some(page)
+    }
+
+    /// Asks for memory behind what the card's chunks will come to next.
+    fn look_ahead(&mut self) {
+        let to = (self.card_to + self.ahead).min(self.processor_from);
+        if self.ahead != 0 && self.laid < to {
+            self.laid = crate::render::memory_ahead(self.laid, to, self.processor_from);
+        }
     }
 
     /// Pages that nobody has any more.
@@ -363,7 +434,7 @@ impl Pool {
     fn rest(&mut self, page: u32, order: usize, pages: u32) {
         let at = self.at;
         self.kept.give(page, pages, |page, pages| memory::empty(at + page as usize * PAGE, pages as usize * PAGE));
-        self.free.give(page, order);
+        if self.ahead != 0 { self.free.give_run(page, pages) } else { self.free.give(page, order) }
     }
 
     /// Those into which nothing is read any more.
@@ -383,7 +454,7 @@ impl Pool {
     fn block(&mut self, bytes: u64, side: Side) -> Option<usize> {
         let pages = pages_of(bytes);
         let order = Free::order_for(pages);
-        let page = self.take(order, pages)?;
+        let page = self.take(order, pages, side)?;
         self.blocks.insert(page, Block { order, slots: slots_of(bytes), side });
         Some(self.address(page))
     }
@@ -410,7 +481,7 @@ impl Pool {
         let (page, used) = match page {
             Some(page) => (page, self.shared[&page].used),
             None if !self.allowed(PAGE as u64 + promised) => return None,
-            None => (self.take(0, 1)?, 0),
+            None => (self.take(0, 1, side)?, 0),
         };
         let slot = first_run(used, n)?;
         self.share(page, side, used | mask(slot, n));
@@ -440,6 +511,7 @@ impl Pool {
             list.put(i, at);
         }
         list.put_first();
+        self.look_ahead();
         // (`LARP_PC_BACK_STREAMED=1`): card memory is put behind the card's chunks now, before anything reads or draws them.
         for i in 0..list.count() {
             if list.side(i) == Side::Card {
@@ -493,7 +565,8 @@ impl Pool {
     fn split(&mut self, page: u32) {
         let Some((&first, &block)) = self.blocks.range(..=page).next_back() else { return };
         self.blocks.remove(&first);
-        for i in 0..1 << block.order {
+        // (With memory asked for ahead, those at the end are free already.)
+        for i in 0..if self.ahead != 0 { block.pages() } else { 1 << block.order } {
             // (Those at the end have no memory, and count for nothing.)
             if i < block.pages() { self.share(first + i, block.side, block.slots_in(i)) } else { self.free.give(first + i, 0) }
         }
@@ -602,7 +675,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             tracing::info!("streamed memory: the engine aims for {} MiB, in a pool of {} MiB", target >> 20, budget >> 20);
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
-        POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
+        POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited, ahead()))).is_ok()
     }
 }
 
@@ -654,7 +727,8 @@ pub(super) fn line() -> String {
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
     format!(
         "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
-         of room, {} blocks came back before their data had arrived",
+         of room, {} blocks came back before their data had arrived; the card's lie in the lowest {} MiB of {}, the processor's in the highest {}, {} of those \
+         where memory was laid ahead",
         mb(pool.figures.used),
         mb(pool.figures.budget),
         mb(pool.figures.most),
@@ -664,6 +738,10 @@ pub(super) fn line() -> String {
         counts.over_budget,
         counts.no_room,
         counts.landed_late,
+        (pool.card_to - pool.at) >> 20,
+        pool.pages as usize * PAGE >> 20,
+        (pool.at + pool.pages as usize * PAGE - pool.processor_from) >> 20,
+        counts.crossed,
     )
 }
 

@@ -145,7 +145,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         }),
     }));
     super::libraries::device_is(made.address());
-    let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);
+    let r = Arc::new(Renderer::new(&device, engine, space, textures.clone(), views.clone(), programs, lists.clone())?);
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         let rank = rank(&name, std::env::var("LARP_PC_RANKS").ok().as_deref());
         let f = move || {
@@ -164,6 +164,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     {
         let f = files.clone();
         thread("pc-heaps-files".into(), Box::new(move || f.work_ahead()))?;
+    }
+    {
+        let t = textures.clone();
+        thread("pc-targets".into(), Box::new(move || t.work_ahead()))?;
     }
     for i in 0..LOAD_THREADS {
         let f = files.clone();
