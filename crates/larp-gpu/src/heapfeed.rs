@@ -2941,6 +2941,14 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// Makes `copy` the fed heap's, of the title's `start..end`.
+#[cfg(test)]
+pub(crate) fn fed_for_test(copy: Arc<Shadow>, start: u64, end: u64) {
+    assert!(FED.set(copy).is_ok());
+    RANGE[0].store(start, Ordering::Release);
+    RANGE[1].store(end, Ordering::Release);
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
 /// releasing `RANGE[1]`.

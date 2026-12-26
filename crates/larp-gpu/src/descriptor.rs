@@ -221,6 +221,14 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+/// A view heap of `count` slots whose title memory begins at `start`.
+#[cfg(test)]
+pub(crate) fn test_view_heap_over(start: u64, count: u32) -> Box<Heap> {
+    let mut heap = test_view_heap();
+    (heap.start, heap.desc.count) = (start, count);
+    heap
+}
+
 #[cfg(test)]
 pub(crate) fn test_sampler_heap(start: u64) -> Box<Heap> {
     let mut heap = test_view_heap();
