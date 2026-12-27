@@ -118,6 +118,8 @@ mod barriers_cost;
 #[cfg(test)]
 mod draws_cost;
 #[cfg(test)]
+mod queues_side;
+#[cfg(test)]
 mod triangles_cost;
 
 pub(crate) use files::Landing;

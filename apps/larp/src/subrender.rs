@@ -4116,6 +4116,24 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
 /// at the tail of FIFO. Keeps at least 2 workers draining strict FIFO (`hoist_room > 0`)
 /// and never swaps across a NULL wave sentinel.
 extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
+    let res = lpt_lock_and_pick(mutex);
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    if base != 0 && crate::beside::get().is_some() {
+        // SAFETY: the queue's lock is held until the title has taken the task at the head, right after this.
+        unsafe {
+            if ((base + 0x9C3_BE50) as *const u32).read_volatile() != 0 {
+                let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+                let task = ((base + 0x9C3_BA30) as *const usize).add((read_idx + 1) & 127).read();
+                if task != 0 {
+                    crate::beside::reserve(task, (task as *const usize).read(), TLS_DYN_HOISTED.with(Cell::get));
+                }
+            }
+        }
+    }
+    res
+}
+
+fn lpt_lock_and_pick(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
@@ -4177,6 +4195,8 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         // The head's weight only matters when it is ready. A cached bound
         // covers the tail, including tasks that may become ready later.
         let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, false, allow_dep);
+        // (One that needs a second context while none is free is as good as not ready: another goes first, if there is one.)
+        let head_ready = head_ready && (head_phase == 0 || crate::beside::may_begin(head_phase));
         if let Some((revision, stamp)) = cache
             && head_ready
             && let Some(bound) = segment_prefix_bound(SEGMENT_BOUND.load(Ordering::Relaxed), stamp, slot0)
@@ -4202,7 +4222,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             let phase = (ptr as *const usize).read();
             let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, cache.is_some(), allow_dep);
             bound = bound.max(w);
-            if hoistable {
+            if hoistable && (phase == 0 || crate::beside::may_go_ahead(phase)) {
                 if order.as_ref().is_some_and(|order| phase == order.producer) {
                     producer_j = Some(j);
                 }
@@ -6301,7 +6321,17 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize, arg
         let _task = SKIP_YIELD_ARMED.load(Ordering::Relaxed).then(larp_hle::modules::waits::RecordingTask::enter);
         let _recording = larp_gpu::list::enter_recording_task();
         let key = crate::lent::key(of.0, kind.light, kind.p11);
-        if crate::lent::on() {
+        if crate::beside::get().is_some() {
+            // SAFETY: a task the title has just handed to this thread, with the thread's own context. (Its number is read now: the title takes the task back
+            // as it ends.)
+            unsafe {
+                let order = crate::lent::order_of(task);
+                let second = crate::beside::begins(task, if task == 0 { 0 } else { (task as *const usize).read() }, gctx);
+                let res = exec(task, gctx, second, arg4);
+                crate::beside::ends(order, gctx, second);
+                res
+            }
+        } else if crate::lent::on() {
             // SAFETY: a task the title has just handed to this thread. (Its order is read now: the title takes the task back as it ends.)
             let order = unsafe { crate::lent::order_of(task) };
             let lent = crate::lent::takes(key, order);
@@ -7201,7 +7231,15 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
+    // SAFETY: as above.
+    let beside = crate::beside::wanted(&s.beside).map(|may| unsafe { crate::beside::install(&s.beside, base, threads, may) });
+    match &beside {
+        Some(Ok(contexts)) => tracing::info!("recording threads: dispatches go beside the drawing, {contexts} contexts are lent (LARP_BESIDE)"),
+        Some(Err(e)) => tracing::warn!("recording threads: nothing goes beside the drawing: {e}"),
+        None => {}
+    }
     let with_async = match crate::lent::wanted(threads) {
+        _ if beside.is_some() => matches!(beside, Some(Ok(_))),
         0 => false,
         // SAFETY: as above.
         contexts => match unsafe { crate::lent::install(base, contexts) } {
