@@ -64,6 +64,7 @@ static QUAD_MASK_BINDINGS: LazyLock<Bindings> = LazyLock::new(|| Bindings {
     samplers: Vec::new(),
     halves: Vec::new(),
     slot_entries: Vec::new(),
+    run: false,
 });
 
 /// How a pipeline draws a list of rectangles (three corners each, the fourth follows from them).
@@ -101,6 +102,8 @@ pub struct Made {
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
+    /// The same for many draws in one call ([`super::runs`]), if somebody asked and there can be one.
+    twin: OnceLock<Option<super::runs::Twin>>,
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -273,6 +276,7 @@ impl Made {
             recipe,
             name,
             last: AtomicU32::new(0),
+            twin: OnceLock::new(),
         }
     }
 }
@@ -401,6 +405,8 @@ struct Shared {
     /// Those the driver's compiler falls over on this PC ([`Pipelines::leaving`]).
     fallen: OnceLock<HashSet<Pair>>,
     pack: Arc<Pack>,
+    /// The mesh programs' forms for many draws in one call.
+    runs: OnceLock<super::runs::File>,
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
     finished: OnceLock<Finished>,
@@ -463,6 +469,7 @@ impl Pipelines {
             left_out: left_out_with(device),
             fallen: OnceLock::new(),
             pack,
+            runs: super::runs::File::asked().map_or_else(OnceLock::new, OnceLock::from),
             compiled,
             finished: OnceLock::new(),
             most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
@@ -569,16 +576,28 @@ impl Pipelines {
     pub(crate) fn keep(&self, of: &Pipeline, quad: bool) -> Result<bool, String> {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
-        s.recipe(of, quad)?.1.keep(&s.device, &s.pack, compiled, s.finished.get())
+        let (plan, recipe) = s.recipe(of, quad)?;
+        let new = recipe.keep(&s.device, &s.pack, compiled, s.finished.get())?;
+        // (And what it is for many draws in one call. Where that cannot be made, each draw goes by itself.)
+        let twin = s.recipe_of_twin(&recipe, &plan).is_some_and(|(_, twin, _)| twin.keep(&s.device, &s.pack, compiled, s.finished.get()) == Ok(true));
+        Ok(new || twin)
     }
 
     /// What [`Self::keep`] has to do for a pipeline.
     pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<Missing, String> {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
-        let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.programs.code(&s.pack).map_err(|why| format!("{}: {why}", recipe.programs))?;
-        Ok(recipe.missing(recipe.name_with(&first, pixel.as_deref()), compiled, s.finished.get()))
+        let (plan, recipe) = s.recipe(of, quad)?;
+        let missing = |recipe: &Recipe| {
+            let (first, pixel) = recipe.programs.code(&s.pack).map_err(|why| format!("{}: {why}", recipe.programs))?;
+            Ok::<_, String>(recipe.missing(recipe.name_with(&first, pixel.as_deref()), compiled, s.finished.get()))
+        };
+        let usual = missing(&recipe)?;
+        let twin = s.recipe_of_twin(&recipe, &plan).and_then(|(_, twin, _)| missing(&twin).ok());
+        Ok(match (usual, twin) {
+            (Missing::Nothing, Some(twin)) => twin,
+            (usual, _) => usual,
+        })
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -623,6 +642,25 @@ impl Pipelines {
     /// A draw is about to use the state of `made`: true if there is one, and then it stays for [`STAYS`] turns. If not, [`Self::get`] asks for it.
     pub(crate) fn want(&self, made: &Made) -> bool {
         made.want(self.shared.turn.load(Ordering::Relaxed))
+    }
+
+    /// The twin of `made` for many draws in one call, and how its rows are filled; whether it is made yet beside it. (The first to ask has it begun.)
+    pub(super) fn twin<'a>(&self, made: &'a Made) -> Option<(&'a super::runs::Twin, bool)> {
+        let s = &*self.shared;
+        let twin = made.twin.get_or_init(|| s.twin_of(made)).as_ref()?;
+        let there = self.want(&twin.0);
+        // (Its state went because nobody wanted it for long.)
+        if !there && twin.0.asked.compare_exchange(NOT_ASKED, AHEAD, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            lock(&s.queues).ahead.push_back(twin.0.clone());
+            s.work.notify_one();
+        }
+        Some((twin, there))
+    }
+
+    /// The forms of the mesh programs for that, where no file was named ([`super::runs::File::asked`]).
+    #[cfg(test)]
+    pub(crate) fn joining(&self, file: super::runs::File) {
+        assert!(self.shared.runs.set(file).is_ok());
     }
 
     /// A turn is over (a second or so). When there are too many states, those nobody wanted for longest are taken away; and those taken away
@@ -771,6 +809,46 @@ impl Shared {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
         }
         Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting }))
+    }
+
+    /// The twin of a pipeline for many draws in one call ([`super::runs`]), which is begun: its mesh program in the form for that, all else as it is.
+    fn twin_of(&self, made: &Made) -> Option<super::runs::Twin> {
+        let (plan, recipe, rows) = self.recipe_of_twin(made.recipe.as_ref()?, &made.plan)?;
+        let (signature, name) = (recipe.signature.clone(), recipe.name);
+        let twin = Arc::new(Made::new(plan, Some(signature), Rectangles::No, Some(recipe), name));
+        twin.asked.store(AHEAD, Ordering::Release);
+        self.asked.fetch_add(1, Ordering::AcqRel);
+        lock(&self.queues).ahead.push_back(twin.clone());
+        self.work.notify_one();
+        Some((twin, rows))
+    }
+
+    fn recipe_of_twin(&self, recipe: &Recipe, usual: &Plan) -> Option<(Arc<Plan>, Recipe, super::runs::Rows)> {
+        let first = &recipe.programs.first;
+        if first.stage != Stage::Mesh || recipe.rectangles != Rectangles::No || usual.reads_rays() {
+            return None;
+        }
+        let (code, rows) = self.runs.get()?.get(first.hash, &first.bindings, usual.stages.first()?)?;
+        let mine = Arc::new(Bindings::of_a_run(first.bindings.system));
+        let mut stages = vec![(Stage::Mesh, &*mine)];
+        let pixel = match &recipe.programs.pixel {
+            Pixel::None => Pixel::None,
+            Pixel::Of(p) => {
+                stages.push((p.stage, &p.bindings));
+                Pixel::Of(Shader { stage: p.stage, hash: p.hash, code: p.code.clone(), bindings: p.bindings.clone() })
+            }
+            Pixel::MaskAlone => {
+                stages.push((Stage::Quad, &QUAD_MASK_BINDINGS));
+                Pixel::MaskAlone
+            }
+        };
+        let rootsig::Signature { bytes, plan } = rootsig::build(&stages, false, false).ok()?;
+        let name = compiled::name(compiled::name(recipe.name, b"runs"), &bytes);
+        let (signature, plan) = self.signature(bytes, plan).ok()?;
+        // (Another number than the program's: no form joined with a pixel program is to take its place.)
+        let programs = Programs { first: Shader { stage: Stage::Mesh, hash: !first.hash, code, bindings: mine }, pixel };
+        let recipe = Recipe { signature, programs, rectangles: Rectangles::No, graphics: recipe.graphics.clone(), name, lasting: recipe.lasting };
+        Some((plan, recipe, rows))
     }
 
     /// The one object of a root signature, and of a plan over it.

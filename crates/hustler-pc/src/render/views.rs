@@ -52,7 +52,10 @@ pub(crate) const NULL: u32 = 606_782;
 pub(crate) const ARENA: u32 = 606_783;
 /// t252..t255 of every root signature.
 pub(crate) const SYSTEM: u32 = 606_784;
-const RING: u32 = SYSTEM + 4;
+/// Raw views of the buffers addresses lie in ([`super::runs::Windows`]).
+const WINDOWS: u32 = SYSTEM + 4;
+const MOST_WINDOWS: u32 = 124;
+const RING: u32 = WINDOWS + MOST_WINDOWS;
 pub(crate) const SLOTS: u32 = 1_000_000;
 /// Views a recorder takes at a time.
 pub(crate) const BLOCK: u32 = 256;
@@ -520,6 +523,11 @@ impl Views {
     pub(crate) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.seen.card(slot)
     }
+    /// The place of a view by the card's address of it ([`Self::card`]).
+    #[inline]
+    pub(crate) fn place_of(&self, at: u64) -> u32 {
+        ((at - self.seen.gpu) / self.seen.step as u64) as u32
+    }
     #[inline]
     pub(crate) fn sampler_card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.samplers.card(slot)
@@ -556,6 +564,14 @@ impl Views {
             // SAFETY: a view of nothing in our own heap.
             unsafe { self.device.CreateShaderResourceView(None, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&w)), h) };
         });
+    }
+
+    /// The `n`th raw view of a buffer of so many bytes, from byte `from` on: its place. It shows [`ARENA_BYTES`] at the most (Direct3D takes the device away for a
+    /// view of 4 GiB). `None`: there is room for no more.
+    pub(crate) fn window(&self, n: usize, buffer: &ID3D12Resource, from: u64, bytes: u64) -> Option<u32> {
+        let slot = WINDOWS + u32::try_from(n).ok().filter(|&n| n < MOST_WINDOWS)?;
+        self.raw(slot, buffer, from / 4, ((bytes - from).min(ARENA_BYTES) / 4) as u32);
+        Some(slot)
     }
 
     fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {

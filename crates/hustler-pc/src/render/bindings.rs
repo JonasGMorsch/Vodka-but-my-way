@@ -121,9 +121,34 @@ pub struct Bindings {
     pub halves: Vec<(u8, u32)>,
     /// Entries (slot, entry) whose word it takes as a place in the view heap and nothing else. Sorted, each once.
     pub slot_entries: Vec<(u8, u32)>,
+    /// It reads all that is its draw's own from a run ([`super::runs`]): `t0, space3`. (No program of the pack does; those are made from them.)
+    pub run: bool,
 }
 
 impl Bindings {
+    /// Of a mesh program that reads all from a run, but for the shared views.
+    pub fn of_a_run(system: bool) -> Bindings {
+        Bindings {
+            stage: Stage::Mesh,
+            words: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            system,
+            cbvs: Vec::new(),
+            raw_srvs: Vec::new(),
+            structures: Vec::new(),
+            srvs: Vec::new(),
+            bundle: 0,
+            uavs: Vec::new(),
+            samplers: Vec::new(),
+            halves: Vec::new(),
+            slot_entries: Vec::new(),
+            run: true,
+        }
+    }
+
     /// The words of `b0, space0` it declares: a constant buffer is whole rows of four.
     pub fn word_count(&self) -> u32 {
         self.words.iter().map(|w| w.0 + 1).max().unwrap_or(0).next_multiple_of(4)
@@ -250,7 +275,7 @@ impl Bindings {
         let slot_entries = entries(slot_views.iter().map(|&[slot, entry]| {
             if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
         }))?;
-        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
+        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries, run: false })
     }
 }
 

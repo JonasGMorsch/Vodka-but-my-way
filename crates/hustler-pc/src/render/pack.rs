@@ -41,7 +41,7 @@ const USUAL: u8 = 0;
 const JOINED: u8 = 2;
 
 /// The file in memory, for as long as anything of it is in use.
-struct Map {
+pub(super) struct Map {
     at: *const u8,
     len: usize,
 }
@@ -51,7 +51,7 @@ unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 
 impl Map {
-    fn of(path: &Path) -> Result<Self, String> {
+    pub(super) fn of(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
         // (An empty file cannot be mapped.)
@@ -74,7 +74,7 @@ impl Map {
         Ok(Self { at: at.cast::<u8>(), len: len as usize })
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         // SAFETY: the view is `len` bytes and lives as long as this.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
@@ -111,6 +111,13 @@ pub struct Code {
     map: Arc<Map>,
     at: usize,
     len: usize,
+}
+
+impl Code {
+    /// One that lies in another file ([`super::runs`]).
+    pub(super) fn of(map: &Arc<Map>, at: usize, len: usize) -> Code {
+        Code { map: map.clone(), at, len }
+    }
 }
 
 impl Deref for Code {

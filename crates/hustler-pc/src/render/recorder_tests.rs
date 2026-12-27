@@ -1019,6 +1019,165 @@ fn draws_of_every_kind_make_the_picture_they_should() {
     d.quiet();
 }
 
+/// Mesh programs that fill one row of the picture for each group: which row and which colour stand in the draw's constants, its arena's words, a buffer at a root
+/// address, and a table's constants.
+const ROWS_OF: &str = "
+    struct V { float4 at : SV_Position; nointerpolation uint colour : C; };
+    [outputtopology(\"triangle\")] [numthreads(1, 1, 1)]
+    void main(uint3 group : SV_GroupID, out vertices V v[4], out indices uint3 t[2]) {
+        SetMeshOutputCounts(4, 2);
+        DRAW(group.x)
+        float top = 1 - (row + n) / 4.0, right = 1.0;
+        v[0].at = float4(-1, top, 0.5, 1); v[1].at = float4(right, top, 0.5, 1);
+        v[2].at = float4(-1, top - 0.25, 0.5, 1); v[3].at = float4(right, top - 0.25, 0.5, 1);
+        t[0] = uint3(0, 1, 2); t[1] = uint3(2, 1, 3);
+        for (uint i = 0; i < 4; ++i) v[i].colour = colour;
+    }";
+const ROWS_USUAL: &str = "
+    cbuffer W : register(b0) { uint4 w; };
+    ByteAddressBuffer of_root : register(t3, space1);
+    Buffer<float4> of_table : register(t0, space2);
+    #define DRAW(g) uint n = g; uint row = w.x + of_root.Load(0); uint colour = w.y | uint(of_table[0].y) << 16;";
+const ROWS_JOINED: &str = "
+    ByteAddressBuffer run : register(t0, space3);
+    #define DRAW(g) \\
+        uint d = 0, before = 0; while (g >= run.Load(4 * d)) { before = run.Load(4 * d); ++d; } \\
+        uint n = g - before, at = 64 + 32 * d; uint4 w = run.Load4(at); uint3 more = run.Load3(at + 16); \\
+        Buffer<float4> of_table = ResourceDescriptorHeap[NonUniformResourceIndex(more.x)]; \\
+        ByteAddressBuffer of_root = ResourceDescriptorHeap[NonUniformResourceIndex(more.y)]; \\
+        uint row = w.x + of_root.Load(more.z); uint colour = w.y | uint(of_table[0].y) << 16;";
+const ROWS_COLOUR: &str = "
+    cbuffer W : register(b0) { uint4 w; };
+    float4 main(float4 at : SV_Position, nointerpolation uint colour : C) : SV_Target {
+        return float4(colour & 255, colour >> 8 & 255, colour >> 16 & 255, w.x) / 255.0; }";
+
+/// Neighbouring mesh draws with their numbers of groups at the card's are one call, and the picture is what each by itself makes ([`super::super::runs`]).
+#[test]
+fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
+    const MESHES: u64 = 0x61;
+    let sources = [("ms_6_6", format!("{ROWS_USUAL}{ROWS_OF}")), ("ms_6_6", format!("{ROWS_JOINED}{ROWS_OF}")), ("ps_6_6", ROWS_COLOUR.into()), ("cs_6_0", READS_PICTURE.into())];
+    let code: Vec<_> = sources.iter().map_while(|(profile, source)| compiled(profile, source)).collect();
+    let Ok([usual, joined, colours, picture]) = <[Vec<u8>; 4]>::try_from(code) else { return };
+    let a = u32::from(TABLE_A);
+    let of_constants = |i: u32| [i, u32::from(CONSTANTS), FROM_CONSTANTS, i];
+    let programs = [
+        (
+            MESHES,
+            4,
+            0,
+            Data { words: (0..4).map(of_constants).collect(), srvs: vec![[0, a, 0, 10]], roots: [vec![], vec![ROOT_SRV], vec![]], ..Data::of(crate::render::bindings::tests::MESH) }
+                .written(),
+            usual,
+        ),
+        (0x62, 2, 0, Data { words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 4]], ..Data::of(PIXEL) }.written(), colours),
+        (0x54, 3, 0, Data { srvs: vec![[0, a, 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written(), picture),
+    ];
+    let mut meshes = drawing(3, 0x62, true);
+    meshes.programs = vec![(7, MESHES), (1, 0x62)];
+    meshes.parts.retain(|(kind, _)| ![12, 14, 16, 21].contains(kind));
+    let objects = [meshes, Object { programs: vec![(5, 0x54)], parts: vec![] }];
+    let Some(mut d) = Desk::new("joined-draws", &programs, &objects) else { return };
+    d.r.programs.joining(crate::render::runs::tests::file("joined-draws", &[(MESHES, joined, vec![[0, 0, 4], [1, u32::from(ROOT_SRV), 5]], 32)]));
+    let pipeline = d.m.take(0x40);
+    put(pipeline + 0x1d, 0x80u8);
+    put(pipeline + 0x38, 1usize);
+    let of_draws = d.layout(1, &[(4, 0)], &[], &[]);
+    let layout = d.m.take(0x90);
+    put(layout + 0x30, of_draws);
+    put(layout + 0x50, [TABLE_A, 0xff, 0xff, 0xff]);
+    put(layout + 0x56, [CONSTANTS, 5]);
+    put(layout + 0x58, [ROOT_SRV, 1]);
+    d.set(at::LAYOUT, layout);
+    let of_dispatches = d.layout(1, &[(6, 0)], &[], &[]);
+    let reads = d.m.take(0x130);
+    put(reads + 0xe8, of_dispatches);
+    put(reads + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+    put(reads + 0x112, [ROOT_UAV, 1]);
+    put(reads + 0x120, 2usize);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 28, 1, 0, 0, TARGET, 0u32];
+    let colour = api::plain(shape, 0);
+    let onto = d.onto(0, colour, false, None);
+    d.r.views.own(30, colour, &shape, None, false);
+    d.set(at::TARGETS, onto);
+    d.set(at::TARGET_COUNT, 1u32);
+    d.set(at::VIEWPORT, [0f32, 0.0, 8.0, 8.0, 0.0, 1.0]);
+    d.set(at::SCISSOR, [0i32, 0, 8, 8]);
+    d.set(at::PIPELINE, pipeline);
+    // Numbers of groups: one, none, three, one. Buffers: what is added to the row (0 or 1), and a bit more in the colour.
+    d.write(HIGH + 0x1000, &[1, 1, 1, 0, 1, 1, 3, 1, 1, 1, 1, 1, 9, 0, 1]);
+    d.write(HIGH + 0x2000, &[0, 0, 0, 0, 1]);
+    for (i, blue) in [0f32, 255.0].into_iter().enumerate() {
+        d.write(HIGH + 0x3000 + 256 * i as u64, &[7f32, blue, 7.0, 7.0].map(f32::to_bits));
+        let view = BufferView { unordered: false, form: Form::Typed { format: 2, texel: 16 }, address: HIGH + 0x3000 + 256 * i as u64, count: 1, shift: 0, stride: 0 };
+        assert!(d.r.views.buffer(40 + i as u32, &view));
+    }
+    d.bind(0, 4, d.record(40));
+    let constants = Pipe::Graphics.values().1;
+    // Row, colour (red and green), at which number of groups, which root buffer, which view.
+    type One = (u32, u32, u64, u64, u32);
+    let draws: [One; 6] = [(0, 0x10, 0, 0, 0), (7, 0x20, 1, 0, 0), (0, 0x30, 2, 1, 1), (4, 0x40, 3, 0, 1), (6, 0x99, 4, 0, 0), (6, 0x50, 3, 1, 0)];
+    let shown = |d: &mut Desk| -> Vec<u32> {
+        let record = d.m.take(64);
+        put(record + 0x10, [2u32, 6]);
+        put(record + 0x18, colour);
+        put(record + 0x20, [u32::MAX, 0, 0, 0, 0, 0]);
+        let b = engine::GRAPHICS_BLOCK;
+        d.set(b + block::GROUPS, [1u32, 1]);
+        d.set(b + block::GROUPS + 8, record);
+        d.set(b + block::GROUP_COUNT, 1u32);
+        d.set(at::PROGRAM, reads);
+        d.bind(0, 6, d.record(30));
+        d.raise(engine::table_bits(0));
+        // SAFETY: as below.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        d.results(64).chunks(8).map(|row| row.iter().copied().reduce(|a, b| if a == b { a } else { 1 }).unwrap()).collect()
+    };
+    let want = |alpha: u32| [0x10, 0xff_0030, 0xff_0030, 0xff_0030, 0xff_0040, 0, 0, 0x50].map(|c| if c == 0 { 0 } else { c | alpha << 24 }).to_vec();
+    let counts = |d: &Desk| {
+        let c = &d.r.joined.counts;
+        [&c.draws, &c.runs, &c.stretches].map(|c| c.load(Relaxed))
+    };
+    // SAFETY: the context is as the engine leaves it before each draw, and this is its thread.
+    let draw = |d: &mut Desk, alpha: [u32; 6]| unsafe {
+        d.raise(engine::PIPELINE | engine::TARGETS);
+        for ((row, colour, groups, root, view), alpha) in draws.into_iter().zip(alpha) {
+            d.set(constants, [row, colour, 0, 0, alpha]);
+            d.set(Pipe::Graphics.values().2, HIGH + 0x2000 + 16 * root);
+            d.bind(0, 4, d.record(40 + view));
+            d.raise(engine::table_bits(0));
+            d.rec.draw(Work::Indirect { kind: 3, address: HIGH + 0x1000 + 12 * groups });
+        }
+    };
+    // The first time the joined pipeline is not made yet: each goes by itself.
+    draw(&mut d, [255; 6]);
+    let got = shown(&mut d);
+    println!("{} {:?} {}", d.r.line(), d.gpu.complaints(), d.r.programs.line());
+    assert_eq!(got, want(255), "each by itself: {}", d.r.joined.line());
+    let began = Instant::now();
+    while d.r.joined.counts.draws.load(Relaxed) == 0 {
+        assert!(began.elapsed() < Duration::from_secs(20), "{}", d.r.joined.line());
+        std::thread::sleep(Duration::from_millis(20));
+        draw(&mut d, [200; 6]);
+        shown(&mut d);
+    }
+    let was = counts(&d);
+    draw(&mut d, [100; 6]);
+    assert_eq!(shown(&mut d), want(100), "in one call: {}", d.r.joined.line());
+    let now = counts(&d);
+    assert_eq!([0, 1, 2].map(|i| now[i] - was[i]), [6, 1, 1], "draws, calls, stretches");
+    // The pixel program is to have something else from the fourth on: two calls of one stretch.
+    draw(&mut d, [90, 90, 90, 80, 80, 80]);
+    let mut other = want(90);
+    [4, 7].into_iter().for_each(|row| other[row] = other[row] & 0xff_ffff | 80 << 24);
+    assert_eq!(shown(&mut d), other);
+    let then = counts(&d);
+    assert_eq!([0, 1, 2].map(|i| then[i] - now[i]), [6, 2, 1], "draws, calls, stretches");
+    d.rec.segment();
+    d.r.frame();
+    d.quiet();
+}
+
 /// The engine's objects of textures and buffers.
 impl Desk {
     fn texture(&mut self, format: u8, flags: u32, mips: u8, rows: bool, address: u64) -> (usize, usize, [u32; 14]) {

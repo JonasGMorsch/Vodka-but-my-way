@@ -163,6 +163,16 @@ impl Programs {
         program
     }
 
+    #[cfg(test)]
+    pub(super) fn joining(&self, file: super::runs::File) {
+        self.pipelines.joining(file);
+    }
+
+    /// See [`Pipelines::twin`].
+    pub(super) fn twin<'a>(&self, made: &'a Made) -> Option<(&'a super::runs::Twin, bool)> {
+        self.pipelines.twin(made)
+    }
+
     /// The pipeline to draw with now. `None`: not yet, or never (counted).
     pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
         let with_mask = || {

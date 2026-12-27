@@ -716,9 +716,10 @@ impl Tracker {
     }
 
     /// Puts the barriers that wait into the list.
-    pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+    /// (Whether there were any.)
+    pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) -> bool {
         if self.pending.changes.is_empty() && self.wait == Wait::Nothing {
-            return;
+            return false;
         }
         let changes = std::mem::take(&mut self.pending.changes);
         let mut starts = std::mem::take(&mut self.pending.before);
@@ -766,6 +767,7 @@ impl Tracker {
         self.counts.textures += changes.len() as u64;
         self.wait = Wait::Nothing;
         self.pending.batch = 0;
+        true
     }
 }
 

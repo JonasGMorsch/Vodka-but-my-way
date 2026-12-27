@@ -679,6 +679,15 @@ impl Space {
         self.window_at(address).map_or(0, |w| w.va + address % STEP)
     }
 
+    /// The buffer one of the card's addresses lies in, where that begins, and its bytes.
+    pub(crate) fn buffer_at(&self, va: u64) -> Option<(&ID3D12Resource, u64, u64)> {
+        if let Some(s) = self.shown.iter().filter_map(OnceLock::get).find(|s| va.wrapping_sub(s.va) < s.to - s.from) {
+            return Some((&s.resource, s.va, s.to - s.from));
+        }
+        let windows = self.parts.iter().filter_map(OnceLock::get).filter_map(|p| p.window.get());
+        windows.into_iter().find(|w| va.wrapping_sub(w.va) < 2 * STEP).map(|w| (&w.resource, w.va, 2 * STEP))
+    }
+
     /// What lies at one of the card's addresses, for the report of a card that stopped.
     pub(crate) fn what_is(&self, va: u64) -> Option<String> {
         if let Some(s) = self.shown.iter().filter_map(OnceLock::get).find(|s| va.wrapping_sub(s.va) < s.to - s.from) {

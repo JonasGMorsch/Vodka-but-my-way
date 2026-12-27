@@ -101,6 +101,7 @@ pub(crate) mod by_card;
 mod tokens;
 pub mod translated;
 mod trial;
+mod runs;
 mod turns;
 pub(crate) mod views;
 #[cfg(test)]

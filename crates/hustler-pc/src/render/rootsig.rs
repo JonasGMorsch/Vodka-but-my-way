@@ -32,6 +32,7 @@ const TABLE_WORDS: u32 = 1;
 const WORDS_SPACE: u32 = 0;
 const ADDRESS_SPACE: u32 = 1;
 const TABLE_SPACE: u32 = 2;
+const RUN_SPACE: u32 = 3;
 
 /// A root signature as D3D12 takes it, and what to set in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +96,10 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool, ends: bool) -> Result<
         };
         plan.samplers = b.samplers.iter().map(run).collect();
     }
+    for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
+        let flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        plan.run = b.run.then(|| params.add(visibility(stage), Param::View { kind: D3D12_ROOT_PARAMETER_TYPE_SRV, register: 0, space: RUN_SPACE, flags }));
+    }
     let system = stages.iter().any(|s| s.1.system).then(|| params.system());
 
     let dwords = params.words();
@@ -134,7 +139,7 @@ fn others(b: &Bindings, ends: bool) -> u32 {
     let ended = b.cbvs.iter().filter(|c| ends && c.anywhere).count();
     let views = b.cbvs.len() - ended + b.raw_srvs.len() + structures + b.root_cbvs.len() + b.root_srvs.len() + b.root_uavs.len();
     let tables = ended + own.len() + usize::from(!shared.is_empty()) + usize::from(!b.uavs.is_empty()) + b.samplers.len();
-    views as u32 * VIEW_WORDS + tables as u32 * TABLE_WORDS
+    (views + usize::from(b.run)) as u32 * VIEW_WORDS + tables as u32 * TABLE_WORDS
 }
 
 fn empty(stage: Stage, b: &Bindings) -> StagePlan {
@@ -152,6 +157,7 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         uavs: Vec::new(),
         samplers: Vec::new(),
         halves: b.halves.clone(),
+        run: None,
     }
 }
 

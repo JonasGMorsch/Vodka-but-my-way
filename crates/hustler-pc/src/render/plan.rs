@@ -136,6 +136,8 @@ pub struct StagePlan {
     pub samplers: Vec<Samplers>,
     /// Entries (slot, entry) whose 16-bit float or signed buffer views are shown as the unsigned format of the same layout.
     pub halves: Vec<(u8, u32)>,
+    /// The run its draws are in, where it is a program for many draws in one call ([`super::runs`]).
+    pub run: Option<u32>,
 }
 
 /// The plan of a pipeline.
