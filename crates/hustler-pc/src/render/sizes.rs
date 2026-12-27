@@ -85,8 +85,29 @@ fn packed(words: &[u32; 14]) -> Option<u64> {
     all.checked_mul(slices)?.checked_mul(words[9].max(1).into())
 }
 
-/// What a buffer or texture of this description takes.
+/// What a buffer or texture of this description takes. (The same shapes come again and again, dozens in a frame when the camera begins to move, and to lay
+/// one out takes 50 microseconds: each thread keeps what it found out.)
 pub(super) fn of(words: &[u32; 14]) -> Option<Size> {
+    /// Far more than there are shapes; should there be, they are worked out anew.
+    const MOST: usize = 4096;
+    thread_local!(static KNOWN: std::cell::RefCell<super::fast::Map<[u32; 14], Option<Size>>> = std::cell::RefCell::default());
+    if words[0] == BUFFER {
+        return work_out(words);
+    }
+    if let Some(known) = KNOWN.with_borrow(|k| k.get(words).copied()) {
+        return known;
+    }
+    let size = work_out(words);
+    KNOWN.with_borrow_mut(|k| {
+        if k.len() >= MOST {
+            k.clear();
+        }
+        k.insert(*words, size);
+    });
+    size
+}
+
+fn work_out(words: &[u32; 14]) -> Option<Size> {
     let asked = u64::from(words[2]) | u64::from(words[3]) << 32;
     let (bytes, step, whole) = if words[0] == BUFFER {
         (u64::from(words[4]) | u64::from(words[5]) << 32, asked.max(PAGE), PAGE)

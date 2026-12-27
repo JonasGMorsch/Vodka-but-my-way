@@ -63,7 +63,22 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 }
 
 /// The typeless format of a family (itself for a format alone).
+#[inline]
 pub(crate) fn family(format: u32) -> u32 {
+    /// (Asked some thousand times for every texture that is made.)
+    const FOUND: [u8; 128] = {
+        let mut all = [0; 128];
+        let mut f = 0;
+        while f < 128 {
+            all[f as usize] = look_for_family(f) as u8;
+            f += 1;
+        }
+        all
+    };
+    FOUND.get(format as usize).map_or(format, |&f| f.into())
+}
+
+const fn look_for_family(format: u32) -> u32 {
     const FAMILIES: [(u32, u32); 22] = [
         (1, 4),
         (5, 8),
@@ -91,14 +106,25 @@ pub(crate) fn family(format: u32) -> u32 {
     match format {
         87 => 90,
         88 => 92,
-        f => FAMILIES.iter().find(|&&(first, last)| (first..=last).contains(&f)).map_or(f, |&(first, _)| first),
+        f => {
+            let mut n = 0;
+            while n < FAMILIES.len() {
+                if FAMILIES[n].0 <= f && f <= FAMILIES[n].1 {
+                    return FAMILIES[n].0;
+                }
+                n += 1;
+            }
+            f
+        }
     }
 }
 
 /// The formats of a family that say how the bits are read, but for depth's own (20, 40, 45, 55: no view of a colour texture has them).
 pub(crate) fn members(format: u32) -> impl Iterator<Item = u32> {
     let f = family(format);
-    (1..=99u32).filter(move |&m| m != f && family(m) == f && !matches!(m, 20 | 40 | 45 | 55))
+    // (No family lies further apart than nine numbers from its first, but for 87 and 88, which come before theirs.)
+    let near = if f == 90 || f == 92 { 87 } else { f };
+    (near.max(1)..=(f + 9).min(99)).filter(move |&m| m != f && family(m) == f && !matches!(m, 20 | 40 | 45 | 55))
 }
 
 /// The format says how wide its channels are and not what they hold.
@@ -389,5 +415,15 @@ mod tests {
         assert!([2, 26, 28, 41, 67, 86, 87, 115].iter().all(|&f| !typeless(f)));
         assert!(members(87).any(|m| m == 87) && members(87).any(|m| m == 91));
         assert_eq!((texel_bytes(6), texel_bytes(10), texel_bytes(61), texel_bytes(98)), (12, 8, 1, 0));
+    }
+}
+
+#[test]
+fn the_families_tables_say_what_the_list_says() {
+    for f in 0..300u32 {
+        assert_eq!(family(f), look_for_family(f), "{f}");
+        let of = look_for_family(f);
+        let all: Vec<u32> = (1..=99u32).filter(|&m| m != of && look_for_family(m) == of && !matches!(m, 20 | 40 | 45 | 55)).collect();
+        assert_eq!(members(f).collect::<Vec<_>>(), all, "{f}");
     }
 }

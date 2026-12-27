@@ -573,6 +573,40 @@ fn set_levels(handle: u64, first: u32) {
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    let began = std::time::Instant::now();
+    let seq = residency_job(job);
+    let t = at();
+    // SAFETY: the title's words; it holds the lock of its jobs around this call.
+    unsafe {
+        let (frame, next) = (get::<u32>(t.g(t.m.globals.render_frame)), get::<usize>(t.g(t.m.globals.jobs_pending)));
+        if frame_is_full(frame, began.elapsed().as_micros() as u64) && next != 0 && get::<u32>(next + 0x88) <= frame {
+            put::<u32>(next + 0x88, frame + 1);
+            PUT_OFF.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    seq
+}
+
+/// Jobs that were left for the next frame.
+pub(crate) static PUT_OFF: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the jobs of this frame have had their time, with one that took `us` microseconds. The render thread does them, up to 9 ms of them in a frame
+/// when the camera begins to move; what is left waits for the next frame with the levels it has. One job is done in every frame, however long it takes.
+/// (After larp-more-better's frame budget, GPL-3.0-or-later.) `LARP_PC_TEXTURE_JOBS_US=<n>`: another time; 0: all at once, as before.
+fn frame_is_full(frame: u32, us: u64) -> bool {
+    static SET: crate::render::live::Live = crate::render::live::Live::new("LARP_PC_TEXTURE_JOBS_US");
+    static SPENT: AtomicU64 = AtomicU64::new(0);
+    let most = SET.get().unwrap_or(3000);
+    if most == 0 || frame == 0 || frame == u32::MAX {
+        return false;
+    }
+    let before = SPENT.load(Ordering::Relaxed);
+    let spent = if before >> 32 == u64::from(frame) { before & 0xffff_ffff } else { 0 } + us.min(1 << 30);
+    SPENT.store(u64::from(frame) << 32 | spent.min(0xffff_ffff), Ordering::Relaxed);
+    spent >= most
+}
+
+fn residency_job(job: u64) -> u64 {
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;

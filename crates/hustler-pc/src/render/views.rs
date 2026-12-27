@@ -387,6 +387,8 @@ pub(crate) struct Views {
     whose: Box<[AtomicU64]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
+    /// For each of the engine's slots: that it shows nothing, of that dimension less one (0: it shows something).
+    nothing: Box<[AtomicU8]>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
@@ -448,6 +450,7 @@ impl Views {
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
+            nothing: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
@@ -528,7 +531,17 @@ impl Views {
 
     /// A slot of ours that shows nothing.
     pub(crate) fn null(&self, slot: u32, dimension: u32) {
+        // (A place given back shows nothing, and so does the next texture in it until its bytes come: that is written once. Whoever writes one of the engine's
+        // slots has [`Places::making`] of it.)
+        let already = self.nothing.get(slot as usize);
+        let same = already.is_some_and(|n| u32::from(n.load(Relaxed)) == dimension + 1);
         self.says(slot, 0, 0, 0, 0);
+        if let Some(n) = already {
+            n.store(dimension as u8 + 1, Relaxed);
+        }
+        if same {
+            return;
+        }
         let mut w = [0u32; 10];
         (w[0], w[1], w[2]) = (28, dimension, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         match dimension {
@@ -569,6 +582,7 @@ impl Views {
         self.short_of[at].store(short, Relaxed);
         self.shift_of[at].store((shift / 4) as u8, Release);
         if slot < TITLE {
+            self.nothing[at].store(0, Relaxed);
             self.tell(slot);
         }
     }
