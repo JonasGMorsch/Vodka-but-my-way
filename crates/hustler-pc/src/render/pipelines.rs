@@ -828,7 +828,11 @@ impl Shared {
         if first.stage != Stage::Mesh || recipe.rectangles != Rectangles::No || usual.reads_rays() {
             return None;
         }
-        let (code, rows) = self.runs.get()?.get(first.hash, &first.bindings, usual.stages.first()?)?;
+        let file = self.runs.get()?;
+        let (code, mut rows) = file.get(first.hash, &first.bindings, usual.stages.first()?)?;
+        if let Pixel::None | Pixel::Of(_) = &recipe.programs.pixel {
+            rows.seen = file.seen(if let Pixel::Of(p) = &recipe.programs.pixel { Some(p.hash) } else { None });
+        }
         let mine = Arc::new(Bindings::of_a_run(first.bindings.system));
         let mut stages = vec![(Stage::Mesh, &*mine)];
         let pixel = match &recipe.programs.pixel {

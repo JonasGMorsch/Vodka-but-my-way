@@ -64,6 +64,8 @@ pub(super) struct Rows {
     /// The words of `b0` it begins with.
     pub(super) words: u32,
     pub(super) from: Vec<(u32, From)>,
+    /// Which entries of its tables the pixel program reads through a table's word: slot, entry. `None`: it may be any.
+    pub(super) seen: Option<Box<[(u8, u32)]>>,
 }
 
 const VIEW: u32 = 0;
@@ -106,7 +108,7 @@ impl Rows {
         // (All it reads has to be in the row: nothing of it is set beside that.)
         let read = plan.srvs.iter().map(|r| r.count as usize).sum::<usize>() + plan.root_srvs.len() + plan.raw_srvs.len() + plan.root_cbvs.len() + plan.cbvs.len();
         let others = plan.root_uavs.len() + plan.uavs.len() + plan.structures.len() + plan.samplers.len();
-        (read >= from.len() && others == 0 && row as usize <= 4 * MOST && row % 16 == 0).then_some(Rows { row, words, from })
+        (read >= from.len() && others == 0 && row as usize <= 4 * MOST && row % 16 == 0).then_some(Rows { row, words, from, seen: None })
     }
 }
 
@@ -122,6 +124,8 @@ struct Form {
 pub(super) struct File {
     map: Arc<Map>,
     all: HashMap<u64, Form>,
+    /// What pixel programs read of their tables, from the file beside it (`.reads`, `victory-cache/scripts/ps_reads.py`).
+    reads: HashMap<u64, Box<[(u8, u32)]>>,
 }
 
 impl File {
@@ -154,7 +158,13 @@ impl File {
             (f.at + f.code + 12 * f.entries <= b.len()).then_some((long(at)?, f))
         };
         let all = (0..word(8).unwrap_or(0)).map(row).collect::<Option<HashMap<_, _>>>().ok_or("it ends too early")?;
-        Ok(File { map, all })
+        let reads = std::fs::read(path.with_extension("reads")).ok().and_then(|b| reads(&b)).unwrap_or_default();
+        Ok(File { map, all, reads })
+    }
+
+    /// See [`Rows::seen`].
+    pub(super) fn seen(&self, pixel: Option<u64>) -> Option<Box<[(u8, u32)]>> {
+        pixel.map_or_else(|| Some(Box::default()), |hash| self.reads.get(&hash).cloned())
     }
 
     /// The form of program `hash` whose usual one has these bindings and this plan: its code, and how its rows are filled.
@@ -167,6 +177,24 @@ impl File {
     }
 }
 
+/// The entries each pixel program reads, by its hash; those that may read any are left out.
+fn reads(b: &[u8]) -> Option<HashMap<u64, Box<[(u8, u32)]>>> {
+    let word = |at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().expect("four")));
+    if b.get(..8) != Some(b"READS1\0\0") {
+        return None;
+    }
+    let (mut all, mut at) = (HashMap::new(), 16);
+    for _ in 0..word(8)? {
+        let (hash, n) = (u64::from(word(at)?) | u64::from(word(at + 4)?) << 32, word(at + 8)?);
+        at += 16;
+        if n != u32::MAX {
+            all.insert(hash, (0..n as usize).map(|i| word(at + 4 * i).map(|w| ((w >> 24) as u8, w & 0xff_ffff))).collect::<Option<_>>()?);
+            at += 4 * n as usize;
+        }
+    }
+    Some(all)
+}
+
 /// How often what was done, for the log.
 #[derive(Default)]
 pub(super) struct Counts {
@@ -177,7 +205,13 @@ pub(super) struct Counts {
     pub(super) unmade: AtomicU64,
     /// Draws that read from a buffer we cannot name.
     pub(super) nowhere: AtomicU64,
+    /// What ended the runs ([`ENDS`]).
+    pub(super) ends: [AtomicU64; ENDS.len()],
 }
+
+/// What ends a run, for the log.
+pub(super) const ENDS: [&str; 11] =
+    ["a list's beginning", "another command", "a draw that goes by itself", "other targets", "other fixed state", "another signature", "a barrier", "a new stretch", "another pipeline", "other views or addresses for the pixel program", "other words for it"];
 
 /// The program that adds up, for all recorders.
 pub(super) struct Runs {
@@ -240,13 +274,15 @@ impl Runs {
     pub(super) fn line(&self) -> String {
         let n = |c: &AtomicU64| c.load(Relaxed);
         let c = &self.counts;
+        let ends: Vec<String> = ENDS.iter().zip(&c.ends).map(|(what, k)| format!("{what} {}", n(k))).collect();
         format!(
-            "{} mesh draws in {} calls, added up in {} stretches ({} draws whose joined pipeline was not made yet, {} that read from where we cannot say)",
+            "{} mesh draws in {} calls, added up in {} stretches ({} draws whose joined pipeline was not made yet, {} that read from where we cannot say); runs ended by: {}",
             n(&c.draws),
             n(&c.runs),
             n(&c.stretches),
             n(&c.unmade),
-            n(&c.nowhere)
+            n(&c.nowhere),
+            ends.join(", ")
         )
     }
 }
@@ -367,8 +403,8 @@ pub(super) type Twin = (Arc<super::pipelines::Made>, Rows);
 pub(super) mod tests {
     use super::*;
 
-    /// A file with forms: hash, code, layout, bytes of a row.
-    pub(in crate::render) fn file(name: &str, forms: &[(u64, Vec<u8>, Vec<[u32; 3]>, u32)]) -> File {
+    /// A file with forms: hash, code, layout, bytes of a row; and what pixel programs read of their tables.
+    pub(in crate::render) fn file(name: &str, forms: &[(u64, Vec<u8>, Vec<[u32; 3]>, u32)], reads: &[(u64, &[u32])]) -> File {
         let (mut head, mut body) = (b"RUNS1\0\0\0".to_vec(), Vec::new());
         head.extend([forms.len() as u32, 0].iter().flat_map(|w| w.to_le_bytes()));
         let from = head.len() + 32 * forms.len();
@@ -383,6 +419,13 @@ pub(super) mod tests {
         let path = std::env::temp_dir().join("hustler_pc_render_test").join(format!("{name}-{}.runs", std::process::id()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, head).unwrap();
+        let mut all = b"READS1\0\0".to_vec();
+        all.extend([reads.len() as u32, 0].iter().flat_map(|w| w.to_le_bytes()));
+        for (hash, entries) in reads {
+            all.extend(hash.to_le_bytes());
+            all.extend([entries.len() as u32, 0].iter().chain(*entries).flat_map(|w| w.to_le_bytes()));
+        }
+        std::fs::write(path.with_extension("reads"), all).unwrap();
         File::open(&path).unwrap()
     }
 }

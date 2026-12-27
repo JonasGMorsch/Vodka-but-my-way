@@ -1048,8 +1048,10 @@ const ROWS_JOINED: &str = "
         uint row = w.x + of_root.Load(more.z); uint colour = w.y | uint(of_table[0].y) << 16;";
 const ROWS_COLOUR: &str = "
     cbuffer W : register(b0) { uint4 w; };
+    ByteAddressBuffer words : register(t252, space1);
     float4 main(float4 at : SV_Position, nointerpolation uint colour : C) : SV_Target {
-        return float4(colour & 255, colour >> 8 & 255, colour >> 16 & 255, w.x) / 255.0; }";
+        uint alpha = words.Load(((w.y >> 5) << 2) + 4) == 0 ? 0 : w.x; // (The second entry of the table; the mesh program reads the first.)
+        return float4(colour & 255, colour >> 8 & 255, colour >> 16 & 255, alpha) / 255.0; }";
 
 /// Neighbouring mesh draws with their numbers of groups at the card's are one call, and the picture is what each by itself makes ([`super::super::runs`]).
 #[test]
@@ -1069,7 +1071,7 @@ fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
                 .written(),
             usual,
         ),
-        (0x62, 2, 0, Data { words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 4]], ..Data::of(PIXEL) }.written(), colours),
+        (0x62, 2, 0, Data { words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 4], [1, a, TABLE, 0]], roots: [vec![], vec![252], vec![]], ..Data::of(PIXEL) }.written(), colours),
         (0x54, 3, 0, Data { srvs: vec![[0, a, 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written(), picture),
     ];
     let mut meshes = drawing(3, 0x62, true);
@@ -1077,11 +1079,11 @@ fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
     meshes.parts.retain(|(kind, _)| ![12, 14, 16, 21].contains(kind));
     let objects = [meshes, Object { programs: vec![(5, 0x54)], parts: vec![] }];
     let Some(mut d) = Desk::new("joined-draws", &programs, &objects) else { return };
-    d.r.programs.joining(crate::render::runs::tests::file("joined-draws", &[(MESHES, joined, vec![[0, 0, 4], [1, u32::from(ROOT_SRV), 5]], 32)]));
+    d.r.programs.joining(crate::render::runs::tests::file("joined-draws", &[(MESHES, joined, vec![[0, 0, 4], [1, u32::from(ROOT_SRV), 5]], 32)], &[(0x62, &[u32::from(TABLE_A) << 24 | 1])]));
     let pipeline = d.m.take(0x40);
     put(pipeline + 0x1d, 0x80u8);
     put(pipeline + 0x38, 1usize);
-    let of_draws = d.layout(1, &[(4, 0)], &[], &[]);
+    let of_draws = d.layout(2, &[(4, 0), (5, 1)], &[], &[]);
     let layout = d.m.take(0x90);
     put(layout + 0x30, of_draws);
     put(layout + 0x50, [TABLE_A, 0xff, 0xff, 0xff]);
@@ -1113,6 +1115,7 @@ fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
         assert!(d.r.views.buffer(40 + i as u32, &view));
     }
     d.bind(0, 4, d.record(40));
+    d.bind(0, 5, d.record(41));
     let constants = Pipe::Graphics.values().1;
     // Row, colour (red and green), at which number of groups, which root buffer, which view.
     type One = (u32, u32, u64, u64, u32);
