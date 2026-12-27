@@ -67,8 +67,9 @@ struct Why {
     wall: std::time::SystemTime,
     /// The card's time at `start`.
     zero: AtomicU64,
-    /// Of each list: when it was begun, and handed over.
-    lists: Vec<[AtomicU64; 2]>,
+    /// Of each list: when it was begun, and handed over; when it was closed, and by what thread.
+    lists: Vec<[AtomicU64; 4]>,
+    each: bool,
     now: Mutex<Whys>,
 }
 
@@ -93,8 +94,9 @@ pub(crate) const BESIDE_IT: u64 = 1;
 
 impl Why {
     fn new(queue: ID3D12CommandQueue) -> Why {
-        let lists = (0..LISTS).map(|_| [const { AtomicU64::new(0) }; 2]).collect();
-        Why { queue, start: Instant::now(), wall: std::time::SystemTime::now(), zero: AtomicU64::new(0), lists, now: Mutex::default() }
+        let lists = (0..LISTS).map(|_| [const { AtomicU64::new(0) }; 4]).collect();
+        let each = std::env::var("LARP_PC_RENDER_LISTS").is_ok_and(|v| v == "1");
+        Why { queue, start: Instant::now(), wall: std::time::SystemTime::now(), zero: AtomicU64::new(0), lists, each, now: Mutex::default() }
     }
 
     /// Both clocks are looked at anew: they drift.
@@ -110,6 +112,12 @@ impl Why {
 
     fn time(&self, rate: f64) -> u64 {
         self.zero.load(Relaxed) + (self.start.elapsed().as_nanos() as f64 / 1e6 * rate) as u64
+    }
+
+    /// A time of the card's on the clock on the wall.
+    fn wall(&self, at: u64, rate: f64) -> f64 {
+        let wall = self.wall.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as f64;
+        wall + (at as f64 - self.zero.load(Relaxed) as f64) / rate * 1000.0
     }
 
     /// The end of a `W` line for list `number`, before which the queue stood still from `since` on.
@@ -181,7 +189,8 @@ impl Counts {
 /// first time. `W <frame> <ms> <kind before> <kind behind> <how far into the frame, ms> <list begun> <list handed over> <waits> <when>`: the graphics queue did nothing between two of
 /// its lists for a tenth of a millisecond and more; the times of the list behind are ms from the start of the pause (below zero: before it). Waits: what the queue was told to wait
 /// for before that list, by commas: `t<ms>` a word the processor wrote then, `q<n>` one of queue n's, `b` what runs beside it, `?` a word nobody was seen to write; `-` none. When: the start of the pause, microseconds since 1970.
-/// `S <frame> <ms> <frame it waited for> <queue> <which end of a batch in that frame> <thread> <when>`: a thread of the engine's slept until the card was through with a batch. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
+/// `S <frame> <ms> <frame it waited for> <queue> <which end of a batch in that frame> <thread> <when>`: a thread of the engine's slept until the card was through with a batch.
+/// `L <frame> <queue> <begun> <closed> <handed over> <card begins> <card ends> <first kind> <last kind> <thread>`: each list, microseconds since 1970 (`LARP_PC_RENDER_LISTS=1`). A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
 /// frames: a long frame had half of the next one in it, and every pass seemed to take longer in it.)
 struct Frames {
     file: std::io::BufWriter<std::fs::File>,
@@ -358,6 +367,12 @@ impl Clock {
         if open.marks.is_empty() {
             return;
         }
+        if self.why.each && open.number < LISTS {
+            // SAFETY: a plain query.
+            let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            self.why.lists[open.number][2].store(self.why.time(self.rate), Relaxed);
+            self.why.lists[open.number][3].store(me.into(), Relaxed);
+        }
         if let Some(c) = self.counts.as_ref().filter(|_| open.number < LISTS) {
             let mut list = lock(&c.lists[open.number]);
             c.ends(open, &mut list);
@@ -492,6 +507,17 @@ impl Clock {
         }
         let q = &mut s.queues[queue];
         let (from, to) = (at[0], at[marks.len()]);
+        if let Some(f) = self.frames.as_ref().filter(|_| self.why.each) {
+            let [begun, handed, closed, thread] = self.why.lists[number].each_ref().map(|t| t.load(Relaxed));
+            let [begun, closed, handed, from, to] = [begun, closed, handed, from, to].map(|t| self.why.wall(t, self.rate));
+            let text = format!(
+                "L {} {queue} {begun:.0} {closed:.0} {handed:.0} {from:.0} {to:.0} {:x} {:x} {thread}\n",
+                self.begun[number].load(Relaxed),
+                marks[0],
+                marks[marks.len() - 1]
+            );
+            let _ = lock(f).file.write_all(text.as_bytes());
+        }
         if q.lists == 0 {
             (q.first, q.last) = (from, from);
         }
