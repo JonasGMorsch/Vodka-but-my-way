@@ -12,6 +12,7 @@ pub mod pad;
 pub mod patience;
 pub mod text;
 pub mod policy;
+pub mod start_menu;
 pub mod switch;
 pub mod sync;
 

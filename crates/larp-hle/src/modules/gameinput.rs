@@ -1548,7 +1548,8 @@ fn auto_enter() -> u32 {
     // After the startup queue drains (the menu waits for the press with a warm cache) and after the
     // render phases are built (the press that loads the world after a compile).
     let due = |at: &std::sync::OnceLock<std::time::Instant>| at.get().is_some_and(|t| (2000..2400).contains(&t.elapsed().as_millis()));
-    if due(&larp_gpu::pipeline::STARTUP_DRAINED) || due(&larp_gpu::pipeline::RENDER_PHASES_BUILT) { A } else { 0 }
+    let direct = larp_core::start_menu::pressed();
+    if direct || due(&larp_gpu::pipeline::STARTUP_DRAINED) || due(&larp_gpu::pipeline::RENDER_PHASES_BUILT) { A } else { 0 }
 }
 
 /// The current physical-pad aircraft actions for the title's input-update thread.

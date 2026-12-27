@@ -10,8 +10,10 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
 };
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F10};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -38,12 +40,25 @@ const ORDINARY: u32 = WS_OVERLAPPEDWINDOW;
 const BARE: u32 = WS_POPUP;
 
 pub(super) fn imports() -> Vec<Ours> {
+    in_real_pixels();
     const WINDOWS: &str = "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll";
     vec![
         (WINDOWS, "CreateWindowExA", create as *const () as usize),
         (WINDOWS, "DefWindowProcA", procedure as *const () as usize),
         ("ext-ms-win-rtcore-ntuser-window-l1-1-0.dll", "ShowWindow", show as *const () as usize),
     ]
+}
+
+/// All sizes and places are the screen's own pixels from here on. Otherwise Windows tells a screen of 3840x2160 at 200% as one of 1920x1080: pictures
+/// of 2560x1440 then were "larger than the screen" ([`larger_than_screen`]), so the desktop put them together with everything else, held them to
+/// the screen's refresh and showed them later. Before any window. `LARP_PC_REAL_PIXELS=0`: the way it was.
+fn in_real_pixels() {
+    if std::env::var("LARP_PC_REAL_PIXELS").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    // SAFETY: a plain call. (It is refused where a manifest or a call before has said it already.)
+    let taken = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } != 0;
+    tracing::info!("window: places and sizes are the screen's own pixels: {}", if taken { "yes" } else { "not taken: somebody has said how already" });
 }
 
 /// Who gets the messages for keys and the mouse. Before the game runs.
@@ -134,16 +149,70 @@ fn screen(of: HWND, otherwise: u32) -> (HMONITOR, RECT, RECT) {
     }
 }
 
+/// All of a screen and what the taskbar leaves of it, and the name it has among the devices (`\\.\DISPLAY1`).
+fn told(monitor: HMONITOR) -> Option<(RECT, RECT, Vec<u16>)> {
+    // SAFETY: a plain question; the answer goes into a structure that says its size.
+    unsafe {
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        (GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0).then(|| (info.monitorInfo.rcMonitor, info.monitorInfo.rcWork, info.szDevice.to_vec()))
+    }
+}
+
+/// What the maker's name of the screen on this device is (`\\?\DISPLAY#...`): it stays the same when screens are put in another order.
+fn maker(device: &[u16]) -> String {
+    const ITS_PATH: u32 = 1;
+    // SAFETY: a name that ends with nought, and a structure that says its size.
+    unsafe {
+        let mut found: DISPLAY_DEVICEW = std::mem::zeroed();
+        found.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        if EnumDisplayDevicesW(device.as_ptr(), 0, &mut found, ITS_PATH) == 0 {
+            return String::new();
+        }
+        text(&found.DeviceID)
+    }
+}
+
+fn text(wide: &[u16]) -> String {
+    String::from_utf16_lossy(wide.split(|&c| c == 0).next().unwrap_or_default())
+}
+
+/// The screen `LARP_DISPLAY` names, by either of its names, if it is there: all of it, and what the taskbar leaves.
+fn asked_for() -> Option<(RECT, RECT)> {
+    let wanted = std::env::var("LARP_DISPLAY").ok()?;
+    let wanted = wanted.trim();
+    if wanted.is_empty() || wanted.eq_ignore_ascii_case("primary") {
+        return None;
+    }
+    unsafe extern "system" fn one(monitor: HMONITOR, _: HDC, _: *mut RECT, all: LPARAM) -> i32 {
+        // SAFETY: the list below, which outlives the question.
+        unsafe { (*(all as *mut Vec<HMONITOR>)).push(monitor) };
+        1
+    }
+    let mut all: Vec<HMONITOR> = Vec::new();
+    // SAFETY: `one` is called before this returns, with the list.
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(one), &raw mut all as LPARAM) };
+    let found = all.into_iter().filter_map(told).find(|(_, _, device)| text(device).eq_ignore_ascii_case(wanted) || maker(device).eq_ignore_ascii_case(wanted));
+    if found.is_none() {
+        tracing::warn!("window: no screen is called {wanted} (LARP_DISPLAY): the first one it is");
+    }
+    found.map(|(whole, work, _)| (whole, work))
+}
+
 fn picture() -> [i32; 2] {
     let packed = PICTURE.load(Acquire);
     [(packed >> 32) as i32, packed as u32 as i32]
 }
 
 fn ordinary_place(of: HWND) -> RECT {
+    ordinary_place_in(&screen(of, MONITOR_DEFAULTTOPRIMARY).2)
+}
+
+fn ordinary_place_in(work: &RECT) -> RECT {
     let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a plain question.
     unsafe { AdjustWindowRectEx(&mut frame, ORDINARY, 0, 0) };
-    place(picture(), &screen(of, MONITOR_DEFAULTTOPRIMARY).2, size(&frame))
+    place(picture(), work, size(&frame))
 }
 
 fn move_to(window: HWND, r: &RECT, more: SET_WINDOW_POS_FLAGS) {
@@ -221,7 +290,11 @@ extern "system" fn create(
 ) -> HWND {
     PICTURE.store(u64::from(width as u32) << 32 | u64::from(height as u32), Release);
     let whole = BEGINS_WHOLE.load(Acquire);
-    let at = if whole { screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1 } else { ordinary_place(std::ptr::null_mut()) };
+    let (all, work) = asked_for().unwrap_or_else(|| {
+        let (_, all, work) = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY);
+        (all, work)
+    });
+    let at = if whole { all } else { ordinary_place_in(&work) };
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
@@ -393,6 +466,15 @@ mod tests {
         let all = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1;
         assert!(on_a_screen(&rect(all.left + 10, all.top + 10, all.left + 700, all.top + 500)));
         assert!(!on_a_screen(&rect(-30_000, -30_000, -29_000, -29_500)));
+    }
+
+    #[test]
+    fn a_screen_is_found_by_its_names() {
+        let (monitor, all, _) = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY);
+        let (whole, _, device) = told(monitor).unwrap();
+        assert_eq!(size(&whole), size(&all));
+        assert!(text(&device).starts_with(r"\\.\"), "{}", text(&device));
+        assert!(maker(&device).is_empty() || maker(&device).starts_with(r"\\?\"), "{}", maker(&device));
     }
 
     #[test]
