@@ -2811,7 +2811,7 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).expect("the space");
         let window = space.window(9).expect("a window").resource.clone();
-        let heaps: Vec<Heap> = (0..8).map(|_| space.heap_of(32 << 20, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).expect("a heap")).collect();
+        let heaps: Vec<Heap> = (0..8).map(|_| space.heap_of(32 << 20, upload(&gpu.device), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).expect("a heap")).collect();
         let mut place = 0u32;
         for (name, apart_to, apart_from) in [("in a row", 1u32, 1u32), ("places apart", 3, 1), ("both apart", 3, 7)] {
             for batch in [1u32, 16, 64, 128, 512] {
