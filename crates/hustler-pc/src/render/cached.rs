@@ -72,12 +72,37 @@ struct Known {
     wary: Box<[AtomicBool]>,
     /// There is a view of all of it the card may write to.
     all: AtomicBool,
+    /// Of each block: a job is at it. (Two of them may be under way. The one that read first must not send last.)
+    held: Box<[AtomicBool]>,
     /// How far [`Cached::overwritten`] has come.
     looked: AtomicUsize,
 }
 
 /// `LARP_PC_KNOWN_FRAMES=0`: with a writable view of the whole block nothing in it is known.
 static KNOWN_FRAMES: Live = Live::new("LARP_PC_KNOWN_FRAMES");
+
+/// Bytes of a block on their way.
+#[repr(align(64))]
+struct Taken([u8; BLOCK + LINE]);
+thread_local!(static TAKEN: std::cell::RefCell<Box<Taken>> = std::cell::RefCell::new(Box::new(Taken([0; BLOCK + LINE]))));
+
+/// A block that nobody else's job is at.
+struct Held<'a>(&'a AtomicBool);
+
+impl Held<'_> {
+    fn new(of: &AtomicBool) -> Held<'_> {
+        while of.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+            std::hint::spin_loop();
+        }
+        Held(of)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Release);
+    }
+}
 
 /// One stretch in [`Cached::sent`]; the bytes lie below.
 const ONE: u64 = 1 << 40;
@@ -156,6 +181,7 @@ impl Cached {
             sent: std::iter::repeat_with(|| AtomicU64::new(0)).take(n).collect(),
             wary: std::iter::repeat_with(|| AtomicBool::new(false)).take(n).collect(),
             all: AtomicBool::new(false),
+            held: std::iter::repeat_with(|| AtomicBool::new(false)).take(self.len.div_ceil(BLOCK)).collect(),
             looked: AtomicUsize::new(0),
         });
     }
@@ -210,11 +236,23 @@ impl Cached {
     /// The stretch is memory of the engine's. What is written to it meanwhile is said to be done, or comes with the next call.
     pub(crate) unsafe fn written_back_whole(&self, at: usize, bytes: usize) {
         // SAFETY: inside; the rest is the caller's.
-        self.whole(at, bytes, |off, n| unsafe { self.copy(off, n) });
+        self.whole(at, bytes, |from, off, n| unsafe { self.copy_of(from, off, n) });
     }
 
-    /// `copy` copies some bytes at a place in here.
-    fn whole(&self, at: usize, bytes: usize, copy: impl Fn(usize, usize)) {
+    /// A stretch in pieces of about `size` bytes for several threads, none of which has a block of another's.
+    pub(crate) fn pieces_of(&self, at: usize, bytes: usize, size: usize) -> Vec<(usize, usize)> {
+        let Some((off, n)) = self.inside(at, bytes) else { return Vec::new() };
+        let (size, mut from, mut all) = (size.next_multiple_of(BLOCK), off, Vec::new());
+        while from < off + n {
+            let to = ((from / size + 1) * size).min(off + n);
+            all.push((self.own + from, to - from));
+            from = to;
+        }
+        all
+    }
+
+    /// `copy` copies some bytes from an address to a place in here.
+    fn whole(&self, at: usize, bytes: usize, copy: impl Fn(*const u8, usize, usize)) {
         let Some((off, n)) = self.inside(at, bytes) else { return };
         let began = Instant::now();
         struct Over<'a>(&'a AtomicU32);
@@ -229,6 +267,7 @@ impl Cached {
         let mut from = off;
         while from < off + n {
             let (block, to) = (&self.pieces[from / BLOCK], ((from / BLOCK + 1) * BLOCK).min(off + n));
+            let held = self.known.as_ref().map(|k| Held::new(&k.held[from / BLOCK]));
             // (An end, should somebody never stop: then he is the last one to copy.)
             for _ in 0..1000 {
                 let before = block.load(Acquire);
@@ -242,48 +281,65 @@ impl Cached {
                 self.forget(from, to - from);
                 self.again.fetch_add(1, Relaxed);
             }
+            drop(held);
             from = to;
         }
         self.said(n, Some(began));
     }
 
     /// Copies what the card does not have of a stretch within one block.
-    fn changed(&self, from: usize, to: usize, copy: &impl Fn(usize, usize)) {
-        let send = |from: usize, to: usize| {
+    ///
+    /// What is new is taken once, and the mark is made of what was taken: threads go on writing there, and a mark of bytes that were others by the time
+    /// they were sent would say of the card that it has what it never got. (17 pieces in 4,500 frames, before.)
+    fn changed(&self, from: usize, to: usize, copy: &impl Fn(*const u8, usize, usize)) {
+        let own = |off: usize| (self.own + off) as *const u8;
+        let as_it_is = |from: usize, to: usize| {
             self.new.fetch_add((to - from) as u64, Relaxed);
-            copy(from, to - from);
+            copy(own(from), from, to - from);
         };
         let (first, last) = (from.next_multiple_of(MARKED), to / MARKED * MARKED);
         let mut now = [0u64; BLOCK / MARKED];
         let known = self.known.as_ref().filter(|_| first < last);
-        let Some(k) = known.filter(|k| (k.marks)((self.own + first) as *const u8, &mut now[..(last - first) / MARKED])) else {
+        let Some(k) = known.filter(|k| (k.marks)(own(first), &mut now[..(last - first) / MARKED])) else {
             self.forget(from, to - from);
-            return send(from, to);
+            return as_it_is(from, to);
         };
-        let all = k.all.load(Relaxed) && KNOWN_FRAMES.get() == Some(0);
-        // What is new, as far as it goes on. (A piece at an end that is no whole one goes with it, and is never known.)
-        let mut run = (from < first).then_some(from);
-        for (at, mark) in (first..last).step_by(MARKED).zip(now) {
-            let sent = &k.sent[at / MARKED];
-            let wary = all || k.wary[at / MARKED].load(Relaxed);
-            if !wary && sent.load(Relaxed) == mark {
-                if let Some(from) = run.take() {
-                    send(from, at);
-                }
-            } else {
-                run.get_or_insert(at);
-                sent.store(if wary { 0 } else { mark }, Release);
+        // The ends that are no whole pieces go every time, and are never known.
+        for (from, to) in [(from, first), (last, to)] {
+            if from < to {
+                self.forget(from, to - from);
+                as_it_is(from, to);
             }
         }
-        if from < first {
-            self.forget(from, first - from);
-        }
-        if last < to {
-            self.forget(last, to - last);
-            run.get_or_insert(last);
+        let all = k.all.load(Relaxed) && KNOWN_FRAMES.get() == Some(0);
+        let is_new = |at: usize, mark: u64| all || k.wary[at / MARKED].load(Relaxed) || k.sent[at / MARKED].load(Relaxed) != mark;
+        let send = |from: usize, to: usize| TAKEN.with_borrow_mut(|taken| {
+            self.new.fetch_add((to - from) as u64, Relaxed);
+            // (It lies in a line as the engine's does.)
+            let taken = &mut taken.0[self.own % LINE..][..to - from];
+            // SAFETY: inside, and memory of ours. Others may write to it meanwhile: any of the bytes that are or were there will do, for whoever writes
+            // says so afterwards, or the next job finds them.
+            unsafe { std::ptr::copy_nonoverlapping(own(from), taken.as_mut_ptr(), to - from) };
+            let mut marks = [0u64; BLOCK / MARKED];
+            let marks = &mut marks[..(to - from) / MARKED];
+            let sure = (k.marks)(taken.as_ptr(), marks);
+            for (at, mark) in (from..to).step_by(MARKED).zip(marks) {
+                let known = sure && !all && !k.wary[at / MARKED].load(Relaxed);
+                k.sent[at / MARKED].store(if known { *mark } else { 0 }, Release);
+            }
+            copy(taken.as_ptr(), from, to - from);
+        });
+        // What is new, as far as it goes on.
+        let mut run = None;
+        for (at, mark) in (first..last).step_by(MARKED).zip(now) {
+            if is_new(at, mark) {
+                run.get_or_insert(at);
+            } else if let Some(from) = run.take() {
+                send(from, at);
+            }
         }
         if let Some(from) = run {
-            send(from, to);
+            send(from, last);
         }
     }
 
@@ -325,7 +381,13 @@ impl Cached {
     /// # Safety
     /// `n` bytes at `off` are in here.
     unsafe fn copy(&self, off: usize, n: usize) {
-        let from = (self.own + off) as *const u8;
+        // SAFETY: the caller's.
+        unsafe { self.copy_of((self.own + off) as *const u8, off, n) };
+    }
+
+    /// # Safety
+    /// As [`Self::copy`]; `from` are `n` bytes that lie in a line as those at `off` do.
+    unsafe fn copy_of(&self, from: *const u8, off: usize, n: usize) {
         // SAFETY: the caller's.
         unsafe { send(from, (self.card + off) as *mut u8, n) };
         if let Some(w) = &self.watch {
@@ -547,8 +609,8 @@ mod tests {
         let word = |off: usize, value: u32| unsafe { ((from + off) as *mut u32).write_volatile(value) };
         let blocks = Mutex::new(Vec::new());
         // SAFETY: as above, for all of these; nobody but this thread is there.
-        c.whole(from, LEN, |off, n| unsafe {
-            let read = std::slice::from_raw_parts((from + off) as *const u8, n).to_vec();
+        c.whole(from, LEN, |at, off, n| unsafe {
+            let read = std::slice::from_raw_parts(at, n).to_vec();
             let mut blocks = blocks.lock().unwrap();
             blocks.push(off / BLOCK);
             match blocks[..] {
@@ -664,6 +726,46 @@ mod tests {
                 s.spawn(move || (0..20).for_each(|_| unsafe { c.written_back_whole(from, LEN) }));
             });
             assert!(all(from) == all(to), "round {round}");
+        }
+    }
+
+    /// Words go back and forth between two values and nobody says so, while two jobs at a time copy, each on several threads. The next job after that has it
+    /// all, though most of it is taken for known.
+    #[test]
+    fn what_is_known_is_what_was_sent() {
+        const LEN: usize = 5 * BLOCK + 4096;
+        let room = || vec![0u64; LEN / 8 + 32];
+        let (own, card) = (room(), room());
+        let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(MARKED);
+        let (from, to) = (line(&own), line(&card));
+        // SAFETY: the test's memory, which outlives it.
+        let mut c = unsafe { Cached::new(from, to, LEN) };
+        c.marked_by(Some(marks));
+        let c = &c;
+        let pieces = c.pieces_of(from + 100, LEN - 200, BLOCK);
+        assert_eq!((pieces.len(), pieces[0], pieces.iter().map(|p| p.1).sum::<usize>()), (6, (from + 100, BLOCK - 100), LEN - 200));
+        assert!(pieces.windows(2).all(|p| p[0].0 + p[0].1 == p[1].0));
+        let pieces = c.pieces_of(from, LEN, BLOCK);
+        // SAFETY: as above.
+        let job = || super::super::helpers::each(pieces.len(), &|i| unsafe { c.written_back_whole(pieces[i].0, pieces[i].1) });
+        for round in 0..60u32 {
+            std::thread::scope(|s| {
+                for t in 0..4usize {
+                    s.spawn(move || {
+                        for i in 0..20_000usize {
+                            let off = (i * 7919 % (LEN / 64)) * 64 + 4 * t;
+                            // SAFETY: as above.
+                            unsafe { ((from + off) as *mut u32).write_volatile((i as u32 / 777 + round) & 1) };
+                        }
+                    });
+                }
+                (0..2).for_each(|_| _ = s.spawn(|| (0..10).for_each(|_| job())));
+            });
+            job();
+            // SAFETY: as above; nobody writes now.
+            let all = |at: usize| unsafe { std::slice::from_raw_parts(at as *const u8, LEN) };
+            assert!(all(from) == all(to), "round {round}");
+            assert_eq!(c.overwritten(LEN), vec![], "round {round}");
         }
     }
 }

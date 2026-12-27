@@ -504,6 +504,13 @@ impl Card for State {
         unsafe { self.r.space.written_back_whole(at, bytes) };
     }
 
+    /// The card's queue waits for all of it before it begins a frame, so others help ([`super::helpers`]).
+    fn copies(&self, all: &[(usize, usize)]) {
+        let Some(c) = self.r.space.cached() else { return };
+        let pieces: Vec<_> = all.iter().flat_map(|&(at, bytes)| c.pieces_of(at, bytes, 256 << 10)).collect();
+        super::helpers::each(pieces.len(), &|i| self.copy(pieces[i].0, pieces[i].1));
+    }
+
     /// The engine's processor is through with what the graphics queue waits for at the beginning of a frame: its count goes into a word.
     fn told(&self, count: u64) {
         // SAFETY: the engine's own variable: where the word is (0: nowhere yet).

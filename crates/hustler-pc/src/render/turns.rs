@@ -46,6 +46,10 @@ impl Frame {
 /// Who copies a stretch of memory (address, bytes), and who tells the card's queue of a count.
 pub(super) trait Card {
     fn copy(&self, at: usize, bytes: usize);
+    /// Several, in any order.
+    fn copies(&self, all: &[(usize, usize)]) {
+        all.iter().for_each(|&(at, bytes)| self.copy(at, bytes));
+    }
     fn told(&self, count: u64);
     /// A frame went, and the card was told.
     fn went(&self) {}
@@ -146,9 +150,8 @@ impl Turns {
             (f.count, f.heaps, f.since)
         };
         let began = Instant::now();
-        for (at, bytes) in heaps.into_iter().chain([(lasting[0], lasting[1])]) {
-            card.copy(at, bytes);
-        }
+        let [a, b, c] = heaps;
+        card.copies(&[a, b, c, (lasting[0], lasting[1])]);
         self.went.fetch_add(1, Relaxed);
         self.before.fetch_add((began - since).as_nanos() as u64, Relaxed);
         self.copying.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
