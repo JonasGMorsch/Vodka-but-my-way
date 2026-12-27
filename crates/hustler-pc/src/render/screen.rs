@@ -50,7 +50,7 @@ const BUFFERS: u32 = 3;
 const IN_THE_AIR: usize = 8;
 /// Pictures drawn by all their lists: two by each of the engine's queue, one by each of [`Beside::over`].
 const PICTURES: u32 = 3 * IN_THE_AIR as u32;
-/// `LARP_FG_PATCHES=0` (live): Intel's library is given two whole pictures even if they differ in our panels alone.
+/// `LARP_FG_PATCHES=1` (live): where the two pictures for Intel's library differ in our panels alone, one is drawn whole. (Off: no gain at 3840x2160, session q55.)
 static PATCHES: super::live::Live = super::live::Live::new("LARP_FG_PATCHES");
 /// The player wants the picture without the engine's warm tint (`colour_filter`).
 static FILTER: AtomicBool = AtomicBool::new(false);
@@ -404,7 +404,7 @@ impl State {
         let layered = e.layer.as_mut().is_some_and(|l| l.may(&picture, over.as_ref().map(|(t, ..)| t))) && !shot;
         // (The engine has its interface in the picture as a rule. Then the picture with our panels differs from the one without in their places alone, and only those are
         // drawn: on an RX 6800 at 3840x2160 a whole picture is a quarter of a millisecond of every frame.)
-        let patches = (intels && over.is_none() && inputs.is_some() && !shot && !layered && PATCHES.get() != Some(0)).then(|| panes.iter().filter_map(|p| patch(p, size)).collect::<Vec<_>>());
+        let patches = (intels && over.is_none() && inputs.is_some() && !shot && !layered && PATCHES.get().is_some_and(|n| n != 0)).then(|| panes.iter().filter_map(|p| patch(p, size)).collect::<Vec<_>>());
         // (What a shot is read back from is made in one list.)
         let apart = e.beside.is_some() && !shot;
         let (mut both, later, read) = unsafe {
