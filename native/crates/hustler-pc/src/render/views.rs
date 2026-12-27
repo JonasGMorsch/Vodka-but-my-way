@@ -505,6 +505,8 @@ pub(crate) struct Views {
     loose: Mutex<Vec<([u64; 2], u32, u32, Says)>>,
     pub(crate) counts: Counts,
     nulls: Mutex<HashMap<String, u64>>,
+    /// Noughts, as many as a view of constants reaches: behind an empty view of constants a Radeon card reads something else.
+    noughts: Mapped,
 }
 
 const SHARDS: usize = 64;
@@ -564,6 +566,7 @@ impl Views {
             loose: Mutex::new(Vec::new()),
             counts: Counts::default(),
             nulls: Mutex::new(HashMap::new()),
+            noughts: Mapped::new(device, 65536)?,
         });
         let me: Weak<Self> = Arc::downgrade(&v);
         v.files.shown_by(me);
@@ -823,7 +826,7 @@ impl Views {
 
     fn constants(&self, slot: u32, address: u64, size: u32, says: &Says, last: bool) {
         let (mut va, mut short) = (0, 0);
-        let mut desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        let mut desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: self.noughts.va, SizeInBytes: 65536 };
         // (The engine empties records of its pools with constants of nothing.)
         if address == 0 || size == 0 {
         } else if address % 16 == 0 && self.space.place_of_any(address).is_some() {
@@ -850,7 +853,7 @@ impl Views {
             self.why_of("constants where none can be", || format!("slot {slot}: {size} bytes at {address:#x}"));
         }
         for h in [&self.plain, &self.seen] {
-            // SAFETY: a view inside a live window (or of nothing), in our own heap.
+            // SAFETY: a view inside a live window (or of our noughts), in our own heap.
             unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
         }
         self.says(slot, va, short, 0, 0);
@@ -1111,6 +1114,10 @@ impl Views {
             // SAFETY: the caller's.
             match unsafe { self.read(record) } {
                 Some(r) => self.describe(place, &r),
+                // (Behind the empty view of a texture Radeon cards read ones where these have noughts.)
+                None if unsafe { records::is_of_no_constants(&get::<Words>(record as usize)) } => {
+                    self.describe(place, &Says::Constant { address: 0, size: 0 });
+                }
                 None => {
                     self.turn(place, None);
                     self.null(place, 4);

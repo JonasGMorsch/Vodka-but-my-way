@@ -277,6 +277,13 @@ pub(crate) fn constants_of(w: &Words) -> Option<(u64, u32)> {
     (w[0] == TAG && w[1] & 7 == CONSTANTS).then(|| (u64::from(w[2]) | u64::from(w[3]) << 32, w[4]))
 }
 
+/// The console's own record for no constants, which the engine copies as it is: with the console's mark, not ours.
+#[inline]
+pub(crate) fn is_of_no_constants(w: &Words) -> bool {
+    const NONE: [u32; 3] = [u32::from_le_bytes(*b"vVIE"), 0x17ae, 1];
+    w[..3] == NONE
+}
+
 /// The address of the structure for rays that `w` shows, if it shows one.
 #[inline]
 pub(crate) fn structure_of(w: &Words) -> Option<u64> {
