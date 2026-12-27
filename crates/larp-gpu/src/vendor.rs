@@ -1721,10 +1721,6 @@ mod tests {
             ),
             (
                 "shader/emit/mod.rs",
-                "if matches!(first, Err(ShaderError::Unsupported { .. })) && host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32() {",
-            ),
-            (
-                "shader/emit/mod.rs",
                 "if kills_go_on_takes(kills_go_on(), lower::host_is_amd(), kills_go_on_default(), by_hash::hash(c))",
             ),
             ("shader/emit/mod.rs", "_ => lower::host_is_amd(),"),
