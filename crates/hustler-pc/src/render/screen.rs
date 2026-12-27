@@ -50,6 +50,8 @@ const BUFFERS: u32 = 3;
 const IN_THE_AIR: usize = 8;
 /// Pictures drawn by all their lists: two by each of the engine's queue, one by each of [`Beside::over`].
 const PICTURES: u32 = 3 * IN_THE_AIR as u32;
+/// `LARP_FG_PATCHES=0` (live): Intel's library is given two whole pictures even if they differ in our panels alone.
+static PATCHES: super::live::Live = super::live::Live::new("LARP_FG_PATCHES");
 /// The player wants the picture without the engine's warm tint (`colour_filter`).
 static FILTER: AtomicBool = AtomicBool::new(false);
 
@@ -400,6 +402,9 @@ impl State {
         let shot = self.shots.wants(frame);
         // (Two of the engine's textures that are read behind its queue's list: see there.)
         let layered = e.layer.as_mut().is_some_and(|l| l.may(&picture, over.as_ref().map(|(t, ..)| t))) && !shot;
+        // (The engine has its interface in the picture as a rule. Then the picture with our panels differs from the one without in their places alone, and only those are
+        // drawn: on an RX 6800 at 3840x2160 a whole picture is a quarter of a millisecond of every frame.)
+        let patches = (intels && over.is_none() && inputs.is_some() && !shot && !layered && PATCHES.get() != Some(0)).then(|| panes.iter().filter_map(|p| patch(p, size)).collect::<Vec<_>>());
         // (What a shot is read back from is made in one list.)
         let apart = e.beside.is_some() && !shot;
         let (mut both, later, read) = unsafe {
@@ -444,7 +449,13 @@ impl State {
                     white: 0.0,
                     filtered: (self.filtered)(),
                 };
-                self.pass.draw(&self.device, &list, (n + i * IN_THE_AIR) as u32, *view, size, format, &laid)?;
+                let rooms = match &patches {
+                    Some(patches) if i == 1 => &patches[..],
+                    _ => &[whole(size)],
+                };
+                for room in rooms {
+                    self.pass.draw_in(&self.device, &list, (n + i * IN_THE_AIR) as u32, *view, (size, *room), format, &laid)?;
+                }
                 for pane in panes.iter().filter(|_| !bare) {
                     let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
                     let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, 0.0));
@@ -552,7 +563,7 @@ impl State {
             self.shots.take(frame, Shot { size: [size[0], height], format, pitch, rows, white: 0.0 });
         }
         let sent = Instant::now();
-        let told = e.paced.give(paced::Frame { set, both, made, step, inputs: inputs.filter(|_| intels) }).map(|waited| e.waited = waited);
+        let told = e.paced.give(paced::Frame { set, patches, both, made, step, inputs: inputs.filter(|_| intels) }).map(|waited| e.waited = waited);
         // (Intel's window shows nothing any more when that went wrong.)
         self.refused |= intels && told.is_err();
         Shown::tell(&self.air, [came, sent, Instant::now()]);
@@ -837,6 +848,18 @@ impl Evenly {
         }
         Ok((!reset, None))
     }
+}
+
+/// All of a picture.
+fn whole([width, height]: [u32; 2]) -> RECT {
+    RECT { right: width as i32, bottom: height as i32, ..Default::default() }
+}
+
+/// Where a panel lies on a picture, if any of it does.
+fn patch(pane: &Pane, size: [u32; 2]) -> Option<RECT> {
+    let ([x, y], [width, height]) = (pane.at, pane.size);
+    let (right, bottom) = ((x + width).min(size[0]), (y + height).min(size[1]));
+    (x < right && y < bottom).then_some(RECT { left: x as i32, top: y as i32, right: right as i32, bottom: bottom as i32 })
 }
 
 /// A texture of ours in the card's memory, at home.
@@ -1505,6 +1528,25 @@ impl Pass {
         format: DXGI_FORMAT,
         laid: &Laid,
     ) -> Result<(), String> {
+        // SAFETY: the caller's.
+        unsafe { self.draw_in(device, list, n, target, (size, whole(size)), format, laid) }
+    }
+
+    /// [`Self::draw`] for a part of it.
+    ///
+    /// # Safety
+    /// See there.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_in(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        n: u32,
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        (size, room): ([u32; 2], RECT),
+        format: DXGI_FORMAT,
+        laid: &Laid,
+    ) -> Result<(), String> {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
@@ -1545,7 +1587,7 @@ impl Pass {
             list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: size[0] as f32, Height: size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
-            list.RSSetScissorRects(&[RECT { right: size[0] as i32, bottom: size[1] as i32, ..Default::default() }]);
+            list.RSSetScissorRects(&[room]);
             list.OMSetRenderTargets(1, Some(&target), false, None);
             list.DrawInstanced(3, 1, 0, 0);
         }

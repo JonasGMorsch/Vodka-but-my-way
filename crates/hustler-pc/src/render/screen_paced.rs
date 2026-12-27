@@ -75,6 +75,8 @@ impl Drop for Counted {
 /// A frame of the engine's whose pictures are to be shown.
 pub(super) struct Frame {
     pub(super) set: Arc<Set>,
+    /// For Intel's library: the second picture is the first but in these places, and is drawn there alone. None: all of it is.
+    pub(super) patches: Option<Vec<RECT>>,
     /// There is a generated one.
     pub(super) both: bool,
     /// When the card has made them, by the fence of the engine's side.
@@ -127,7 +129,10 @@ impl Show {
         let [bare, whole] = &*frame.set;
         // SAFETY: an open list of ours, textures of the frame's, which is there until the list has run.
         let told = unsafe {
-            copied(&list, &self.chain.targets[turn].0, &whole.texture);
+            match &frame.patches {
+                Some(patches) => patched(&list, &self.chain.targets[turn].0, &bare.texture, &whole.texture, patches),
+                None => copied(&list, &self.chain.targets[turn].0, &whole.texture),
+            }
             match &frame.inputs {
                 Some(inputs) => intel.tell(&list, inputs, &bare.texture, self.chain.size),
                 None => intel.pause(),
@@ -154,6 +159,32 @@ unsafe fn copied(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12Resource, pic
         barrier(list, picture, Use::Home, Use::CopiedFrom);
         list.CopyResource(buffer, picture);
         barrier(list, picture, Use::CopiedFrom, Use::Home);
+        barrier(list, buffer, Use::CopiedInto, Use::Shown);
+    }
+}
+
+/// [`copied`], with these parts out of another picture (at home, of the same size and format).
+///
+/// # Safety
+/// As there; the parts lie on the picture.
+pub(super) unsafe fn patched(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12Resource, picture: &ID3D12Resource, other: &ID3D12Resource, parts: &[RECT]) {
+    // SAFETY: borrowed pointers nobody releases; the caller's.
+    unsafe {
+        let place = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ..Default::default() };
+        barrier(list, buffer, Use::Shown, Use::CopiedInto);
+        barrier(list, picture, Use::Home, Use::CopiedFrom);
+        list.CopyResource(buffer, picture);
+        barrier(list, picture, Use::CopiedFrom, Use::Home);
+        if !parts.is_empty() {
+            barrier(list, other, Use::Home, Use::CopiedFrom);
+            // (The second write goes behind the first.)
+            barrier(list, buffer, Use::CopiedInto, Use::CopiedInto);
+            for p in parts {
+                let part = D3D12_BOX { left: p.left as u32, top: p.top as u32, front: 0, right: p.right as u32, bottom: p.bottom as u32, back: 1 };
+                list.CopyTextureRegion(&place(buffer), part.left, part.top, 0, &place(other), Some(&part));
+            }
+            barrier(list, other, Use::CopiedFrom, Use::Home);
+        }
         barrier(list, buffer, Use::CopiedInto, Use::Shown);
     }
 }
@@ -588,7 +619,7 @@ mod tests {
                 made += 1;
                 // SAFETY: the queue that made them.
                 unsafe { gpu.queue.Signal(&fence, made) }.unwrap();
-                paced.give(Frame { set, both, made, step: MS * 8, inputs: None }).unwrap();
+                paced.give(Frame { set, patches: None, both, made, step: MS * 8, inputs: None }).unwrap();
                 std::thread::sleep(MS * 16);
             }
             std::thread::sleep(MS * 60);

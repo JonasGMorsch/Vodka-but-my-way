@@ -470,7 +470,7 @@ fn intels_chain_shows_a_picture_between_two() {
             }
             engine.fly(n, &gpu.queue).unwrap();
             let step = std::time::Duration::from_millis(10);
-            paced.give(paced::Frame { set, both: false, made: engine.n, step, inputs: Some(inputs.clone()) }).unwrap();
+            paced.give(paced::Frame { patches: None, set, both: false, made: engine.n, step, inputs: Some(inputs.clone()) }).unwrap();
         }
         // (Until all are shown.)
         paced.change(SIZE, format).unwrap();
@@ -661,6 +661,62 @@ fn pictures_laid_behind_the_engines_queue_are_those_it_would_draw() {
             }
         }
     }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// A picture put together from the one without our panels and the panels' places in another is the one with them drawn whole.
+#[test]
+fn a_picture_with_patches_is_the_whole_one() {
+    let Some(gpu) = Gpu::get() else { return };
+    let (device, size, format) = (&gpu.device, [100u32, 52], DXGI_FORMAT_R8G8B8A8_UNORM);
+    let all = Textures::new(device).unwrap();
+    let picture = texture(&gpu, &all, 0x1000, size, 28, |x, y| (x * 0x9e37 + y * 0x01f1_2345) ^ (y << 20 | x << 9));
+    let panes = [Arc::new(panel([3, 1], [41, 19], 3)), Arc::new(panel([80, 40], [32, 32], 9)), Arc::new(panel([100, 0], [4, 4], 1))];
+    let parts: Vec<_> = panes.iter().filter_map(|p| patch(p, size)).collect();
+    assert_eq!(parts.len(), 2, "one lies beside the picture");
+    let (mut sheets, mut pass) = (Vec::new(), Pass::new(device).unwrap());
+    let at: Vec<_> = panes.iter().map(|p| Sheet::of(&mut sheets, device, p, 0).unwrap()).collect();
+    let [bare, whole, places, shown] = [0; 4].map(|_| Drawn::new(device, size, format).unwrap());
+    gpu.run(|list| {
+        // (What was there before must not show.)
+        // SAFETY: an open list; everything outlives it.
+        unsafe {
+            barrier(list, &places.texture, Use::Home, Use::Target);
+            list.ClearRenderTargetView(places.view, &[1.0, 0.0, 1.0, 1.0], None);
+            barrier(list, &places.texture, Use::Target, Use::Home);
+            let rooms = [super::whole(size)];
+            for (n, (to, rooms, with)) in (0..).zip([(&bare, &rooms[..], false), (&whole, &rooms[..], true), (&places, &parts[..], true)]) {
+                barrier(list, &to.texture, Use::Home, Use::Target);
+                for room in rooms {
+                    let laid = Laid { under: Part { texture: &picture.resource, format, bright: false }, over: None, white: 0.0, filtered: false };
+                    pass.draw_in(device, list, n, to.view, (size, *room), format, &laid).unwrap();
+                }
+                for (pane, at) in panes.iter().zip(&at).filter(|_| with) {
+                    pass.lay(device, list, format, pane, *at, 0.0).unwrap();
+                }
+                barrier(list, &to.texture, Use::Target, Use::Home);
+            }
+            paced::patched(list, &shown.texture, &bare.texture, &places.texture, &parts);
+        }
+    });
+    let read = |of: &ID3D12Resource| {
+        let mut got = None;
+        gpu.run(|list| {
+            // SAFETY: an open list, a texture that outlives it.
+            unsafe {
+                barrier(list, of, Use::Home, Use::CopiedFrom);
+                got = Some(read_back(device, list, of).unwrap());
+                barrier(list, of, Use::CopiedFrom, Use::Home);
+            }
+        });
+        let (bytes, footprint) = got.unwrap();
+        let bytes = mapped(&bytes).unwrap();
+        (0..size[1]).flat_map(|y| bytes[(y * footprint.RowPitch) as usize..][..4 * size[0] as usize].to_vec()).collect::<Vec<u8>>()
+    };
+    let (want, got) = (read(&whole.texture), read(&shown.texture));
+    assert!(want != read(&bare.texture), "the panels show");
+    assert!(want == got, "first at byte {:?}", want.iter().zip(&got).position(|(a, b)| a != b));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
