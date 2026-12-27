@@ -138,6 +138,29 @@ const POOL_CHUNK: u64 = 1 << 20;
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
 const BLOCK_CHUNK: u64 = 64 << 10;
+/// Larger chunk on GPUs with >= [`LARGE_CARD_FOR_BLOCKS`] VRAM to cut
+/// `UpdateTileMappings` churn inside structure blocks. Adapted from VODKA-RDNA #11.
+const LARGE_BLOCK_CHUNK: u64 = 256 << 10;
+const LARGE_CARD_FOR_BLOCKS: u64 = 10 << 30;
+
+/// Opt-in: use [`LARGE_BLOCK_CHUNK`] for reserved structure blocks on cards with at least
+/// [`LARGE_CARD_FOR_BLOCKS`] VRAM (`LARP_RT_LARGE_BLOCKS`, default off; `1`/`on`/`true`/`yes`
+/// enables).
+fn parse_rt_large_blocks(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn rt_large_blocks_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_rt_large_blocks(std::env::var("LARP_RT_LARGE_BLOCKS").ok().as_deref()))
+}
+
+fn block_chunk_for(dedicated: u64) -> u64 {
+    if dedicated >= LARGE_CARD_FOR_BLOCKS { LARGE_BLOCK_CHUNK } else { BLOCK_CHUNK }
+}
 
 /// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
 /// ([`Range`]), read only.
@@ -1902,7 +1925,7 @@ mod generation_tests {
             Some(v.record_on(1024, true, 3))
         };
         let mut cached = None;
-        assert!(super::title_scratch(0, &[], 0, 256, true, &mut cached).is_err());
+        assert!(super::title_scratch(&mut super::ShadowCache::new(false), 0, &[], 0, 256, true, &mut cached).is_err());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -3315,6 +3338,153 @@ fn segregate_slabs() -> bool {
     *ON.get_or_init(|| rt_default_on(std::env::var("LARP_RT_COMPACT_SEGREGATE").ok().as_deref()))
 }
 
+/// Minimum batch size before [`built`] and [`rehydrated`] fan prebuild sizing out to
+/// `shadow::wide_for_each`.
+const PARALLEL_SIZE_MIN: usize = 16;
+
+fn parse_rt_parallel_sizing(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Opt-in: whether [`built`] and [`rehydrated`] parallelize
+/// `GetRaytracingAccelerationStructurePrebuildInfo` across `shadow::wide_for_each` for batches
+/// of at least [`PARALLEL_SIZE_MIN`] descriptions (`LARP_RT_PARALLEL_SIZING`, default off;
+/// `1`/`on`/`true`/`yes` enables; off keeps prebuild sizing serial on the recording thread
+/// with zero batch-setup allocations).
+fn rt_parallel_sizing_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_rt_parallel_sizing(std::env::var("LARP_RT_PARALLEL_SIZING").ok().as_deref()))
+}
+
+/// Whether [`built`] and [`rehydrated`] use the per-call 4-entry [`ShadowCache`] backed by
+/// `shadow::find_with_span` (`LARP_RT_SPAN_CACHE`, default on; `0`/`off`/`false`/`no`
+/// disables and calls `shadow::find` directly).
+fn rt_span_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_default_on(std::env::var("LARP_RT_SPAN_CACHE").ok().as_deref()))
+}
+
+/// Small 4-entry ring cache of resolved address spans keyed by a table epoch.
+/// Adapted from VODKA-RDNA #10.
+struct SpanCache<T> {
+    seq: u64,
+    entries: [Option<(T, u64, u64, u64)>; 4],
+    next: usize,
+}
+
+impl<T> Default for SpanCache<T> {
+    fn default() -> Self {
+        Self { seq: 0, entries: [None, None, None, None], next: 0 }
+    }
+}
+
+impl<T: Clone> SpanCache<T> {
+    /// Looks up `[at, at + len.max(1))` in the cached spans for `seq`, falling back to `lookup`
+    /// on a miss or when `seq` advances (which clears all entries). A hit returns directly
+    /// without invoking `lookup`, skipping lookup-side counters and secondary cache refreshes.
+    /// Exact-only 1-byte sentinels (`until <= from + 1`) are not cached so they cannot evict
+    /// real multi-byte buffer spans.
+    fn get_with(
+        &mut self,
+        seq: u64,
+        at: u64,
+        len: u64,
+        lookup: impl FnOnce(u64, u64) -> Option<(T, u64, u64, u64)>,
+    ) -> Option<T> {
+        if seq != self.seq {
+            self.entries = [None, None, None, None];
+            self.seq = seq;
+        }
+        let end = at.checked_add(len.max(1))?;
+        for entry in self.entries.iter().flatten() {
+            if entry.1 <= at && at < entry.2 && end <= entry.3 {
+                return Some(entry.0.clone());
+            }
+        }
+        let (value, from, until, span_end) = lookup(at, len)?;
+        if until > from.saturating_add(1) {
+            self.entries[self.next] = Some((value.clone(), from, until, span_end));
+            self.next = (self.next + 1) & 3;
+        }
+        Some(value)
+    }
+}
+
+/// Per-call cache of [`crate::shadow::Shadow`] spans, invalidated whenever
+/// [`crate::shadow::opened`] advances. Cache hits skip `shadow::find_with_span`'s hit side
+/// effects, matching `shadow::Kept`'s `OPENED` invalidation rules. Set
+/// `LARP_RT_SPAN_CACHE=0` to bypass the cache and call `shadow::find` directly.
+struct ShadowCache {
+    enabled: bool,
+    spans: SpanCache<Arc<crate::shadow::Shadow>>,
+}
+
+impl ShadowCache {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, spans: SpanCache::default() }
+    }
+
+    fn for_call() -> Self {
+        Self::new(rt_span_cache_enabled())
+    }
+
+    #[inline]
+    fn find(&mut self, at: u64, len: u64) -> Option<Arc<crate::shadow::Shadow>> {
+        if !self.enabled {
+            return crate::shadow::find(at, len);
+        }
+        self.spans.get_with(crate::shadow::opened(), at, len, crate::shadow::find_with_span)
+    }
+}
+
+fn size_items_parallel_with<T: Send + 'static>(
+    enabled: bool,
+    items: &mut Vec<T>,
+    work_fn: impl Fn(&mut T) + Send + Sync + 'static,
+) {
+    if enabled && items.len() >= PARALLEL_SIZE_MIN {
+        let total = items.len();
+        let chunk_size = (total / 5).max(4);
+        let n_chunks = total.div_ceil(chunk_size);
+        let mut head = std::mem::take(items);
+        let mut work: Vec<(usize, Vec<T>)> = Vec::with_capacity(n_chunks);
+        for slot in (1..n_chunks).rev() {
+            let start = slot * chunk_size;
+            work.push((slot, head.split_off(start)));
+        }
+        work.push((0, head));
+        let slots: Arc<Vec<Mutex<Option<Vec<T>>>>> =
+            Arc::new((0..n_chunks).map(|_| Mutex::new(None)).collect());
+        let slots_out = slots.clone();
+        let work_fn = Arc::new(work_fn);
+        crate::shadow::wide_for_each(work, move |(slot, mut chunk)| {
+            for item in &mut chunk {
+                work_fn(item);
+            }
+            *slots_out[slot].lock().unwrap_or_else(|e| e.into_inner()) = Some(chunk);
+        });
+        if let Some(first) = slots[0].lock().unwrap_or_else(|e| e.into_inner()).take() {
+            *items = first;
+        }
+        for slot in &slots[1..] {
+            if let Some(chunk) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                items.extend(chunk);
+            }
+        }
+    } else {
+        for item in items.iter_mut() {
+            work_fn(item);
+        }
+    }
+}
+
+fn size_jobs(ready: &'static Ready, parsed: &mut Vec<(usize, Job)>) {
+    size_items_parallel_with(rt_parallel_sizing_enabled(), parsed, move |(_, job)| size_job(ready, job));
+}
+
 impl Lease {
     /// A range for a structure of `size` bytes in a compatible slab with room or a new one;
     /// over half a slab, a slab of its own. `None` when no buffer could be made (counted).
@@ -3550,7 +3720,14 @@ fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(
     let mut aside = Vec::new();
     loop {
         let sparse = match backing {
-            Backing::Block => Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures),
+            Backing::Block => {
+                let chunk = if rt_large_blocks_enabled() {
+                    block_chunk_for(host().map_or(0, |h| h.adapter_memory()))
+                } else {
+                    BLOCK_CHUNK
+                };
+                Sparse::new(size, chunk, STATE, Class::Structures)
+            }
             Backing::Slab { .. } => None,
         };
         let made = match sparse {
@@ -4318,23 +4495,23 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: smallvec::SmallVec<[u64; 16]> =
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
-    let mut pending: smallvec::SmallVec<[(Job, usize); 16]> = smallvec::SmallVec::with_capacity(count as usize);
-    let mut has_updates = false;
+    let mut shadows = ShadowCache::for_call();
+    let mut pending: Vec<(usize, Job)> = Vec::with_capacity(count as usize);
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(&mut shadows, dest, d + 8) {
             job.posts = posts;
-            size_job(ready, &mut job);
-            has_updates |= job.flags & PERFORM_UPDATE != 0;
-            pending.push((job, i as usize));
+            pending.push((i as usize, job));
         }
     }
+    size_jobs(ready, &mut pending);
+    let has_updates = pending.iter().any(|(_, job)| job.flags & PERFORM_UPDATE != 0);
     // Look up standing sizes for all update jobs under a single `MAP` read lock
     // instead of acquiring the global RwLock once per job.
     let standings = resolve_batch_standings(
-        pending.iter().map(|(job, _)| StandingQuery {
+        pending.iter().map(|(_, job)| StandingQuery {
             dest: job.dest,
             flags: job.flags,
             top: job.top,
@@ -4351,7 +4528,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
     let mut discarded: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
     let mut jobs = Vec::with_capacity(pending.len());
-    for ((mut job, i), standing) in pending.into_iter().zip(standings) {
+    for ((i, mut job), standing) in pending.into_iter().zip(standings) {
         // Mirror per-job `placed()` -> `discard(dest)` semantics when a batch
         // mentions the same destination twice and the earlier placement fails.
         let standing = standing_after_discards(standing, job.dest, &discarded);
@@ -4370,8 +4547,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         };
         let scratch_need = job.scratch_size(standing.is_some());
         let full_tlas = job.top && ready.rt_host.full_tlas_builds;
-        let Ok(scratch) = title_scratch(scratches[i], &ordered_scratches, i, scratch_need, full_tlas, &mut last_scratch)
-        else { continue };
+        let Ok(scratch) = title_scratch(
+            &mut shadows, scratches[i], &ordered_scratches, i, scratch_need, full_tlas, &mut last_scratch,
+        ) else { continue };
         let Some(placement) = placed(job.dest, need, job.top, what) else {
             discarded.push(job.dest);
             continue;
@@ -4474,6 +4652,7 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// counted, when missing, unowned or misaligned. A short range is refused
 /// except for full TLAS builds, which can use private scratch (Ok(None)).
 fn title_scratch(
+    shadows: &mut ShadowCache,
     at: u64,
     all: &[u64],
     index: usize,
@@ -4490,7 +4669,7 @@ fn title_scratch(
     {
         hit
     } else {
-        let Some(found) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+        let Some(found) = shadows.find(at, 1).filter(|c| c.owned()) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -4630,7 +4809,6 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
-    let mut jobs = Vec::new();
     // (the description's index, its address, its destination)
     let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
         .filter_map(|i| {
@@ -4642,11 +4820,14 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    let mut shadows = ShadowCache::for_call();
+    let fast_build = rehydrate_fast_build();
+    let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(dests.len());
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         let read = COPIES.with(|c| c.borrow().len());
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(&mut shadows, dest, d + 8) {
             if twins::on() && !job.top && let Some(source) = twins::of(job.twin, dest) {
                 const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
                 if copy_made(list, dest, source, COMPACT, true) {
@@ -4658,11 +4839,20 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
                 twins::count(twins::REFUSED);
             }
             job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
-            size_job(ready, &mut job);
-            #[cfg(feature = "diagnostics")]
-            leaf_flags(&job, d, cpu as u64, i);
-            jobs.push(job);
+            if fast_build {
+                job.flags = apply_rehydrate_fast_build(job.top, job.flags);
+            }
+            parsed.push((i as usize, job));
         }
+    }
+    size_jobs(ready, &mut parsed);
+    let mut jobs = Vec::with_capacity(parsed.len());
+    for (i, job) in parsed {
+        #[cfg(feature = "diagnostics")]
+        leaf_flags(&job, descs as u64 + (i as u64) * 48, cpu as u64, i as u64);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = i;
+        jobs.push(job);
     }
     record(list, jobs, true);
 }
@@ -4673,6 +4863,29 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 fn rehydrate_flags(flags: u32, top: bool, enabled: bool) -> u32 {
     let flags = flags & !PERFORM_UPDATE;
     if enabled && !top && flags & ALLOW_UPDATE == 0 { flags | ALLOW_COMPACTION } else { flags }
+}
+
+/// Opt-in: build rehydrated BLASes with `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`
+/// when `LARP_RT_REHYDRATE_FAST_BUILD=1/on/true/yes` (default off). Adapted from VODKA-RDNA #11.
+fn parse_rehydrate_fast_build(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn rehydrate_fast_build() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_rehydrate_fast_build(std::env::var("LARP_RT_REHYDRATE_FAST_BUILD").ok().as_deref()))
+}
+
+fn apply_rehydrate_fast_build(top: bool, flags: u32) -> u32 {
+    if top {
+        return flags;
+    }
+    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    (flags & !fast_trace) | fast_build
 }
 
 fn can_reuse_slab(
@@ -5262,7 +5475,7 @@ fn copy_into(list: usize, dest: u64, source: u64, mode: u32, prebuilt: bool, mad
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+fn job(shadows: &mut ShadowCache, dest: u64, inputs: u64) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         discard(dest);
@@ -5303,7 +5516,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     if top {
         // 64-byte instance descriptions in title memory.
         let len = u64::from(count) * 64;
-        let Some(copy) = crate::shadow::find(at, len).filter(|c| c.left(at) >= len) else {
+        let Some(copy) = shadows.find(at, len).filter(|c| c.left(at) >= len) else {
             return refuse(Refusal::NoCopy);
         };
         let gpu = copy.gpu(at);
@@ -5330,7 +5543,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     // local until all geometries pass validation.
     let mut copies = GeometryCopies::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        match geometry(shadows, at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -6061,6 +6274,7 @@ type GeometryCopies = smallvec::SmallVec<[(Arc<crate::shadow::Shadow>, u64, u64)
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
 fn geometry(
+    shadows: &mut ShadowCache,
     g: u64,
     copies: &mut GeometryCopies,
 ) -> Result<
@@ -6077,7 +6291,7 @@ fn geometry(
         describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
-        let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
+        let c = shadows.find(at, len).ok_or(Refusal::NoCopy)?;
         if c.left(at) < len {
             return Err(Refusal::NoCopy);
         }
@@ -10435,7 +10649,7 @@ mod prebuilt_tests {
         let header = [0u32; 6];
         let mut jobs: Vec<_> = [pinned, free, compacting, pinned, free]
             .into_iter()
-            .map(|at| job(at, header.as_ptr() as u64).unwrap())
+            .map(|at| job(&mut ShadowCache::new(false), at, header.as_ptr() as u64).unwrap())
             .collect();
         let mut writer = ListAccess::new(3);
         writer.claim_jobs(&mut jobs);
@@ -10623,6 +10837,69 @@ mod prebuilt_tests {
         assert_eq!(rehydrate_flags(0, true, true), 0);
         assert_eq!(rehydrate_flags(0, false, false), 0);
         assert_eq!(rehydrate_flags(ALLOW_COMPACTION, false, false), ALLOW_COMPACTION);
+    }
+
+    #[test]
+    fn rt_build_perf_switches_parse_and_apply() {
+        use super::{
+            BLOCK_CHUNK, LARGE_BLOCK_CHUNK, LARGE_CARD_FOR_BLOCKS, apply_rehydrate_fast_build,
+            block_chunk_for, parse_rehydrate_fast_build, parse_rt_large_blocks,
+            parse_rt_parallel_sizing,
+        };
+        for parse in [parse_rt_large_blocks, parse_rt_parallel_sizing, parse_rehydrate_fast_build] {
+            for v in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some("no"), Some("2")] {
+                assert!(!parse(v), "{v:?}");
+            }
+            for v in ["1", "on", "TRUE", " yes "] {
+                assert!(parse(Some(v)), "{v}");
+            }
+        }
+        assert_eq!(block_chunk_for(LARGE_CARD_FOR_BLOCKS - 1), BLOCK_CHUNK);
+        assert_eq!(block_chunk_for(LARGE_CARD_FOR_BLOCKS), LARGE_BLOCK_CHUNK);
+        assert_eq!(block_chunk_for(24 << 30), LARGE_BLOCK_CHUNK);
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let flags = ALLOW_COMPACTION | fast_trace;
+        assert_eq!(apply_rehydrate_fast_build(true, flags), flags, "TLAS keeps its flags");
+        assert_eq!(apply_rehydrate_fast_build(false, flags), ALLOW_COMPACTION | fast_build);
+        assert_eq!(apply_rehydrate_fast_build(false, ALLOW_COMPACTION), ALLOW_COMPACTION | fast_build);
+    }
+
+    #[test]
+    fn span_cache_skips_repeated_lookups_and_clears_on_epoch_change() {
+        use super::SpanCache;
+        use std::cell::Cell;
+        let mut cache: SpanCache<u32> = SpanCache::default();
+        let calls = Cell::new(0);
+        let lookup = |value: u32, from: u64, until: u64| {
+            calls.set(calls.get() + 1);
+            Some((value, from, until, from + (1 << 20)))
+        };
+        // A multi-byte span serves sub-ranges without another lookup.
+        assert_eq!(cache.get_with(1, 0x1000, 64, |at, _len| lookup(7, at, at + (1 << 16))), Some(7));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(cache.get_with(1, 0x1100, 64, |at, _len| lookup(9, at, at + 64)), Some(7));
+        assert_eq!(calls.get(), 1);
+        // Beyond the cached span, the lookup runs and the ring records it.
+        assert_eq!(cache.get_with(1, 0x12000, 64, |at, _| lookup(11, at, at + 64)), Some(11));
+        assert_eq!(calls.get(), 2);
+        // Epoch change clears the old spans.
+        assert_eq!(cache.get_with(2, 0x1000, 64, |at, _| lookup(13, at, at + 64)), Some(13));
+        assert_eq!(calls.get(), 3);
+        // Exact-only sentinels (until <= from + 1) are returned but not cached.
+        assert_eq!(cache.get_with(2, 0x8000, 32, |at, _| lookup(15, at, at)), Some(15));
+        assert_eq!(calls.get(), 4);
+        assert_eq!(cache.get_with(2, 0x8000, 32, |at, _| lookup(17, at, at)), Some(17));
+        assert_eq!(calls.get(), 5);
+    }
+
+    #[test]
+    fn parallel_sizing_preserves_order_and_honors_disable() {
+        let mut items: Vec<usize> = (0..97).collect();
+        super::size_items_parallel_with(true, &mut items, |i| *i *= 3);
+        assert_eq!(items, (0..97).map(|i| i * 3).collect::<Vec<_>>());
+        super::size_items_parallel_with(false, &mut items, |i| *i += 1);
+        assert_eq!(items, (0..97).map(|i| i * 3 + 1).collect::<Vec<_>>());
     }
 
     #[test]

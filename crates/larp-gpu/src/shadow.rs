@@ -4814,6 +4814,11 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+/// Table epoch used by per-call span caches (`rt::ShadowCache`).
+pub(crate) fn opened() -> u64 {
+    OPENED.load(Ordering::Acquire)
+}
+
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and
 /// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
@@ -6843,6 +6848,18 @@ pub(crate) fn try_find_with_span(
         }
     });
     Ok(lookup(address, len, end)?.map(|s| (s, address, address.saturating_add(1), end)))
+}
+
+/// Like [`find`], also returning the valid address span `(from, until, end)`
+/// over which the same registered non-object buffer answers until the table
+/// changes (`opened`). A transient upload refusal is a miss; the next ask
+/// can retry.
+#[track_caller]
+pub(crate) fn find_with_span(
+    address: u64,
+    len: u64,
+) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    try_find_with_span(address, len).ok().flatten()
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
