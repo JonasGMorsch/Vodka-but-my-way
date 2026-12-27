@@ -1987,6 +1987,11 @@ impl Recorder {
         // SAFETY: the caller's: 32 bytes the engine wrote.
         let words = unsafe { get::<Words>(record as usize) };
         let constants = records::constants_of(&words);
+        // (The engine's view of no constants: it has no bytes, so no address either. The first of the title's addresses is one that the programs could name,
+        // and nothing ever lies there.)
+        if let Some((0, _) | (_, 0)) = constants {
+            return Cell { record, slot: NONE, short: 0, va: 0, known: true };
+        }
         let bytes = match constants {
             Some((address, size)) => Some((address, u64::from(size))),
             // SAFETY: the snapshot came from the engine, including its object slots.

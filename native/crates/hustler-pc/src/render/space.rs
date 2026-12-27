@@ -870,6 +870,7 @@ impl Space {
         let _ = unsafe { resource.SetName(&HSTRING::from(format!("window {:#x} -{earlier}", at * STEP))) };
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
+        self.mapper.begins(&resource, 2 * STEP);
         Ok(cell.get_or_init(|| Window { resource, va }))
     }
 

@@ -138,6 +138,7 @@ impl Field {
                 taken: 0,
                 backed: 0,
             };
+            mapper.begins(&resource, span);
             Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
         }
     }

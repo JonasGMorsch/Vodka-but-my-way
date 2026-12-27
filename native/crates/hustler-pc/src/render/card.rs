@@ -136,6 +136,13 @@ pub(super) fn test_card(vendor: u32) -> Option<IDXGIAdapter1> {
     cards().ok()?.into_iter().find(|(_, desc)| desc.VendorId == vendor).map(|(card, _)| card)
 }
 
+/// Whether the card is one of AMD's.
+pub(super) fn made_by_amd(device: &ID3D12Device) -> bool {
+    // SAFETY: a plain query.
+    let id = unsafe { device.GetAdapterLuid() };
+    cards().is_ok_and(|all| all.iter().any(|(_, desc)| desc.AdapterLuid == id && desc.VendorId == AMD))
+}
+
 #[cfg(test)]
 pub(super) fn test_amd(device: &ID3D12Device) -> bool {
     // SAFETY: test devices are created independently of the global card.
