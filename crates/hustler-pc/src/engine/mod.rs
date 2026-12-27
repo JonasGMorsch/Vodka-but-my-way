@@ -15,7 +15,9 @@ mod phase_room;
 mod queue_put;
 mod ranges;
 mod records;
+mod requests;
 pub mod scene_queue;
+mod shared_shader;
 mod tables;
 pub(crate) mod textures;
 mod unheld;
@@ -73,6 +75,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract.
     unsafe {
         ranges::install(base, hooks)?;
+        requests::install(base)?;
+        shared_shader::install(base)?;
         tables::install(base, hooks)?;
         textures::install(base)?;
         upscaler::install(base, hooks)?;
