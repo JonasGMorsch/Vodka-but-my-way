@@ -1283,14 +1283,15 @@ impl Recorder {
     /// the queue stood still for 1.5 ms of each frame there, with 32 dispatches in front of the first ray.) Asked before the engine's barriers are taken:
     /// they belong to the new list.
     ///
-    /// OFF unless `LARP_PC_RAYS_SPLIT=1` (live): the card did not come back in the first lap with it (12/27, session q2, 38 s into the world). Whether what comes
-    /// before the rays writes what the builds still read is not known: the listing says now what they read.
+    /// `LARP_PC_RAYS_SPLIT=0` (live): one list. (It was off for some hours of 12/27: the card did not come back in session q2. The builds read their instances while the
+    /// engine wrote over them then ([`structures::Kept`]), with it and without; since that is mended 8 laps went well. Nothing it lets run beside the builds touches
+    /// what they read: `victory-cache/scripts/rays_beside.py` on a written-down frame.)
     ///
     /// # Safety
     /// See [`Self::begin`].
     unsafe fn first_rays(&mut self) -> bool {
         static SPLIT: Live = Live::new("LARP_PC_RAYS_SPLIT");
-        if self.compute_queue || !self.worked || self.open.as_ref().is_none_or(|o| o.rays || o.beside) || (SPLIT.get() != Some(1) && !cfg!(test)) || !self.r.lists.beside() {
+        if self.compute_queue || !self.worked || self.open.as_ref().is_none_or(|o| o.rays || o.beside) || SPLIT.get() == Some(0) || !self.r.lists.beside() {
             return false;
         }
         // SAFETY: the caller's: the engine's program, as `dispatch` reads it.
