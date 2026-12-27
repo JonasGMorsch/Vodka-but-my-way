@@ -35,6 +35,8 @@ pub(crate) struct Program {
     pub(super) whose: u32,
     /// Its draws may change places with those of others that have the same number here; none: with nobody's ([`super::sorted::rule`]).
     pub(super) rule: Option<u64>,
+    /// Whether it asks for the stencil or writes it: else the value set for that is no matter.
+    pub(super) stencil: bool,
 }
 
 /// The words the engine described an object with.
@@ -154,7 +156,8 @@ impl Programs {
                 self.counts.objects.fetch_add(1, Relaxed);
                 let (parts, whose) = (parts::of(of.compute, crate::settings::output().map(|(w, h)| [w, h])), parts::whose(of.compute));
                 let rule = of.graphics.as_ref().and_then(super::sorted::rule);
-                Some(Arc::new(Program { rule, of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, parts, whose }))
+                let stencil = of.graphics.as_ref().is_some_and(|g| g.depth.StencilEnable.as_bool());
+                Some(Arc::new(Program { rule, stencil, of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, parts, whose }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

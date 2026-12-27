@@ -213,8 +213,8 @@ pub(super) struct Counts {
 }
 
 /// What ends a run, for the log.
-pub(super) const ENDS: [&str; 11] =
-    ["a list's beginning", "another command", "a draw that goes by itself", "other targets", "other fixed state", "another signature", "a barrier", "a new stretch", "another pipeline", "other views or addresses for the pixel program", "other words for it"];
+pub(super) const ENDS: [&str; 12] =
+    ["a list's beginning", "another command", "a draw that goes by itself", "other targets", "other fixed state", "another signature", "a barrier", "a new stretch", "another pipeline", "other views or addresses for the pixel program", "other words for it", "another stencil value"];
 
 /// The program that adds up, for all recorders.
 pub(super) struct Runs {

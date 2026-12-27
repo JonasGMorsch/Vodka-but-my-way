@@ -1232,6 +1232,7 @@ fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
         for (i, (row, z)) in (0u32..).zip(over) {
             d.set(at::PIPELINE, solid[i as usize % 2]);
             d.raise(engine::PIPELINE);
+            d.set(at::STENCIL, i % 3);
             d.set(constants, [row, red + i, z, 0, 100 + i / 2 % 2]);
             d.rec.draw(Work::Indirect { kind: 3, address: HIGH + 0x1000 });
         }

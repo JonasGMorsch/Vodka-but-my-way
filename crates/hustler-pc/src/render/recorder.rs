@@ -704,6 +704,8 @@ pub(crate) struct Recorder {
     targets_of: Option<([usize; 9], u32)>,
     /// Those the list has: the heaps' round, their slots and how many are colours. (The engine says that they changed with nearly every change of a pipeline.)
     targets_set: Option<(u32, [usize; 9], u32)>,
+    /// The value for the stencil of the draw at hand ([`Self::set_stencil`]).
+    stencil: Option<u32>,
     bound: Vec<Bound>,
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
@@ -799,6 +801,7 @@ impl Recorder {
             state: 0,
             targets_of: None,
             targets_set: None,
+            stencil: None,
             bound: Vec::new(),
             object: 0,
             program: None,
@@ -1204,6 +1207,7 @@ impl Recorder {
             }
             self.let_go();
             self.end_run(2);
+            self.set_stencil(&list, self.stencil);
             if !self.arguments(&list, Pipe::Graphics, made, quad) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
@@ -1739,6 +1743,19 @@ impl Recorder {
         Ok(())
     }
 
+    /// The value the stencil is compared with or set to; none: it is no matter.
+    #[inline]
+    fn set_stencil(&mut self, list: &ID3D12GraphicsCommandList7, value: Option<u32>) {
+        if let Some(value) = value
+            && self.fixed.stencil != Some(value)
+        {
+            self.fixed.stencil = Some(value);
+            self.end_run(11);
+            // SAFETY: a plain setting on a list of ours.
+            unsafe { list.OMSetStencilRef(value) };
+        }
+    }
+
     /// The viewport, scissor, factors, vertex and index buffers and the topology of a draw; the draw as the card has to make it.
     unsafe fn fixed_state(&mut self, list: &ID3D12GraphicsCommandList7, made: &Made, work: Work) -> Option<Work> {
         let r = self.shared();
@@ -1769,11 +1786,12 @@ impl Recorder {
                 list.OMSetBlendFactor(Some(&blend.map(f32::from_bits)));
             }
             let stencil: u32 = ctx!(self, at::STENCIL);
-            if self.fixed.stencil != Some(stencil) {
-                self.fixed.stencil = Some(stencil);
+            // (One for a mesh draw goes with the draw: it may be held back.)
+            let mesh = matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. });
+            self.stencil = (!mesh || self.program.as_ref().is_none_or(|(_, p)| p.stencil)).then_some(stencil & 0xff);
+            if !mesh {
                 self.let_go();
-                self.end_run(4);
-                list.OMSetStencilRef(stencil & 0xff);
+                self.set_stencil(list, self.stencil);
             }
             let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
@@ -1972,6 +1990,7 @@ impl Recorder {
                 self.into = HELD;
             } else {
                 self.let_go();
+                self.set_stencil(list, self.stencil);
                 self.signed(list, twin, signature);
             }
             for stage in &twin.plan.stages[1..] {
@@ -1990,7 +2009,7 @@ impl Recorder {
             }
             let (at, to) = self.room(u64::from(rows.row), 16);
             to.copy_from_nonoverlapping(row.as_ptr(), rows.row as usize / 4);
-            let draw = sorted::Draw::new(Arc::as_ptr(twin), rows.row, at, groups);
+            let draw = sorted::Draw::new(Arc::as_ptr(twin), signature.as_raw() as usize, self.stencil, (rows.row, at), groups);
             if let Some(rule) = rule {
                 if self.held.is_done(rule) {
                     self.let_go();
@@ -2029,7 +2048,7 @@ impl Recorder {
         let list = self.bare();
         let now = self.state;
         // SAFETY: twins live as long as the pipelines do.
-        held.sort(|twin| unsafe { (*twin).state() }.is_some_and(|s| s.as_raw() as usize == now));
+        held.sort(|twin| unsafe { (*twin).state() }.is_some_and(|s| s.as_raw() as usize == now), self.sets[0].signature);
         for &n in &held.order {
             let d = &held.draws[n as usize & 0xff];
             // SAFETY: twins live as long as the pipelines do; the list is the one that was open when the draw came ([`Self::end`]); arguments for the twin's own
@@ -2037,6 +2056,7 @@ impl Recorder {
             unsafe {
                 let twin = &*d.twin;
                 let Some(signature) = twin.signature.as_ref() else { continue };
+                self.set_stencil(&list, d.stencil);
                 self.signed(&list, twin, signature);
                 for &(param, kind, value) in &held.arguments[d.arguments.0 as usize..d.arguments.1 as usize] {
                     self.set(&list, 0, param, kind, value);

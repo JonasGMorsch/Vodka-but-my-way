@@ -86,6 +86,9 @@ pub(super) fn only_reads(plan: &Plan) -> bool {
 pub(super) struct Draw {
     /// (Pipelines are never given up as long as there is a renderer; only their states are, long after the last draw.)
     pub(super) twin: *const Made,
+    /// Its root signature, and the value for the stencil if that is any matter.
+    pub(super) signature: usize,
+    pub(super) stencil: Option<u32>,
     /// The bytes of its row, and where that is in the recorder's memory.
     pub(super) row: u32,
     pub(super) at: u64,
@@ -98,8 +101,8 @@ pub(super) struct Draw {
 }
 
 impl Draw {
-    pub(super) fn new(twin: *const Made, row: u32, at: u64, groups: Groups) -> Draw {
-        Draw { twin, row, at, groups, arguments: (0, 0), words: (0, 0), words_at: 0 }
+    pub(super) fn new(twin: *const Made, signature: usize, stencil: Option<u32>, (row, at): (u32, u64), groups: Groups) -> Draw {
+        Draw { twin, signature, stencil, row, at, groups, arguments: (0, 0), words: (0, 0), words_at: 0 }
     }
 }
 
@@ -111,7 +114,7 @@ pub(super) struct Held {
     pub(super) arguments: Vec<(u32, Kind, u64)>,
     pub(super) words: Vec<u32>,
     /// Once sorted: which comes when, in the last byte.
-    pub(super) order: Vec<u32>,
+    pub(super) order: Vec<u64>,
 }
 
 impl Held {
@@ -152,18 +155,21 @@ impl Held {
     fn same(&self, a: &Draw, b: &Draw) -> bool {
         let arguments = |d: &Draw| &self.arguments[d.arguments.0 as usize..d.arguments.1 as usize];
         let words = |d: &Draw| &self.words[d.words.0 as usize..d.words.1 as usize];
-        a.twin == b.twin && words(a) == words(b) && arguments(a) == arguments(b)
+        a.twin == b.twin && a.stencil == b.stencil && words(a) == words(b) && arguments(a) == arguments(b)
     }
 
-    /// Those with the pipeline the list has now (`first`) come first, then the others by who came first; of one pipeline those with the same arguments together.
-    pub(super) fn sort(&mut self, first: impl Fn(*const Made) -> bool) {
+    /// Those with the root signature the list has now (`signature`) come first, and of them those with its pipeline (`first`), then the others by who came first; of one
+    /// pipeline those with the same stencil value, and of these the ones with the same arguments together.
+    pub(super) fn sort(&mut self, first: impl Fn(*const Made) -> bool, signature: usize) {
         let mut order = std::mem::take(&mut self.order);
         order.clear();
         for (i, d) in self.draws.iter().enumerate() {
             let of_twin = self.draws.iter().position(|e| e.twin == d.twin).unwrap_or(i);
+            let of_signature = if d.signature == signature { 0 } else { self.draws.iter().position(|e| e.signature == d.signature).unwrap_or(i) as u64 + 1 };
+            let of_stencil = (of_twin..i).find(|&j| self.draws[j].twin == d.twin && self.draws[j].stencil == d.stencil).unwrap_or(i);
             let of_same = (of_twin..i).find(|&j| self.same(&self.draws[j], d)).unwrap_or(i);
-            let twin = if first(d.twin) { 0 } else { of_twin as u32 + 1 };
-            order.push(twin << 16 | (of_same as u32) << 8 | i as u32);
+            let twin = if first(d.twin) { 0 } else { of_twin as u64 + 1 };
+            order.push(of_signature << 40 | twin << 24 | (of_stencil as u64) << 16 | (of_same as u64) << 8 | i as u64);
         }
         order.sort_unstable();
         self.order = order;
@@ -236,15 +242,20 @@ mod tests {
         let mut held = Held::default();
         // (Pipelines are only told apart here, never looked into.)
         let twin = |n: usize| std::ptr::without_provenance::<Made>(n);
+        // (The first and the third have a signature in common.)
         for (n, value) in [(1, 7u64), (2, 7), (1, 8), (3, 7), (2, 7), (1, 7), (3, 9)] {
             let at = held.arguments.len() as u32;
             held.arguments.push((0, Kind::Shader, value));
-            held.draws.push(Draw { arguments: (at, at + 1), ..Draw::new(twin(n), 16, 0, Groups::Said(1)) });
+            held.draws.push(Draw { arguments: (at, at + 1), ..Draw::new(twin(n), n % 2, None, (16, 0), Groups::Said(1)) });
         }
         let order = |h: &Held| h.order.iter().map(|o| o & 0xff).collect::<Vec<_>>();
-        held.sort(|_| false);
-        assert_eq!(order(&held), [0, 5, 2, 1, 4, 3, 6]);
-        held.sort(|t| t == twin(3));
+        held.sort(|_| false, 9);
+        assert_eq!(order(&held), [0, 5, 2, 3, 6, 1, 4]);
+        held.sort(|t| t == twin(3), 1);
         assert_eq!(order(&held), [3, 6, 0, 5, 2, 1, 4]);
+        // Another stencil value comes behind the first one's, whatever the arguments.
+        held.draws[5].stencil = Some(1);
+        held.sort(|_| false, 9);
+        assert_eq!(order(&held), [0, 2, 5, 3, 6, 1, 4]);
     }
 }
