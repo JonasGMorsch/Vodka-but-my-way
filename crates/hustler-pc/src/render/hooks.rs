@@ -744,6 +744,10 @@ extern "system" fn written_back(at: usize, bytes: usize) {
             && let Some(c) = s.r.space.cached()
         {
             c.said_by(|| engine::called_from(s.base), bytes);
+            if super::census::on() {
+                // SAFETY: the engine's image.
+                super::census::done_with(unsafe { s.turns.when(at) }, bytes);
+            }
         }
     });
 }

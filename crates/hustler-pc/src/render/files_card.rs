@@ -6,10 +6,10 @@
 //! others. A stretch is looked for from the first heap on, so that the last ones run empty and can go. When much of the heaps is free and none is
 //! empty, the textures of the emptiest move into the others ([`Card::choose`]): a texture is the same one wherever it lies ([`Tex`], [`Made`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -296,8 +296,7 @@ impl Tex {
         let device = &self.card.device;
         let ask = |alignment: u64| {
             let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
-            // SAFETY: a plain query.
-            (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
+            (self.card.size(&desc), desc)
         };
         let small = (self.finest <= STEP[1]).then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
         let kind = usize::from(small.is_none());
@@ -461,6 +460,8 @@ pub(super) struct Card {
     spares: Mutex<[Vec<ID3D12Heap>; 2]>,
     wants_spares: Condvar,
     graves: Mutex<Vec<(ID3D12Resource, Place)>>,
+    /// Bytes and alignment of each shape of texture there was ([`Card::size`]).
+    sizes: RwLock<HashMap<[u64; 6], (u64, u64)>>,
     /// Textures that are to lie elsewhere.
     moves: Mutex<VecDeque<Weak<Tex>>>,
     /// Windows lets us have little more than we have.
@@ -489,6 +490,25 @@ impl Drop for Card {
 }
 
 impl Card {
+    /// What the card needs for such a texture. It is asked once for each shape there is: 40 textures are made a frame, and each question took it 25 us.
+    fn size(&self, d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_ALLOCATION_INFO {
+        let key = [
+            (d.Dimension.0 as u64) << 32 | d.Format.0 as u32 as u64,
+            d.Alignment,
+            d.Width,
+            u64::from(d.Height) << 32 | u64::from(d.DepthOrArraySize) << 16 | u64::from(d.MipLevels),
+            u64::from(d.SampleDesc.Count) << 32 | u64::from(d.SampleDesc.Quality),
+            (d.Layout.0 as u64) << 32 | d.Flags.0 as u32 as u64,
+        ];
+        if let Some(&(bytes, alignment)) = self.sizes.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: alignment };
+        }
+        // SAFETY: a plain query.
+        let info = unsafe { self.device.GetResourceAllocationInfo2(0, 1, d, None) };
+        self.sizes.write().unwrap_or_else(|e| e.into_inner()).insert(key, (info.SizeInBytes, info.Alignment));
+        info
+    }
+
     pub(super) fn new(device: &ID3D12Device) -> Result<Arc<Card>, String> {
         // SAFETY: plain creations and queries.
         unsafe {
@@ -507,6 +527,7 @@ impl Card {
                 spares: Mutex::default(),
                 wants_spares: Condvar::new(),
                 graves: Mutex::default(),
+                sizes: RwLock::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
                 room: Mutex::default(),

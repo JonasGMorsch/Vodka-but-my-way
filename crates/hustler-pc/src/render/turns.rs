@@ -60,6 +60,8 @@ pub(super) struct Turns {
     /// The oldest first. One leaves when it and all before it are over.
     frames: Mutex<VecDeque<Frame>>,
     ended: Condvar,
+    /// Where the heaps were when the engine counted last.
+    counted: [AtomicUsize; HEAPS],
     /// Since the last line: frames; nanoseconds from the count to the job, and in it; the longest of both together; frames that were not
     /// over when the heaps turned; turns that had to wait, and how long.
     went: AtomicU64,
@@ -84,6 +86,7 @@ impl Turns {
             base,
             frames: Mutex::default(),
             ended: Condvar::new(),
+            counted: Default::default(),
             went: none(),
             before: none(),
             copying: none(),
@@ -122,7 +125,26 @@ impl Turns {
         let mut frames = self.frames();
         // SAFETY: the caller's: the engine's count, which other threads of its read.
         let (count, heaps) = unsafe { (AtomicU64::from_ptr((self.base + rva::COUNT) as *mut u64).fetch_add(1, Release) + 1, self.now()) };
+        self.counted.iter().zip(&heaps).for_each(|(c, h)| c.store(h.0, Relaxed));
         frames.push_back(Frame { count, heaps, since: Instant::now(), taken: false, over: false });
+    }
+
+    /// For the census: when somebody says that he is done with bytes at `at`: 0 before their heap's frame was counted, 1 after, 2 in the lasting data, 3 elsewhere.
+    ///
+    /// # Safety
+    /// As [`Self::now`].
+    pub(super) unsafe fn when(&self, at: usize) -> usize {
+        // SAFETY: the caller's.
+        let (now, lasting) = unsafe { (self.now(), crate::title::get::<[usize; 2]>(self.base + rva::LASTING)) };
+        if at.wrapping_sub(lasting[0]) < lasting[1] {
+            return 2;
+        }
+        // (A word more, for what is taken while this looks.)
+        match (0..HEAPS).find(|&i| at.wrapping_sub(now[i].0) < now[i].1 + 256) {
+            Some(i) if self.counted[i].load(Relaxed) != now[i].0 => 0,
+            Some(_) => 1,
+            None => 3,
+        }
     }
 
     /// The engine's job: the card gets the data of the oldest frame that nobody took. `false`: there is none left (a turn was first).
