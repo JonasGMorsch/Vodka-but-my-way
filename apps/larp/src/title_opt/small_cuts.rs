@@ -56,7 +56,7 @@
 //!   title fills the draw's tables and sends it all the same; here such a draw
 //!   ends before its first step. What it would have set stays marked as
 //!   changed, for the next draw to set.
-//! - `0x400000`: five functions larp-more-better has rewritten (see `borrowed`).
+//! - `0x400000` `1d7580`, whether a set of shaders has a parameter, as larp-more-better has it (see `borrowed`).
 //!
 //! Found by processor counters on the fast drive (12/23): these are where
 //! the title's own threads wait most for memory. What each saves in the
@@ -1063,7 +1063,7 @@ enum New {
     Loop(*const u8, *const u8, usize),
 }
 
-fn sites() -> [Site; 29] {
+fn sites() -> [Site; 25] {
     let s = |bit, name, rva, old, new| Site { bit, name, rva, old, new };
     [
         // push r15; push r14; push r13; push r12; push rsi; push rdi
@@ -1114,26 +1114,10 @@ fn sites() -> [Site; 29] {
         s(OCCLUDERS, "occluders", 0x4de9760,
             &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
             New::Around(super::occluders::occluders as *const () as usize, &super::occluders::AS_WAS)),
-        // push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx
-        s(BORROWED, "large triangles", 0x5283bf0,
-            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
-            New::Around(super::borrowed::large_hook as *const () as usize, &super::borrowed::LARGE_AS_WAS)),
-        // push rsi; push rdi; sub rsp, 0x138
-        s(BORROWED, "one triangle", 0x4de98b0,
-            &[0x56, 0x57, 0x48, 0x81, 0xec, 0x38, 0x01, 0x00, 0x00],
-            New::Around(super::borrowed::triangle_hook as *const () as usize, &super::borrowed::TRIANGLE_AS_WAS)),
-        // push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x140
-        s(BORROWED, "behind", 0x4e3c0e0,
-            &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x40, 0x01, 0x00, 0x00],
-            New::Around(super::borrowed::behind_hook as *const () as usize, &super::borrowed::BEHIND_AS_WAS)),
         // push r14; push rsi; push rdi; push rbx; sub rsp, 0x28
         s(BORROWED, "shader parameter", 0x1d7580,
             &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28],
             New::Around(super::borrowed::parameter_hook as *const () as usize, &super::borrowed::PARAMETER_AS_WAS)),
-        // push rsi; push rdi; push rbx; sub rsp, 0x20
-        s(BORROWED, "component", 0x4e8f440,
-            &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20],
-            New::Around(super::borrowed::component_hook as *const () as usize, &super::borrowed::COMPONENT_AS_WAS)),
         // push rsi; push rdi; sub rsp, 0x68; vmovaps [rsp + 0x50], xmm11
         s(FIND, "point in triangles", 0x4da09d0,
             &[0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50],
@@ -1896,136 +1880,16 @@ larp_test_walk:
         }
     }
 
-    /// The five of `borrowed` against the title's own code, and what a call costs of each. (More of the same, with their authors' own cases:
-    /// `runners/lmb-bench`.)
+    /// `borrowed` against the title's own code.
     #[test]
-    fn borrowed_do_what_the_titles_code_does() {
+    fn a_shader_parameter_is_found_the_same() {
         use super::super::borrowed::*;
-        use std::time::Instant;
         let Some(base) = image() else { return };
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         BASE.store(base, Ordering::Release);
         let mut rng = Rng(0xb0_77_0e_ed);
-        #[repr(C, align(16))]
-        #[derive(Clone)]
-        struct Four([f32; 4]);
-        // One after the other, in turns, the best of many rounds.
-        fn time<'a>(what: &str, calls: usize, was: &mut (dyn FnMut() + 'a), is: &mut (dyn FnMut() + 'a)) {
-            let mut best = [f64::MAX; 2];
-            for _ in 0..40 {
-                for (f, b) in [&mut *was, &mut *is].into_iter().zip(&mut best) {
-                    let t = Instant::now();
-                    f();
-                    *b = b.min(t.elapsed().as_secs_f64() * 1e9 / calls as f64);
-                }
-            }
-            println!("{what}: {:.1} -> {:.1} ns", best[0], best[1]);
-        }
-        // SAFETY: the title's functions, with data made for them.
+        // SAFETY: the title's function, with tables made for it.
         unsafe {
-            // One triangle, then the large ones of a place in the picture.
-            let one: OneTriangle = std::mem::transmute(at(0x4de98b0));
-            let large: Large = std::mem::transmute(at(0x5283bf0));
-            // (Where a part of the picture begins: the title writes it down once, at its start.)
-            open(at(0x9e4ff40), 64);
-            (0..16).for_each(|i| (at(0x9e4ff40) as *mut i32).add(i).write((i / 4 * 0xc0 + i % 4 * 8) as i32));
-            for (was, place) in [(&LARGE_AS_WAS, 0x5283bf0), (&TRIANGLE_AS_WAS, 0x4de98b0), (&BEHIND_AS_WAS, 0x4e3c0e0), (&PARAMETER_AS_WAS, 0x1d7580), (&COMPONENT_AS_WAS, 0x4e8f440)] {
-                was.store(at(place), Ordering::Release);
-            }
-            const GRAPH: usize = 0xa900;
-            let mut ids: Vec<(Vec<u16>, Vec<Four>)> = Vec::new();
-            for round in 0..400 {
-                let mut graph = vec![Four([0.0; 4]); GRAPH / 16];
-                let g = graph.as_mut_ptr().cast::<u8>();
-                g.add(0xf0).cast::<f32>().write([20.0, 1e9][round % 2]);
-                g.add(0xf4).cast::<u32>().write(rng.below(8) as u32);
-                (0..12).for_each(|i| g.add(0x30 + 4 * i).cast::<i32>().write(0x6ff));
-                let mut other: Vec<Four> = graph.iter().map(|v| Four(v.0)).collect();
-                let (mut a, mut b): (Vec<Four>, Vec<Four>) = (0..256 * 4).map(|_| (Four([0.0; 4]), Four([0.0; 4]))).unzip();
-                for i in 0..256 {
-                    let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 24) as f32;
-                    let (x, y, wide) = (unit() * 140.0 - 6.0, unit() * 80.0 - 4.0, [1.5, 4.5, 30.0, 90.0][i % 4]);
-                    let mut corner = || Four([x + unit() * wide, y + unit() * wide, unit() * 40.0 - if i % 16 == 0 { 5.0 } else { -0.2 }, 1.0]);
-                    let (mut p, q, r) = (corner(), corner(), corner());
-                    if i % 32 == 5 {
-                        p.0[rng.below(3) as usize] = [f32::NAN, f32::INFINITY, -0.0, 0.0][rng.below(4) as usize];
-                    }
-                    let was = one(g, &p.0, &q.0, &r.0, a.as_mut_ptr().cast(), i as i32, 7);
-                    let is = triangle_hook(other.as_mut_ptr().cast(), &p.0, &q.0, &r.0, b.as_mut_ptr().cast(), i as i32, 7);
-                    assert_eq!(was as u8, is as u8, "triangle {round} {i}");
-                }
-                let bits = |v: &[Four]| v.iter().flat_map(|v| v.0.map(f32::to_bits)).collect::<Vec<_>>();
-                assert!(bits(&a) == bits(&b), "triangles {round}");
-                // (The title writes a number in the lists of places it does not hit, behind their ends; ours does not. What is said to be there is the same.)
-                let lists = |g: *const u8| {
-                    (0..12)
-                        .flat_map(|t| {
-                            let list = g.add(0xfc + t * 0xe00).cast::<u16>();
-                            let (large, small) = (g.add(4 * t).cast::<i32>().read(), g.add(0x30 + 4 * t).cast::<i32>().read());
-                            (0..large).chain(small + 1..0x700).map(move |i| list.offset(i as isize).read()).chain([large as u16, small as u16])
-                        })
-                        .collect::<Vec<_>>()
-                };
-                assert!(lists(g) == lists(other.as_ptr().cast()), "lists {round}");
-                let mut to = (0..3072 / 4).map(|_| Four([0.0; 4])).collect::<Vec<_>>();
-                let mut too = (0..3072 / 4).map(|_| Four([0.0; 4])).collect::<Vec<_>>();
-                for t in 0..12 {
-                    let n = g.add(4 * t).cast::<i32>().read();
-                    let mine: Vec<u16> = (0..n as usize).map(|i| g.add(0xfc + t * 0xe00).cast::<u16>().add(i).read() - 7).collect();
-                    let corner = Four([(t % 4 * 32) as f32, (t / 4 * 24) as f32, 0.0, 0.0]);
-                    // (As the title begins each place: `52836a0`.)
-                    to.iter_mut().chain(&mut too).for_each(|v| v.0 = [0.05; 4]);
-                    large(mine.as_ptr(), n, a.as_ptr().cast(), to.as_mut_ptr().cast(), &corner.0);
-                    large_hook(mine.as_ptr(), n, a.as_ptr().cast(), too.as_mut_ptr().cast(), &corner.0);
-                    assert!(bits(&to) == bits(&too), "large {round} {t}");
-                    if t == 0 && !mine.is_empty() {
-                        ids.push((mine, a.iter().map(|v| Four(v.0)).collect()));
-                    }
-                }
-            }
-            let calls = ids.iter().map(|(i, _)| i.len()).sum::<usize>();
-            let mut depth = (0..3072 / 4).map(|_| Four([0.0; 4])).collect::<Vec<_>>();
-            let to = depth.as_mut_ptr().cast::<f32>();
-            let corner = Four([0.0; 4]);
-            let mut all = |f: Large| ids.iter().for_each(|(i, t)| f(i.as_ptr(), i.len() as i32, t.as_ptr().cast(), to, &corner.0));
-            time("a large triangle, the title's", calls, &mut || all(large), &mut || {});
-            time("a large triangle, ours", calls, &mut || {}, &mut || all(large_hook));
-
-            // Whether a box is behind the picture.
-            let was: Behind = std::mem::transmute(at(0x4e3c0e0));
-            open(at(0x7528e90), 0x100);
-            open(at(0x928e5e0), 8);
-            let mut picture = vec![Four([0.0; 4]); 0x400 * 40 / 16 + 1];
-            let mut view = vec![0usize; 0x1d60 / 8];
-            view[0x1d50 / 8] = (picture.as_mut_ptr() as usize).next_multiple_of(32);
-            (at(0x928e5e0) as *mut usize).write(view.as_ptr() as usize);
-            (at(0x7528f50) as *mut f32).write(1.0);
-            let camera = [8.0f32, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 32.0, 18.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
-            let mut found = [0; 2];
-            let mut boxes = Vec::new();
-            for round in 0..200 {
-                let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 24) as f32;
-                picture.iter_mut().for_each(|v| v.0 = std::array::from_fn(|_| if round % 2 == 0 { unit() * 1.2 } else if unit() < 0.02 { 0.1 } else { 4.0 }));
-                (0..16).for_each(|i| (at(0x7528e90) as *mut f32).add(i).write(camera[i] + if round % 3 == 0 { unit() * 0.25 } else { 0.0 }));
-                boxes = (0..500)
-                    .map(|_| {
-                        let far = unit() * 20.0 - 0.5;
-                        let low = [(unit() - 0.5) * 8.0 * far, (unit() - 0.5) * 4.0 * far, far, f32::NAN];
-                        let large = if unit() < 0.1 { 30.0 } else { 4.0 };
-                        [Four(low), Four([low[0] + unit() * large, low[1] + unit() * large, low[2] + unit() * 3.0, unit()])]
-                    })
-                    .collect::<Vec<_>>();
-                for b in &boxes {
-                    let (x, y) = (was(&raw const b[0] as usize, &raw const b[1] as usize) as u8, behind_hook(&raw const b[0] as usize, &raw const b[1] as usize) as u8);
-                    assert_eq!(x, y, "box {round}");
-                    found[usize::from(x)] += 1;
-                }
-            }
-            assert!(found.iter().all(|&n| n > 5000), "{found:?}");
-            let all = |f: Behind| boxes.iter().for_each(|b| _ = std::hint::black_box(f(&raw const b[0] as usize, &raw const b[1] as usize)));
-            time("behind", 500, &mut || (0..20).for_each(|_| all(was)), &mut || (0..20).for_each(|_| all(behind_hook)));
-
-            // Whether a set of shaders has a parameter.
             let was: Parameter = std::mem::transmute(at(0x1d7580));
             let mut found = [0; 2];
             for _ in 0..50_000 {
@@ -2053,211 +1917,6 @@ larp_test_walk:
                 found[usize::from(x)] += 1;
             }
             assert!(found.iter().all(|&n| n > 2000), "{found:?}");
-
-            // A thing's part by its number.
-            unsafe extern "win64" fn number(part: usize) -> u32 {
-                // SAFETY: made below.
-                unsafe { ((part + 8) as *const u32).read() }
-            }
-            let was: Component = std::mem::transmute(at(0x4e8f440));
-            let table = [0usize, number as *const () as usize];
-            for _ in 0..50_000 {
-                let n = rng.below(7) as usize;
-                let parts: Vec<[usize; 2]> = (0..n).map(|_| [table.as_ptr() as usize, rng.below(66) as usize]).collect();
-                let mut nodes = vec![[0usize; 2]; n];
-                for i in 0..n {
-                    nodes[i] = [&raw const parts[i] as usize, if i + 1 < n { nodes.as_ptr().add(i + 1) as usize } else { 0 }];
-                }
-                let list = [if n == 0 { 0 } else { nodes.as_ptr() as usize }, rng.next() as usize | rng.next() as usize];
-                let key = if rng.below(20) == 0 { u32::MAX } else { rng.below(66) as u32 };
-                assert_eq!(was(&raw const list as usize, key), component_hook(&raw const list as usize, key));
-            }
-        }
-    }
-
-    /// Calls the game made (`LARP_TITLE_TAKEN`, what `borrowed::take` wrote), again through the title's code and ours: the same comes out, and what a
-    /// call costs. Best and middle of many rounds in turns.
-    #[test]
-    fn borrowed_on_what_the_game_asked() {
-        use super::super::borrowed::*;
-        let (Some(base), Ok(file)) = (image(), std::env::var("LARP_TITLE_TAKEN")) else { return };
-        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        BASE.store(base, Ordering::Release);
-        let all = std::fs::read(file).unwrap();
-        let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-        let mut of: [Vec<&[u8]>; 6] = Default::default();
-        let mut i = 0;
-        while i < all.len() {
-            let (which, long) = (u32_at(&all, i) as usize, u32_at(&all, i + 4) as usize);
-            of[which].push(&all[i + 8..i + 8 + long]);
-            i += 8 + long;
-        }
-        fn time(what: &str, calls: usize, was: &mut dyn FnMut(), is: &mut dyn FnMut()) {
-            let mut t = [Vec::new(), Vec::new()];
-            for round in 0..60 {
-                for k in [round % 2, 1 - round % 2] {
-                    let from = std::time::Instant::now();
-                    if k == 0 { was() } else { is() }
-                    t[k].push(from.elapsed().as_secs_f64() * 1e9 / calls as f64);
-                }
-            }
-            t.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
-            println!("ASKED {what}, {calls} calls: title {:.1} (middle {:.1}) ours {:.1} (middle {:.1}) ns: {:+.0}%", t[0][0], t[0][30], t[1][0], t[1][30], 100.0 * (t[1][30] / t[0][30] - 1.0));
-        }
-        #[repr(C, align(32))]
-        #[derive(Clone)]
-        struct Eight([u32; 8]);
-        // (An aligned copy.)
-        let put = |b: &[u8]| {
-            let mut v = vec![Eight([0; 8]); b.len().div_ceil(32) + 1];
-            // SAFETY: as long as that at least.
-            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), v.as_mut_ptr().cast(), b.len()) };
-            v
-        };
-        // SAFETY: the title's functions, with what the game gave them.
-        unsafe {
-            for (was, place) in [(&LARGE_AS_WAS, 0x5283bf0), (&TRIANGLE_AS_WAS, 0x4de98b0), (&BEHIND_AS_WAS, 0x4e3c0e0), (&PARAMETER_AS_WAS, 0x1d7580), (&COMPONENT_AS_WAS, 0x4e8f440)] {
-                was.store(at(place), Ordering::Release);
-            }
-            open(at(0x9e4ff40), 64);
-            (0..16).for_each(|i| (at(0x9e4ff40) as *mut i32).add(i).write((i / 4 * 0xc0 + i % 4 * 8) as i32));
-
-            // Large triangles.
-            let large: Large = std::mem::transmute(at(0x5283bf0));
-            let made: Vec<_> = of[1].iter().map(|b| (put(&b[..16]), put(&b[16..]), (b.len() - 16) / 64)).collect();
-            let ids: Vec<u16> = (0..0x700).collect();
-            let mut depth = [vec![Eight([0; 8]); 384], vec![Eight([0; 8]); 384]];
-            for (corner, t, n) in &made {
-                for (d, f) in depth.iter_mut().zip([large, large_hook as Large]) {
-                    d.iter_mut().for_each(|v| v.0 = [0.05f32.to_bits(); 8]);
-                    f(ids.as_ptr(), *n as i32, t.as_ptr().cast(), d.as_mut_ptr().cast(), corner.as_ptr().cast());
-                }
-                assert!(depth[0].iter().zip(&depth[1]).all(|(a, b)| a.0 == b.0));
-            }
-            let mut sizes: Vec<usize> = made.iter().map(|m| m.2).collect();
-            sizes.sort();
-            println!("ASKED large: {} triangles in {} calls, middle {}, most {}", sizes.iter().sum::<usize>(), made.len(), sizes[sizes.len() / 2], sizes[sizes.len() - 1]);
-            let to = depth[0].as_mut_ptr().cast::<f32>();
-            let go = |f: Large| made.iter().for_each(|(corner, t, n)| f(ids.as_ptr(), *n as i32, t.as_ptr().cast(), to, corner.as_ptr().cast()));
-            time("large triangles, a call", made.len(), &mut || go(large), &mut || go(large_hook));
-
-            // One triangle.
-            let one: OneTriangle = std::mem::transmute(at(0x4de98b0));
-            let made: Vec<_> = of[2].iter().map(|b| (put(&b[8..]), u32_at(b, 0), u32_at(b, 4))).collect();
-            let mut graph = vec![Eight([0; 8]); 0xa900 / 32 + 1];
-            let mut out = vec![Eight([0; 8]); 0x700 * 2 + 8];
-            let g = graph.as_mut_ptr().cast::<u8>();
-            let o = out.as_mut_ptr().cast::<u8>();
-            let kept = std::cell::Cell::new(0);
-            let go = |f: OneTriangle| {
-                kept.set(0);
-                for some in made.chunks(0x600) {
-                    (0..12).for_each(|i| { g.add(4 * i).cast::<i32>().write(0); g.add(0x30 + 4 * i).cast::<i32>().write(0x6ff) });
-                    let mut n = 0;
-                    for (t, near, how) in some {
-                        g.add(0xf0).cast::<u32>().write(*near);
-                        g.add(0xf4).cast::<u32>().write(*how);
-                        let t = t.as_ptr().cast::<[f32; 4]>();
-                        n += f(g, t, t.add(1), t.add(2), o, n, 0) as u8 as i32;
-                    }
-                    kept.set(kept.get() + n);
-                }
-            };
-            go(one);
-            let was = kept.get();
-            go(triangle_hook);
-            assert_eq!(was, kept.get());
-            println!("ASKED one triangle: {was} kept of {}", made.len());
-            time("one triangle", made.len(), &mut || go(one), &mut || go(triangle_hook));
-
-            // Boxes.
-            let box_: Behind = std::mem::transmute(at(0x4e3c0e0));
-            open(at(0x7528e90), 0x100);
-            open(at(0x928e5e0), 8);
-            let mut view = vec![0usize; 0x1d60 / 8];
-            let mut eyes: Vec<(Vec<Eight>, Vec<Eight>, Vec<Vec<Eight>>)> = Vec::new();
-            for b in &of[3] {
-                if b.len() > 32 {
-                    eyes.push((put(&b[32..100]), put(&b[100..]), Vec::new()));
-                }
-                if let Some(eye) = eyes.last_mut() {
-                    eye.2.push(put(&b[..32]));
-                }
-            }
-            (at(0x928e5e0) as *mut usize).write(view.as_ptr() as usize);
-            let hidden = std::cell::Cell::new(0);
-            let mut go = |f: Behind| {
-                hidden.set(0);
-                for (eye, picture, boxes) in &eyes {
-                    std::ptr::copy_nonoverlapping(eye.as_ptr().cast::<u8>(), at(0x7528e90) as *mut u8, 64);
-                    (at(0x7528f50) as *mut u32).write(eye[2].0[0]);
-                    view.as_mut_ptr().add(0x1d50 / 8).write_volatile(picture.as_ptr() as usize);
-                    for b in boxes {
-                        hidden.set(hidden.get() + usize::from(f(b.as_ptr() as usize, b.as_ptr() as usize + 16) as u8));
-                    }
-                }
-            };
-            go(box_);
-            let was = hidden.get();
-            go(behind_hook);
-            assert_eq!(was, hidden.get());
-            println!("ASKED boxes: {was} hidden of {}, {} eyes", of[3].len(), eyes.len());
-            let go = std::cell::RefCell::new(go);
-            time("a box", of[3].len(), &mut || go.borrow_mut()(box_), &mut || go.borrow_mut()(behind_hook));
-
-            // Parameters.
-            let parameter: Parameter = std::mem::transmute(at(0x1d7580));
-            let made: Vec<_> = of[4]
-                .iter()
-                .map(|b| {
-                    let (mut i, mut things) = (4, Vec::new());
-                    while i < b.len() {
-                        let n = u32_at(b, i) as usize;
-                        let mut t = vec![0u32; 6 + 2 * n];
-                        (t[2], t[5]) = ((n as u32) << 24, 16 << 16);
-                        (0..2 * n).for_each(|k| t[6 + k] = u32_at(b, i + 4 + 4 * k));
-                        i += 4 + 8 * n;
-                        let mut o = vec![0usize; 0xca0 / 8];
-                        o[0xc98 / 8] = t.as_ptr() as usize;
-                        things.push((Box::new(o.as_ptr().cast::<u8>()), o, t));
-                    }
-                    let set: Vec<*const *const u8> = things.iter().map(|t| &raw const *t.0).collect();
-                    (u32_at(b, 0), set, things)
-                })
-                .collect();
-            for (key, set, _) in &made {
-                assert_eq!(parameter(set.as_ptr(), set.len() as u16, *key) as u8, parameter_hook(set.as_ptr(), set.len() as u16, *key) as u8);
-            }
-            println!("ASKED parameters: {:.1} tables a call, {:.1} pairs a table", made.iter().map(|m| m.1.len()).sum::<usize>() as f64 / made.len() as f64,
-                made.iter().flat_map(|m| &m.2).map(|t| t.2.len() / 2 - 3).sum::<usize>() as f64 / made.iter().map(|m| m.1.len()).sum::<usize>().max(1) as f64);
-            let go = |f: Parameter| made.iter().for_each(|(key, set, _)| _ = std::hint::black_box(f(set.as_ptr(), set.len() as u16, *key)));
-            time("a parameter", made.len(), &mut || go(parameter), &mut || go(parameter_hook));
-
-            // Parts.
-            unsafe extern "win64" fn number(part: usize) -> u32 {
-                // SAFETY: made below.
-                unsafe { ((part + 8) as *const u32).read() }
-            }
-            let part: Component = std::mem::transmute(at(0x4e8f440));
-            let table = [0usize, number as *const () as usize];
-            let made: Vec<_> = of[5]
-                .iter()
-                .map(|b| {
-                    let parts: Vec<[usize; 2]> = b[12..].chunks(4).map(|n| [table.as_ptr() as usize, u32_at(n, 0) as usize]).collect();
-                    let mut nodes = vec![[0usize; 2]; parts.len()];
-                    for i in 0..parts.len() {
-                        nodes[i] = [&raw const parts[i] as usize, if i + 1 < parts.len() { nodes.as_ptr().add(i + 1) as usize } else { 0 }];
-                    }
-                    let list = [if parts.is_empty() { 0 } else { nodes.as_ptr() as usize }, usize::from_le_bytes(b[4..12].try_into().unwrap())];
-                    (list, u32_at(b, 0), parts, nodes)
-                })
-                .collect();
-            for m in &made {
-                assert_eq!(part(m.0.as_ptr() as usize, m.1), component_hook(m.0.as_ptr() as usize, m.1));
-            }
-            println!("ASKED parts: {:.1} in a list", made.iter().map(|m| m.2.len()).sum::<usize>() as f64 / made.len() as f64);
-            let go = |f: Component| made.iter().for_each(|m| _ = std::hint::black_box(f(m.0.as_ptr() as usize, m.1)));
-            time("a part", made.len(), &mut || go(part), &mut || go(component_hook));
         }
     }
 
