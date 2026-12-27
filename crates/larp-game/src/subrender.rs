@@ -152,6 +152,9 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// The kinds of work the title would have beside the drawing, a bit each.
+pub const ALL_KINDS: u32 = 0xDE4F;
+
 /// Dispatches beside the drawing with more recording threads than the build has. When its switch for that is on the title gives each recording
 /// thread a second context, for lists of the compute queues, and it numbers all its contexts by one word's bits: not enough for one each.
 #[derive(Debug, Clone, Copy)]
@@ -312,7 +315,7 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         make: CallSite { rva: 0x43C_39A3, bytes: [0xE8, 0x38, 0x50, 0x55, 0x01] },
         without: Site { rva: 0x43C_3935, old: &[0x0F, 0x85, 0x80, 0x00, 0x00, 0x00] },
         switch: 0xA94_3959,
-        all_kinds: 0xDE4F,
+        all_kinds: ALL_KINDS,
         good_kinds: 0x5C43,
         kinds: 0x76B_8FE0,
         handed: CallSite { rva: 0x3D9_5E49, bytes: [0xE8, 0xE2, 0x36, 0x89, 0xFE] },

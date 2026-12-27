@@ -144,7 +144,10 @@ impl Beside {
 
     /// The kinds of work that may go beside the drawing now.
     pub(crate) fn may(&self) -> u32 {
-        self.may[self.turn.load(Relaxed) % self.may.len()]
+        // (For tests, with `LARP_BESIDE` on: kinds in decimal, turned while the game runs.)
+        static NOW: hustler_pc::render::live::Live = hustler_pc::render::live::Live::new("LARP_BESIDE_KINDS");
+        let all = larp_game::subrender::ALL_KINDS;
+        NOW.get().map_or_else(|| self.may[self.turn.load(Relaxed) % self.may.len()], |kinds| kinds as u32 & all)
     }
 
     /// The next of several choices has its turn, from the next frame on that is handed over.
