@@ -309,6 +309,9 @@ impl Submission {
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
+                    if let Some(clock) = clock::running().filter(|_| card.kind == 0) {
+                        clock.waits(address, value);
+                    }
                     self.signals.wait(&card.queue, address, value);
                     match g.words.iter_mut().find(|w| w.0 == address) {
                         Some(w) => w.1 = value,
@@ -322,6 +325,9 @@ impl Submission {
                         self.caught_up(which, &mut g);
                     }
                     labels::went("writes", which, address, value);
+                    if let Some(clock) = clock::running() {
+                        clock.writes(address, value, Some(which));
+                    }
                     self.signals.write(&card.queue, address, value);
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
@@ -389,6 +395,9 @@ impl Submission {
         if last > seen {
             self.flush(which, g);
             g.beside[1] = last;
+            if let Some(clock) = clock::running().filter(|_| self.cards[which].kind == 0) {
+                clock.waits(clock::BESIDE_IT, last);
+            }
             // SAFETY: as in `aside`.
             let _ = unsafe { self.cards[which].queue.Wait(&self.cards[BESIDE].done, last) };
         }
@@ -410,6 +419,9 @@ impl Submission {
         slow::span(began, "waits for mappings", String::new);
         self.idled(which, g.signalled);
         let calls = Instant::now();
+        if let Some(clock) = clock::running().filter(|_| self.cards[which].kind == 0) {
+            clock.handed(g.ran.iter().map(|r| r.0));
+        }
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
         slow::span(calls, "hands over lists", || format!(" {which}x{}", g.group.len()));
@@ -463,6 +475,9 @@ impl Submission {
     /// The engine's processor wrote a word that a queue may wait for.
     pub(crate) fn told(&self, address: u64, value: u64) {
         labels::went("told", 0, address, value);
+        if let Some(clock) = clock::running() {
+            clock.writes(address, value, None);
+        }
         self.signals.told(address, value);
     }
 

@@ -55,6 +55,73 @@ pub(crate) struct Clock {
     counts: Option<Counts>,
     /// The frame each list was begun in.
     begun: Vec<AtomicU64>,
+    why: Why,
+}
+
+/// When the processor did what the graphics queue may stand still for, in the card's ticks. (Only while there is a file of single frames.)
+struct Why {
+    /// To ask for the card's time and the processor's of one moment.
+    queue: ID3D12CommandQueue,
+    start: Instant,
+    /// The card's time at `start`.
+    zero: AtomicU64,
+    /// Of each list: when it was begun, and handed over.
+    lists: Vec<[AtomicU64; 2]>,
+    now: Mutex<Whys>,
+}
+
+#[derive(Default)]
+struct Whys {
+    /// What the graphics queue was told to wait for since the last list went to it: the word and its value.
+    waits: Vec<(u64, u64)>,
+    /// The same, by the list that went to it then.
+    of: HashMap<usize, Vec<(u64, u64)>>,
+    /// The last times the processor wrote a word that is waited for: the value and when.
+    told: HashMap<u64, std::collections::VecDeque<(u64, u64)>>,
+    /// Words that queues write, and which.
+    wrote: HashMap<u64, usize>,
+}
+
+/// Not a word: what runs beside the graphics queue.
+pub(crate) const BESIDE_IT: u64 = 1;
+
+impl Why {
+    fn new(queue: ID3D12CommandQueue) -> Why {
+        let lists = (0..LISTS).map(|_| [const { AtomicU64::new(0) }; 2]).collect();
+        Why { queue, start: Instant::now(), zero: AtomicU64::new(0), lists, now: Mutex::default() }
+    }
+
+    /// Both clocks are looked at anew: they drift.
+    fn looks(&self, rate: f64) {
+        let (mut card, mut cpu) = (0, 0);
+        let before = self.start.elapsed();
+        // SAFETY: a plain query of a queue that lives.
+        if unsafe { self.queue.GetClockCalibration(&mut card, &mut cpu) }.is_ok() {
+            let then = (before + self.start.elapsed()).as_nanos() as f64 / 2e6;
+            self.zero.store(card.saturating_sub((then * rate) as u64), Relaxed);
+        }
+    }
+
+    fn time(&self, rate: f64) -> u64 {
+        self.zero.load(Relaxed) + (self.start.elapsed().as_nanos() as f64 / 1e6 * rate) as u64
+    }
+
+    /// The end of a `W` line for list `number`, before which the queue stood still from `since` on.
+    fn says(&self, number: usize, since: u64, rate: f64) -> String {
+        let ms = |t: u64| (t as f64 - since as f64) / rate;
+        let of = |i: usize| match self.lists[number][i].load(Relaxed) {
+            0 => "?".into(),
+            t => format!("{:.2}", ms(t)),
+        };
+        let mut w = lock(&self.now);
+        let waits: Vec<String> = w.of.remove(&number).unwrap_or_default().into_iter().map(|(address, value)| match (w.told.get(&address), w.wrote.get(&address)) {
+            _ if address == BESIDE_IT => "b".into(),
+            (Some(told), _) if told.iter().any(|t| t.0 >= value) => format!("t{:.2}", ms(told.iter().find(|t| t.0 >= value).map_or(0, |t| t.1))),
+            (_, Some(queue)) => format!("q{queue}"),
+            _ => "?".into(),
+        }).collect();
+        format!("{} {} {}", of(0), of(1), if waits.is_empty() { "-".into() } else { waits.join(",") })
+    }
 }
 
 /// What the card counted in stretches of draws, to tell what their time goes to. In the file of single frames: `G <kind> <ms> <draws> <threads of mesh programs>
@@ -103,8 +170,9 @@ impl Counts {
 
 /// The file of single frames: `F <frame> <ms from the end of the last one to its own on the graphics queue> <graphics queue's ms> <compute queues' ms>`, then
 /// ` <queue><kind>=<ms>` for each kind that took a hundredth of a millisecond, and what its structures were made of ([`MADE`]); `K <kind> <name>` before a kind is there the
-/// first time. `W <frame> <ms> <kind before> <kind behind> <how far into the frame, ms>`: the graphics queue did nothing between two of its lists for a tenth of a
-/// millisecond and more. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
+/// first time. `W <frame> <ms> <kind before> <kind behind> <how far into the frame, ms> <list begun> <list handed over> <waits>`: the graphics queue did nothing between two of
+/// its lists for a tenth of a millisecond and more; the times of the list behind are ms from the start of the pause (below zero: before it). Waits: what the queue was told to wait
+/// for before that list, by commas: `t<ms>` a word the processor wrote then, `q<n>` one of queue n's, `b` what runs beside it, `?` a word nobody was seen to write; `-` none. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
 /// frames: a long frame had half of the next one in it, and every pass seemed to take longer in it.)
 struct Frames {
     file: std::io::BufWriter<std::fs::File>,
@@ -123,7 +191,7 @@ struct Frame {
     ended: u64,
     made: [u64; 7],
     /// Pauses between lists of the graphics queue: ticks, the kinds before and behind, and when.
-    pauses: Vec<(u64, u64, u64, u64)>,
+    pauses: Vec<(u64, u64, u64, u64, String)>,
 }
 
 /// The frame that is recorded now, for [`Clock::mark`].
@@ -167,8 +235,8 @@ impl Frames {
                 text += &format!("K {kind:x} {}\n", names.get(kind).map_or("?", |n| n.as_str()));
             }
         }
-        for (ticks, before, behind, at) in &frame.pauses {
-            text += &format!("W {number} {:.3} {before:x} {behind:x} {:.3}\n", ms(*ticks), ms(at.saturating_sub(self.ended)));
+        for (ticks, before, behind, at, why) in &frame.pauses {
+            text += &format!("W {number} {:.3} {before:x} {behind:x} {:.3} {why}\n", ms(*ticks), ms(at.saturating_sub(self.ended)));
         }
         let took = if self.ended == 0 { 0 } else { frame.ended.saturating_sub(self.ended) };
         self.ended = self.ended.max(frame.ended);
@@ -225,7 +293,7 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), frames: Frames::wanted(), counts: None, begun: (0..LISTS).map(|_| AtomicU64::new(0)).collect() })
+            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), frames: Frames::wanted(), counts: None, begun: (0..LISTS).map(|_| AtomicU64::new(0)).collect(), why: Why::new(queue) })
         }
     }
 
@@ -245,6 +313,10 @@ impl Clock {
         }
         if open.marks.is_empty() {
             self.begun[open.number].store(FRAME.load(Relaxed), Relaxed);
+            if self.frames.is_some() {
+                self.why.lists[open.number][0].store(self.why.time(self.rate), Relaxed);
+                self.why.lists[open.number][1].store(0, Relaxed);
+            }
         }
         if let Some(c) = &self.counts {
             let mut list = lock(&c.lists[open.number]);
@@ -304,6 +376,50 @@ impl Clock {
         }
     }
 
+    /// These lists go to the graphics queue now, those of them that did not yet.
+    pub(crate) fn handed(&self, lists: impl Iterator<Item = usize>) {
+        if self.frames.is_none() {
+            return;
+        }
+        let now = self.why.time(self.rate);
+        let mut waits = None;
+        for number in lists.filter(|n| *n < LISTS) {
+            if self.why.lists[number][1].compare_exchange(0, now, Relaxed, Relaxed).is_ok() {
+                let mut w = lock(&self.why.now);
+                let of = waits.take().unwrap_or_else(|| std::mem::take(&mut w.waits));
+                w.of.insert(number, of);
+            }
+        }
+    }
+
+    /// The graphics queue is told to wait for a word, or for [`BESIDE_IT`].
+    pub(crate) fn waits(&self, address: u64, value: u64) {
+        if self.frames.is_some() {
+            lock(&self.why.now).waits.push((address, value));
+        }
+    }
+
+    /// The processor wrote a word, or queue `by` will.
+    pub(crate) fn writes(&self, address: u64, value: u64, by: Option<usize>) {
+        if self.frames.is_none() {
+            return;
+        }
+        let now = self.why.time(self.rate);
+        let mut w = lock(&self.why.now);
+        match by {
+            Some(queue) => {
+                w.wrote.insert(address, queue);
+            }
+            None => {
+                let told = w.told.entry(address).or_default();
+                told.push_back((value, now));
+                if told.len() > 16 {
+                    told.pop_front();
+                }
+            }
+        }
+    }
+
     /// The card is through with list `number`, which ran on `queue` behind those that were told of before.
     pub(crate) fn landed(&self, queue: usize, number: usize, marks: &[u64]) {
         let mut s = lock(&self.sums);
@@ -353,7 +469,7 @@ impl Clock {
             let frame = f.now.entry(self.begun[number].load(Relaxed)).or_default();
             frame.busy[queue] += busy;
             if queue == 0 && still as f64 / self.rate >= 0.1 {
-                frame.pauses.push((still, before, marks[0], from));
+                frame.pauses.push((still, before, marks[0], from, self.why.says(number, from - still, self.rate)));
             }
         }
     }
@@ -361,6 +477,7 @@ impl Clock {
     pub(crate) fn frame(&self) {
         lock(&self.sums).frames += 1;
         if let Some(f) = &self.frames {
+            self.why.looks(self.rate);
             lock(f).ends(&lock(&self.names), self.rate);
         }
     }
