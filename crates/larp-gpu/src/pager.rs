@@ -1224,14 +1224,6 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-static RECLAIM_PROBE: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
-
-/// Storage's nonblocking version of the pager's in-flight check. Report
-/// true for a possible writer, including when a queue cannot be inspected.
-pub fn install_reclaim_probe(may_write: fn(usize, usize) -> bool) {
-    let _ = RECLAIM_PROBE.set(may_write);
-}
-
 /// Bytes kept for reuse, None while the pager is busy (for the log).
 pub(crate) fn kept_bytes() -> Option<u64> {
     let guard = STATE.try_lock().ok()?;

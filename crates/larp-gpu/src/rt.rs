@@ -8299,7 +8299,7 @@ fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Reso
 fn scoped_rt_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::perf_flags::default_on_flag(std::env::var("LARP_RT_SCOPED_BARRIERS").ok().as_deref())
+        crate::enabled_by_default("LARP_RT_SCOPED_BARRIERS")
     })
 }
 

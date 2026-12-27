@@ -4,6 +4,7 @@
 //! switch and the drain together in Host::mips_send. No extra GPU queue.
 
 use super::*;
+use std::collections::HashSet;
 
 static LAST_REQUEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_TRIM: AtomicU64 = AtomicU64::new(u64::MAX);

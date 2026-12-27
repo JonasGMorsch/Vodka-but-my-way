@@ -1368,7 +1368,8 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, bool, File),
         );
     };
     let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
-    checked((hash, stage), kind, path, bytes, bundled)
+    let (key, file) = checked((hash, stage), kind, path, bytes, bundled)?;
+    Ok((key, stripped, file))
 }
 
 /// [`load_file`] of bytes that are here already, under the name of `path`.
@@ -1417,7 +1418,7 @@ fn checked(
         tuavs: Vec::new(),
         interface: None,
     };
-    Ok(((hash, stage), stripped, file))
+    Ok((key, file))
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime

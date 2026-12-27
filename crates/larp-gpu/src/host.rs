@@ -13851,8 +13851,6 @@ fn relay_worker() {
                     // Never hold LINE during a driver query, a wait for the
                     // thread that reports, or logging.
                     drop(line);
-                    let flights = flights_of(&items);
-                    let runs = flight_runs(&flights);
                     let text = format!("device removed while checking relay fences ({completed:?})");
                     let claim = ending::claim(&text);
                     fail_in_flight(claim, host, text, Some(Removal::Fence), &[]);
@@ -16306,7 +16304,6 @@ impl Host {
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         crate::mips::prepare_burst(&ops);
-        drop(take_prof);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -27996,30 +27993,6 @@ fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ 
             GroupAction::SignalEmpty
         }
     })
-}
-
-#[cfg(test)]
-mod relay_tests {
-    use super::*;
-    use crate::queue::Written;
-    use crate::queues::{COMPUTE, GRAPHICS};
-
-    fn run(queue: usize, fence: u64) -> Late {
-        Late::Run(Flight {
-            number: fence,
-            queue,
-            fence,
-            lists: Vec::new(),
-            order: Vec::new(),
-            card: None,
-            back: Vec::new(),
-            closed: Vec::new(),
-            backs: Vec::new(),
-            touch: None,
-            layers: Vec::new(),
-            sent_at: Default::default(),
-        })
-    }
 }
 
 #[cfg(test)]

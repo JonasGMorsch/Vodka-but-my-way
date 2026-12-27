@@ -120,7 +120,7 @@ impl Memo {
         // On by default since the memo only reuses driver answers for equal
         // build inputs and drops its cache on any discrepancy; set
         // `LARP_RT_PREBUILD_MEMO=0` to disable it for A/B runs.
-        crate::perf_flags::default_on_flag(std::env::var("LARP_RT_PREBUILD_MEMO").ok().as_deref())
+        crate::enabled_by_default("LARP_RT_PREBUILD_MEMO")
             .then(|| Box::new(Self::new()))
     }
 

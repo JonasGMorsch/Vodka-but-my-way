@@ -6306,7 +6306,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize, arg
             let order = unsafe { crate::lent::order_of(task) };
             let lent = crate::lent::takes(key, order);
             crate::lent::begins();
-            let res = exec(task, gctx, lent);
+            let res = exec(task, gctx, lent, arg4);
             crate::lent::ends(key);
             crate::lent::gives();
             if lent == 0 {
@@ -6315,11 +6315,11 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize, arg
             res
         } else if crate::lent::watches() {
             crate::lent::begins();
-            let res = exec(task, gctx, async_ctx);
+            let res = exec(task, gctx, async_ctx, arg4);
             crate::lent::ends(key);
             res
         } else {
-            exec(task, gctx, async_ctx)
+            exec(task, gctx, async_ctx, arg4)
         }
     };
     task_ran(began, of.0, of.1, kind.light, kind.p11);
