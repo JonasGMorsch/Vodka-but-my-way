@@ -1132,6 +1132,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(13);
         any = true;
     }
+    // (tag 14) run in waves of 32 lanes where the card has both ([`narrow_of`])
+    if narrow_of(h) {
+        f.u64(14);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1153,6 +1158,33 @@ const DEAD_OLD_RDNA2: [u64; 4] = [
     0x17af_15c4_015c_b4b6,
     0x5567_9a05_4764_9d0b,
 ];
+
+/// Compute programs of 64 lanes on the console that run in waves of 32 on RDNA 2, because more of
+/// their lanes fit at once that way: a wave of 64 takes its registers for both halves in steps
+/// of eight, and at most sixteen waves of either kind fit. Registers and lanes in flight for a
+/// SIMD on an RX 6800, driver 32.0.21045 (the registers of the driver's own compiler):
+/// - `a53a7977fe762268` CS_IrradianceCache_Shade: 214, 128 lanes -> 154, 192 lanes (with the
+///   values made again, `bitcode::opt::remade`): 0.755 -> 0.591 ms a frame.
+/// - `55679a0547649d0b` CS_Tree_BatchCull: 80, 384 lanes -> 64, 512 lanes: 0.072 -> 0.040 ms.
+///
+/// (Two timed laps each. `17af15c4015cb4b6` CS_Prop_BatchCull also got 512 lanes in place of 384
+/// and was 8% slower: more lanes at once help only what waits for something.)
+const NARROW_RDNA2: [u64; 2] = [0xa53a_7977_fe76_2268, 0x5567_9a05_4764_9d0b];
+
+/// `LARP_NARROW`: `0` for no program, or a comma list of program hashes (hex); unset:
+/// [`NARROW_RDNA2`] where `rdna2_tuning` is on.
+pub(super) fn narrow_of(h: u64) -> bool {
+    static SET: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let v = std::env::var("LARP_NARROW").ok()?;
+        let hex = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        Some(v.split(',').filter_map(hex).filter(|&h| h != 0).collect())
+    });
+    match set {
+        None => super::translator_facts().rdna2_tuning && NARROW_RDNA2.contains(&h),
+        Some(hs) => hs.contains(&h),
+    }
+}
 
 /// `LARP_DEAD_OLD`: `1` for every program, `0` for none, or a comma list of program hashes
 /// (hex); unset: [`DEAD_OLD_RDNA2`] where `rdna2_tuning` is on.

@@ -79,6 +79,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/one_row.rs"),
+        include_str!("emit/bitcode/opt/remade.rs"),
         include_str!("emit/bitcode/opt/values.rs"),
         include_str!("emit/bitcode/opt/values/audit.rs"),
         // A single-wave compute group with a divergent loop barrier can need
@@ -173,6 +175,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
     "LARP_MESH_THREAD_BOUNDS",
+    "LARP_NARROW",
     "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",
     "LARP_PACKED_SHIFTS",

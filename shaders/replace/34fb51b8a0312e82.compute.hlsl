@@ -151,6 +151,19 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
         dot(select(pos, gB, 0.0f), w));
 }
 
+// One neighbour's normal against ours. (One after another: four at once hold 24 values.)
+float tap_ndot(float gx, float gy, float3 N)
+{
+    float ex = mad(gx, 2.0f, -1.0f);
+    float ey = mad(gy, 2.0f, -1.0f);
+    float nz = 1.0f - abs(ex) - abs(ey);
+    float t  = saturate(-nz);
+    float ox = ex + select(ex >= 0.0f, -t, t);
+    float oy = ey + select(ey >= 0.0f, -t, t);
+    float invL = rsqrt(ox * ox + oy * oy + nz * nz);
+    return (ox * N.x + oy * N.y + nz * N.z) * invL;
+}
+
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -221,7 +234,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 normRGB   = gbufNormTex.Load(int3(pix, 0)).xyz;
     uint   roughWord = asuint(gbufRoughTex.Load(int3(pix, 0)).x);
     uint   matFlags  = asuint(gbufMatTex.Load(int3(pix, 0)).y);
-    float3 curDiff   = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
     float2 mv        = mvTex.SampleLevel(s0, uv, 0.0f).xy;
 
     float4 cam8    = asfloat(camBuf.Load4(camBias + 8u));
@@ -267,7 +279,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // 5. Temporal reprojection and diffuse GI accumulation.
     float4 reprojW = 0.0f;
-    float3 diffOut = curDiff;
+    // (The current diffuse is read where it is blended, or behind the block: nothing of it is held over the weights, where most registers are taken.)
+    float3 diffOut = 0.0f;
+    bool   blendedOnce = false;
     float  blendFactor = 0.0f;
     float  specHistFactor = 1.0f;
     int    effHistCount = 1;
@@ -325,22 +339,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 dz = gPrevDepth - linearZ;
         float4 relDz = min(abs(dz), abs(dz + depthBias)) * invSafeZ;
         uint4  tapClass = gPrevMeta >> 6u;
-        float4 tapRough2 = (float4)((gPrevMeta >> 4u) & 3u) * 0.333333343f;
-        float4 tapHist = (float4)(gPrevMeta & 15u);
 
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
         float accNormalConf = 0.0f;
 
         if (normalRejParam > 0.0f)
         {
-            float4 ex = mad(gPrevNormX, 2.0f, -1.0f);
-            float4 ey = mad(gPrevNormY, 2.0f, -1.0f);
-            float4 nz = 1.0f - abs(ex) - abs(ey);
-            float4 t  = saturate(-nz);
-            float4 ox = ex + select(ex >= 0.0f, -t, t);
-            float4 oy = ey + select(ey >= 0.0f, -t, t);
-            float4 invL = rsqrt(ox * ox + oy * oy + nz * nz);
-            float4 ndot = (ox * N.x + oy * N.y + nz * N.z) * invL;
+            float4 ndot;
+            ndot.x = tap_ndot(gPrevNormX.x, gPrevNormY.x, N);
+            ndot.y = tap_ndot(gPrevNormX.y, gPrevNormY.y, N);
+            ndot.z = tap_ndot(gPrevNormX.z, gPrevNormY.z, N);
+            ndot.w = tap_ndot(gPrevNormX.w, gPrevNormY.w, N);
             disocc = select(ndot < 0.75f, 1.0f, disocc);
 
             float normalMotionScale = normalRejParam * normalMotionTerm;
@@ -360,6 +369,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float invWSum = 1.0f / wSum;
             reprojW *= invWSum;
 
+            float4 tapHist = (float4)(gPrevMeta & 15u);
             float histSum = dot(reprojW, tapHist);
             int histCount = (int)mad(histSum, 1.0f, 0.5f) + 1;
 
@@ -403,6 +413,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float ao1 = saturate(halfAo);
                 float ao2 = ao1 * ao1;
                 float ao4 = ao2 * ao2;
+                float4 tapRough2 = (float4)((gPrevMeta >> 4u) & 3u) * 0.333333343f;
                 float prevRough2 = dot(reprojW, tapRough2);
                 float2 cbMain176 = asfloat(cbMain_d[11].zw); // +176 .zw
                 float invDenom = 1.0f / (cbMain176.x - cbMain176.y);
@@ -421,6 +432,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
             blendFactor = 1.0f - (1.0f / (float)clampedHist);
 
             // Perceptually compressed HDR temporal blend for diffuse GI.
+            float3 curDiff  = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
+            blendedOnce = true;
             float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
             float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
             float3 blended  = lerp(curComp, prevComp, blendFactor);
@@ -429,6 +442,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
+    if (!blendedOnce)
+    {
+        diffOut = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
+    }
     float3 diffFinal = diffOut * expCur.y;
     uint giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
     bool hasSpec  = ((giFlags >> 2u) & 1u) != 0u;

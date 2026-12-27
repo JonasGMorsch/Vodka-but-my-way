@@ -64,6 +64,8 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod one_row;
+mod remade;
 mod values;
 use amd_branches::AmdBranches;
 
@@ -2347,6 +2349,9 @@ impl Module {
             self.place_shared && self.place_shared_values(passes, cfg, least_merged, least_share);
         self.finish_control_flow(passes, branches);
         if passes & DEAD != 0 {
+            if self.one_row && passes & REUSE != 0 && self.one_row() != 0 {
+                self.drop_dead();
+            }
             if passes & REUSE != 0
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
@@ -2365,6 +2370,9 @@ impl Module {
                 if remat || schedule {
                     self.relieve_pressure(remat, schedule);
                 }
+            }
+            if self.remake_far && passes & REUSE != 0 && self.remake_far(remade::GAP, remade::PRESSURE) != 0 {
+                self.drop_dead();
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
@@ -17047,7 +17055,7 @@ mod pr3145_tests {
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
     /// ended). Reads a value before its definition ran: a panic.
-    fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+    pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
         let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
         let mut memory = [0u64; 16];
         let mut trace = Vec::new();
@@ -17476,7 +17484,7 @@ mod pr3145_tests {
         }
     }
 
-    fn random_program(seed: u64) -> Module {
+    pub(super) fn random_program(seed: u64) -> Module {
         let mut k = kit();
         let i32t = k.m.int(32);
         let fty = k.m.func_ty(i32t, vec![i32t, i32t]);

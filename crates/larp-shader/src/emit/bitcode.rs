@@ -345,6 +345,10 @@ pub(crate) struct Module {
     /// A compute program for a Radeon card, whose repeated values are placed
     /// once (`opt::values`; `LARP_PLACE_VALUES`).
     pub(crate) place_shared: bool,
+    /// Whether values read again far below are made again there (`opt::remade`).
+    pub(crate) remake_far: bool,
+    /// Whether one row is read where one of several is kept (`opt::one_row`).
+    pub(crate) one_row: bool,
     /// `LARP_ABI_WIDE_LOADS` and `LARP_GFX_REG_OPT` as this module takes
     /// them (`None`: as the environment says); tests set both ways.
     abi_wide: Option<bool>,

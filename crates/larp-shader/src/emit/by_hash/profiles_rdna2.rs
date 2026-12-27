@@ -15,6 +15,7 @@
     (0x13f18b271bfdaca6, OptProfile::AggressiveRemat),
     (0x18406421ee8b6e8f, OptProfile::AggressiveSinkRemat),
     (0x1ac5f63486c4698b, OptProfile::AggressiveRemat),
+    (0x1c4b3c0547e3e6fa, OptProfile::AggressiveSinkRemat),
     // Tiled lighting: 0.08 ms a frame less at 4K for the two, picked in the installed driver.
     (0x1cd9bc634417a981, OptProfile::AggressiveSinkRemat),
     (0x208e39fafbdf639d, OptProfile::BalancedRemat),
@@ -34,6 +35,8 @@
     (0x4e69dc8770bf27fc, OptProfile::AggressiveSinkRemat),
     (0x4fed4bf6248dbea2, OptProfile::AggressiveSinkRemat),
     (0x542917a7b1af4dcd, OptProfile::AggressiveSinkRemat),
+    // 32 lanes wide (`NARROW_RDNA2`): 0.072 -> 0.040 ms a frame, two timed laps each.
+    (0x55679a0547649d0b, OptProfile::NoFixedRemat),
     (0x58a085bb8210cccc, OptProfile::Aggressive),
     (0x5b919f378a79b1a1, OptProfile::AggressiveSinkRemat),
     (0x5e197ce95da2d6ad, OptProfile::AggressiveRemat),

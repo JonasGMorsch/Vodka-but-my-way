@@ -648,11 +648,20 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let two_sizes = host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32();
+    // (Listed programs that fit more lanes in waves of 32; in waves of 64 if that does not
+    // translate.)
+    if two_sizes
+        && Container::parse(container).is_ok_and(|c| by_hash::narrow_of(by_hash::hash(&c)))
+        && let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container))
+    {
+        return Ok(shader);
+    }
     let first = translate_for_host(container);
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program that
     // does not translate for 64 lanes is translated once more with the forms for 32 lanes,
     // the ones tested on NVIDIA. Every program that translates stays as it was.
-    if matches!(first, Err(ShaderError::Unsupported { .. })) && host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32() {
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && two_sizes {
         if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
             return Ok(shader);
         }
@@ -1314,7 +1323,7 @@ fn emit_forms(
     } else {
         "multiple returning LDS counter atomics"
     };
-    paired_or_refused_for(Ok(chosen.shader), paired, hash, lower::host_max_wave() == 32, hazard)
+    paired_or_refused_for(Ok(chosen.shader), paired, hash, lower::card_max_wave() == 32, hazard)
 }
 
 /// Keep the pairing decisions attached to their form through widening and retries.

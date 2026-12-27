@@ -621,6 +621,10 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/by_hash.rs", "submerged_volume_columns_on", "ON", EnvCache("LARP_SUBMERGED_VOLUME_COLUMNS")),
     ("emit/by_hash.rs", "sun_tile_pack", "ON", EnvCache("LARP_SUN_TILE_PACK")),
     ("emit/by_hash.rs", "dead_old_of", "SET", EnvCache("LARP_DEAD_OLD")),
+    ("emit/by_hash.rs", "narrow_of", "SET", EnvCache("LARP_NARROW")),
+    ("emit/lower.rs", "wave_or_loop", "SET", EnvCache("LARP_WAVE_OR_LOOP")),
+    ("emit/lower.rs", "remake_far", "SET", EnvCache("LARP_REMAKE_FAR")),
+    ("emit/lower.rs", "one_row", "SET", EnvCache("LARP_ONE_ROW")),
     ("emit/bitcode/opt.rs", "cse_local_mode", "MODE", EnvCache("LARP_CSE_LOCAL")),
     (
         "emit/by_hash.rs",
@@ -774,6 +778,8 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/mod.rs", "shader_opt", "PASSES", EnvCache("LARP_SHADER_OPT")),
     ("emit/mod.rs", "kills_go_on_read", "ASKED", EnvCache("LARP_KILLS_GO_ON")),
     ("emit/mod.rs", "tls", "FELL_BACK", ThreadScope),
+    // (the pack maker alone sets it)
+    ("emit/mod.rs", "tls", "EXACT_PRODUCTS", ThreadScope),
     ("emit/mod.rs", "tls", "PLACEMENT_SKIP", Diagnostics),
     ("emit/mod.rs", "tls", "PLACEMENT_AUDIT", Diagnostics),
     ("emit/mod.rs", "kept_text", "KEPT", Memo),

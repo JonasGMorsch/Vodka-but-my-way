@@ -3346,6 +3346,29 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether a wave's OR is collected lane by lane ([`Lower::wave_or_by_lanes`]): on RX 6000 cards. `LARP_WAVE_OR_LOOP=0` or `1`: nowhere, everywhere.
+fn wave_or_loop() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| std::env::var("LARP_WAVE_OR_LOOP").ok().map(|v| v.trim() != "0"));
+    set.unwrap_or_else(|| super::translator_facts().rdna2_tuning)
+}
+
+/// Whether compute programs make the values they read again far below once more there
+/// (`bitcode::opt::remade`): on RX 6000 cards. `LARP_REMAKE_FAR=0` or `1`: nowhere, everywhere.
+pub(super) fn remake_far() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| std::env::var("LARP_REMAKE_FAR").ok().map(|v| v.trim() != "0"));
+    set.unwrap_or_else(|| super::translator_facts().rdna2_tuning)
+}
+
+/// Whether compute programs read one row of a table where they keep one of several
+/// (`bitcode::opt::one_row`): on RX 6000 cards. `LARP_ONE_ROW=0` or `1`: nowhere, everywhere.
+pub(super) fn one_row() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| std::env::var("LARP_ONE_ROW").ok().map(|v| v.trim() != "0"));
+    set.unwrap_or_else(|| super::translator_facts().rdna2_tuning)
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -3353,8 +3376,14 @@ pub fn set_host_max_wave(lanes: u32) {
     super::key::settings_changed();
 }
 
-/// The host GPU's `WaveLaneCountMax` (`0` when unknown).
+/// The host GPU's `WaveLaneCountMax` (`0` when unknown), or 32 for a program that is made for
+/// waves of 32 ([`with_forced_wave32`]).
 pub fn host_max_wave() -> u32 {
+    if FORCED_WAVE32.get() { 32 } else { card_max_wave() }
+}
+
+/// The host GPU's `WaveLaneCountMax` (`0` when unknown), whatever is being made.
+pub(super) fn card_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return if wave32 { 32 } else { 64 };
@@ -4685,6 +4714,7 @@ impl<'a> Lower<'a> {
                 }
             }
             (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
+            (Op::Or, None) if self.s.threads.is_some() && wave_or_loop() => self.wave_or_by_lanes(arg),
             (Op::Or | Op::And | Op::Xor, None) => {
                 let k = self.s.m.i8(match op {
                     Op::And => 0,
@@ -8705,6 +8735,50 @@ impl<'a> Lower<'a> {
             self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[])
         };
         self.s.m.select(c, helper, own, first)
+    }
+
+    /// `WaveActiveBitOr(x)` without a register of every lane: the first lane that has a bit not
+    /// collected yet is read, until no lane has one.
+    ///
+    /// AMD's driver makes the wave operation of steps between lanes that run in all lanes, in or
+    /// out of the branch. The register for them comes on top of those it hands out, and it hands
+    /// out as many as the number of waves it aims for has room for: a program with one such OR
+    /// has 129 or 145 registers where it could have 128 or 144, and room for a wave less (17 of
+    /// the 90 costliest compute programs on an RX 6800). Here all but the test of each lane is scalar.
+    /// The ORs are over the lights or probes near each lane, so one or two rounds find all.
+    fn wave_or_by_lanes(&mut self, x: V) -> V {
+        let pre = self.cur;
+        let (head, body, exit) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(head));
+        let i32t = self.s.t.i32;
+        let (z, ones, k32) = (self.s.m.i32(0), self.s.m.i32(u32::MAX), self.s.m.i32(32));
+        let found = self.s.m.phi(head, i32t);
+        let not = self.s.m.bin(head, Bin::Xor, found, ones);
+        let rest = self.s.m.bin(head, Bin::And, x, not);
+        let has = self.s.m.cmp(head, pred::NE, rest, z);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self.s.op(head, "waveActiveBallot", Attr::NoUnwind, four, 116, &[has]);
+        let lo = self.s.m.extract(head, r, 0);
+        // (Waves of 32 lanes: the second word is nought.)
+        let hi = if self.s.wave_size == Some(32) { z } else { self.s.m.extract(head, r, 1) };
+        let any = self.s.m.bin(head, Bin::Or, lo, hi);
+        let none = self.s.m.cmp(head, pred::EQ, any, z);
+        self.s.m.terminate(head, Term::CondBr(none, exit, body));
+        // FirstbitLo (dx.op 32): the lowest set bit
+        let mut lane = self.s.op(body, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
+        if self.s.wave_size != Some(32) {
+            let upper = self.s.op(body, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let upper = self.s.m.bin(body, Bin::Add, upper, k32);
+            let in_lo = self.s.m.cmp(body, pred::NE, lo, z);
+            lane = self.s.m.select(body, in_lo, lane, upper);
+        }
+        self.cur = body;
+        let of_lane = self.read_lane(x, lane);
+        let next = self.s.m.bin(body, Bin::Or, found, of_lane);
+        self.s.m.set_phi(found, vec![(z, pre), (next, body)]);
+        self.s.m.terminate(body, Term::Br(head));
+        self.cur = exit;
+        found
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a

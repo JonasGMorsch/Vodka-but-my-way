@@ -44,6 +44,9 @@ pub const LATER_SWITCHES: &[&str] = &[
     "LARP_SUN_TILE_PACK",
     "LARP_WATER_TAPS",
     "LARP_PLACE_VALUES",
+    "LARP_WAVE_OR_LOOP",
+    "LARP_REMAKE_FAR",
+    "LARP_ONE_ROW",
 ];
 pub const EMULATION: &[&str] = &[
     "LARP_VIEW_LIMIT",
@@ -125,7 +128,7 @@ pub struct EffectiveSettings {
 pub fn effective_settings() -> EffectiveSettings {
     loop {
         let generation = settings_generation();
-        let max_wave = host_max_wave();
+        let max_wave = lower::card_max_wave();
         let s = EffectiveSettings {
             diagnostics: cfg!(feature = "diagnostics"),
             max_wave,

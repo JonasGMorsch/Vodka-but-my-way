@@ -1065,6 +1065,8 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.place_shared = self.should_place_shared();
+            self.m.remake_far = self.threads.is_some() && self.mesh.is_none() && super::lower::remake_far();
+            self.m.one_row = self.threads.is_some() && self.mesh.is_none() && super::lower::one_row();
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
