@@ -415,6 +415,9 @@ pub(crate) struct Pending {
     /// workers. Only lasting work ([`Pending::lasting`]) still waits for it,
     /// within the frame's budget.
     slow: AtomicBool,
+    /// Its draws were left out for the whole grace ([`crate::pipegrace`]): the
+    /// next one waits.
+    grace_over: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -468,6 +471,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             slow: AtomicBool::new(false),
+            grace_over: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             #[cfg(feature = "diagnostics")]
@@ -492,6 +496,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             slow: AtomicBool::new(false),
+            grace_over: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             #[cfg(feature = "diagnostics")]
@@ -1150,7 +1155,15 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
         // them (#1640), eliminating multi-second title-thread stalls.
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
         if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
-            wait_for(p, frame);
+            let grace = may_be_left_out(p, recovering_preloads(), wait_all_graphics()).then(crate::pipegrace::budget);
+            if let Some(budget) = grace.flatten() {
+                wait_budgeted(p, frame, budget);
+                if p.made.get().is_none() && crate::pipegrace::over(Arc::as_ptr(p) as usize, frame) {
+                    p.grace_over.store(true, Ordering::Relaxed);
+                }
+            } else {
+                wait_for(p, frame);
+            }
         }
     } else {
         wait(p, frame);
@@ -1158,6 +1171,13 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
             wait_lasting(p, frame);
         }
     }
+}
+
+/// Whether a draw with `p` may be left out while a worker makes it
+/// ([`crate::pipegrace`]): not where what it writes would be lost for good, and
+/// not while the title is held at its start or asked to wait for everything.
+fn may_be_left_out(p: &Pending, startup: bool, wait_all: bool) -> bool {
+    !startup && !wait_all && !p.lasting() && !p.culls() && !p.grace_over.load(Ordering::Relaxed)
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -2897,6 +2917,42 @@ fn wait(p: &Pending, frame: u64) {
     );
     #[cfg(feature = "diagnostics")]
     p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Waits for a worker to finish `p`, never making it on the title's thread. All
+/// threads together have `budget` of a frame; one still recording an earlier
+/// frame has none.
+fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+    let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
+    static SPENT: Mutex<(Option<u64>, Duration)> = Mutex::new((None, Duration::ZERO));
+    let left = take_budget(&mut SPENT.lock().unwrap_or_else(|e| e.into_inner()), frame, budget);
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    until_made(p, left);
+    let waited = account_budget_wait(started.elapsed(), left, crate::host::note_hitch_us);
+    let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    // A frame that began meanwhile has its own budget.
+    if spent.0 == Some(frame) {
+        spent.1 = spent.1.saturating_sub(left - waited);
+    }
+}
+
+/// Takes all that is left of `frame`'s budget; what is not used is given back.
+fn take_budget(spent: &mut (Option<u64>, Duration), frame: u64, budget: Duration) -> Duration {
+    match spent.0 {
+        Some(newest) if frame < newest => Duration::ZERO,
+        Some(newest) if frame == newest => {
+            let left = budget.saturating_sub(spent.1);
+            spent.1 += left;
+            left
+        }
+        _ => {
+            *spent = (Some(frame), budget);
+            budget
+        }
+    }
 }
 
 /// Where a pipeline stands with the makers.
@@ -4676,6 +4732,47 @@ mod tests {
         assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
         wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
         assert!(compute.slow.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn only_work_that_is_not_lost_for_good_is_left_out() {
+        let pending = |stage: &'static str, cull| {
+            let mut shader = test_shader(stage, "0123456789abcdef");
+            Arc::get_mut(&mut shader).unwrap().cull = cull;
+            Pending::new(vec![shader], None)
+        };
+        let draw = pending("pixel", false);
+        assert!(may_be_left_out(&draw, false, false));
+        assert!(!may_be_left_out(&draw, true, false));
+        assert!(!may_be_left_out(&draw, false, true));
+        assert!(!may_be_left_out(&pending("compute", false), false, false));
+        assert!(!may_be_left_out(&pending("pixel", true), false, false));
+        draw.grace_over.store(true, Ordering::Relaxed);
+        assert!(!may_be_left_out(&draw, false, false));
+    }
+
+    #[test]
+    fn a_frame_has_one_budget_for_all_its_threads() {
+        let ms = Duration::from_millis;
+        let spent = &mut (None, Duration::ZERO);
+        assert_eq!(take_budget(spent, 7, ms(1)), ms(1));
+        assert_eq!(take_budget(spent, 7, ms(1)), Duration::ZERO);
+        spent.1 = Duration::ZERO;
+        assert_eq!(take_budget(spent, 7, ms(1)), ms(1));
+        assert_eq!(take_budget(spent, 8, ms(1)), ms(1));
+        assert_eq!(take_budget(spent, 7, ms(1)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_budgeted_wait_leaves_the_pipeline_to_the_workers() {
+        let p = Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None);
+        let started = Instant::now();
+        for frame in 60..70 {
+            wait_budgeted(&p, frame, Duration::from_millis(1));
+        }
+        assert!(started.elapsed() < WAIT_BUDGET);
+        assert!(p.made.get().is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
     }
 
     #[test]

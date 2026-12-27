@@ -18,6 +18,7 @@
 mod submitzones;
 mod submitahead;
 mod submitearly;
+mod pipegrace;
 pub mod framewaits;
 mod prefprof;
 mod abtest;
