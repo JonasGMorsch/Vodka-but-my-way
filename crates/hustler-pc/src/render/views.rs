@@ -423,6 +423,8 @@ pub(crate) struct Counts {
     /// Textures of ours nobody held any more but a place that was given back, and their bytes.
     ended: AtomicU64,
     ended_bytes: AtomicU64,
+    /// Places whose texture went while they held a view of it for programs that write.
+    emptied_written: AtomicU64,
     /// Records the emulation wrote because ours have no room for what the title said.
     no_room: AtomicU64,
     /// Constants copied to where programs can name them, their bytes, and of those looked at again the ones that had changed.
@@ -667,7 +669,10 @@ impl Views {
     fn emptied(&self, slot: u32) {
         match self.writes.get(slot as usize).map_or(0, |w| w.load(Relaxed)) {
             0 => self.null(slot, 4),
-            dimension => self.nothing(slot, true, u32::from(dimension)),
+            dimension => {
+                self.counts.emptied_written.fetch_add(1, Relaxed);
+                self.nothing(slot, true, u32::from(dimension));
+            }
         }
     }
 
@@ -1855,10 +1860,11 @@ impl Views {
         let (structures, empty) = self.structures().values().fold((0, 0), |(n, none), s| (n + 1, none + usize::from(s.shows == nothing)));
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {structures} of structures for rays ({empty} of them lead to nothing), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
+            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written, {} places left empty for programs that write (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {structures} of structures for rays ({empty} of them lead to nothing), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),
+            c.emptied_written.load(Relaxed),
             c.highest.load(Relaxed),
             c.beyond.load(Relaxed),
             c.no_room.load(Relaxed),
@@ -2760,6 +2766,16 @@ mod tests {
             assert_eq!((v.of(5020), v.va(5020), v.va(102)), (5020, space.va(address + 80), 0));
             (0..FRAMES).for_each(|_| v.frame());
             assert_eq!((holders(), v.counts.ended.load(Relaxed)), (before, 0));
+            // One that programs write through is empty for them too, not for those that read.
+            let mut written = shape;
+            written[12] = 4;
+            buffer(103, 21);
+            v.record(103, at(103));
+            let _held = v.textures.of(0x7100, &written).expect("a texture");
+            v.own(103, 0x7100, &written, None, true);
+            assert_eq!(v.counts.emptied_written.load(Relaxed), 0);
+            v.given_back(103, at(103));
+            assert_eq!((v.counts.emptied_written.load(Relaxed), v.va(103)), (1, 0));
             // (One that shows a buffer is left as it is.)
             v.given_back(100, at(100));
             assert_eq!(v.va(100), space.va(address + 24));

@@ -41,14 +41,14 @@ use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
 use super::rays::Rays;
-use super::records::Says;
+use super::records::{Says, Words};
 use super::resources::{self, Name, What};
 use super::runs::{self, Runs};
 use super::slow;
 use super::space::{Space, Wants};
 use super::targets::Targets;
 use super::textures::{InPlace, Shape, Tex, Textures};
-use super::views::{BLOCK, Blocks, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
+use super::views::{BLOCK, Blocks, DrawBuffer, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
 use crate::title::get;
 
@@ -2322,7 +2322,7 @@ impl Recorder {
                     kept += 1;
                     if checks && record != 0 && !own(record) {
                         let was = *c;
-                        let now = self.look_up(record);
+                        let now = self.look_up(record, |_| {});
                         // (Its slot may have given it an address since.)
                         if was.short != now.short || now.va != 0 && was.va != now.va {
                             r.why_of("an entry was kept that is another now", || format!("{was:x?} {now:x?} {}", r.of_record(record)));
@@ -2352,7 +2352,16 @@ impl Recorder {
     }
 
     /// The entry of a table, looked up.
+    #[inline]
     unsafe fn cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
+        // SAFETY: the caller's.
+        unsafe { self.cell_for_slot(n, i, entry, |_| {}) }
+    }
+
+    /// Hand the decoded buffer directly to this lookup's caller. A known
+    /// cell has no such buffer, even if the same record address is reused.
+    #[inline]
+    unsafe fn cell_for_slot(&mut self, n: usize, i: usize, entry: u32, decoded: impl FnOnce(DrawBuffer)) -> Cell {
         let t = &self.tables[n][i];
         if t.run != NONE {
             let place = t.run + entry;
@@ -2371,14 +2380,14 @@ impl Recorder {
         // SAFETY: the caller's: a record the engine wrote.
         let said = if c.record == 0 || persistent_in(&self.r, c.record) { [0; 4] } else { unsafe { get::<[u64; 4]>(c.record as usize) } };
         // SAFETY: as above.
-        let c = Cell { since: c.since, ..unsafe { self.look_up(c.record) } };
+        let c = Cell { since: c.since, ..unsafe { self.look_up(c.record, decoded) } };
         let t = &mut self.tables[n][i];
         t.cells[entry as usize] = c;
         t.said[entry as usize] = said;
         c
     }
 
-    unsafe fn look_up(&mut self, record: u64) -> Cell {
+    unsafe fn look_up(&mut self, record: u64, decoded: impl FnOnce(DrawBuffer)) -> Cell {
         if record == 0 {
             return EMPTY;
         }
@@ -2390,6 +2399,11 @@ impl Recorder {
         // Made for this draw. Constants stand whole in their record.
         // SAFETY: the caller's: 32 bytes the engine wrote.
         let constants = unsafe { Views::constants_at(record) };
+        // (The engine's view of no constants: it has no bytes, so no address either. The first of the title's addresses is one that the programs could name,
+        // and nothing ever lies there: an RX 6800 does not come back from a read of it.)
+        if let Some((0, _) | (_, 0)) = constants {
+            return Cell { record, slot: NONE, short: 0, va: 0, ..EMPTY };
+        }
         // (Three of four such records say what another of the list has said, and a view of its own for each cost 5 ms a frame.)
         // SAFETY: as above.
         if constants.is_none()
@@ -2411,7 +2425,7 @@ impl Recorder {
         let bytes = match constants {
             Some((address, size)) => Some((address, u64::from(size))),
             // SAFETY: as above.
-            None => unsafe { r.views.raw_bytes_at(record) },
+            None => unsafe { r.views.raw_bytes(&get::<Words>(record as usize), decoded) },
         };
         match bytes {
             Some((address, len)) => {
@@ -2447,22 +2461,45 @@ impl Recorder {
 
     /// The slot with the view of an entry, made now if it is a draw's own.
     unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+        let mut decoded = None;
         // SAFETY: the caller's.
-        let c = unsafe { self.cell(n, i, entry) };
+        let c = unsafe { self.cell_for_slot(n, i, entry, |v| decoded = Some(v)) };
+        // SAFETY: both came from this lookup.
+        unsafe { self.slot_of_cell(n, i, entry, c, decoded) }
+    }
+
+    /// A ready entry may borrow a different slot by the time its word is
+    /// written. Only a table assembled for this draw can reuse the lookup.
+    #[inline]
+    unsafe fn slot_after_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell, decoded: Option<DrawBuffer>) -> u32 {
+        // SAFETY: the caller just looked up this entry and its optional view.
+        unsafe {
+            if self.tables[n][i].run != NONE { self.slot_of(n, i, entry) } else { self.slot_of_cell(n, i, entry, c, decoded) }
+        }
+    }
+
+    /// Use only the cell and optional view from this entry's current lookup.
+    unsafe fn slot_of_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell, decoded: Option<DrawBuffer>) -> u32 {
         if c.slot != NONE {
             return c.slot;
         }
         let slot = self.ring_slots(1);
         // SAFETY: the engine's record of this draw.
         unsafe {
-            match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
-                Some((_, size)) => {
-                    let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
-                    self.r.views.copied(slot, va, size);
+            if decoded.is_some_and(|buffer| self.r.views.draw_buffer(slot, buffer)) {
+                if keeps() != 0 && self.r.views.va(slot) != 0 {
+                    self.known.insert(get::<[u64; 4]>(c.record as usize), Cell { record: 0, slot, va: if c.va == 0 { self.r.views.va(slot) } else { c.va }, ..c });
                 }
-                None => {
-                    if self.r.views.transient(slot, c.record) && keeps() != 0 {
-                        self.known.insert(get::<[u64; 4]>(c.record as usize), Cell { record: 0, slot, va: if c.va == 0 { self.r.views.va(slot) } else { c.va }, ..c });
+            } else {
+                match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
+                    Some((_, size)) => {
+                        let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
+                        self.r.views.copied(slot, va, size);
+                    }
+                    None => {
+                        if self.r.views.transient(slot, c.record) && keeps() != 0 {
+                            self.known.insert(get::<[u64; 4]>(c.record as usize), Cell { record: 0, slot, va: if c.va == 0 { self.r.views.va(slot) } else { c.va }, ..c });
+                        }
                     }
                 }
             }
@@ -2651,10 +2688,11 @@ impl Recorder {
                     }
                     continue;
                 }
-                let c = self.cell(n, i, e);
+                let mut decoded = None;
+                let c = self.cell_for_slot(n, i, e, |v| decoded = Some(v));
                 let word = if halves.binary_search(&(title_slot, e)).is_ok() {
                     let twin = self.ring_slots(1);
-                    if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
+                    if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_after_cell(n, i, e, c, decoded), packed) }
                 } else if numbers.binary_search(&(title_slot, e)).is_ok() {
                     let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
                     if let Some((va, size)) = copy {
@@ -2662,12 +2700,12 @@ impl Recorder {
                         r.views.copied(slot, va, size);
                         slot
                     } else {
-                        r.views.slot_word(self.slot_of(n, i, e), packed)
+                        r.views.slot_word(self.slot_after_cell(n, i, e, c, decoded), packed)
                     }
                 } else if c.short != 0 {
                     c.short
                 } else {
-                    let slot = self.slot_of(n, i, e);
+                    let slot = self.slot_after_cell(n, i, e, c, decoded);
                     r.views.word(slot, packed)
                 };
                 w.words[e as usize] = word;

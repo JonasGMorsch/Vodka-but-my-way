@@ -1684,3 +1684,43 @@ mod sheet;
 
 #[path = "structures_tests.rs"]
 mod structures;
+
+#[test]
+fn only_a_fresh_draw_buffer_is_reused_for_its_slot() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(mut d) = Desk::new("direct-buffer", &[], &[]) else { return };
+    let object = api::buffer(HIGH + 256, 256);
+    let record = crate::render::records::of_object(false, Name::of(object), None, crate::render::records::NOWHERE).unwrap();
+    let at = d.m.of(record) as u64;
+    let cell = Cell { record: at, known: false, ..EMPTY };
+    d.rec.tables[0][0] = Table { run: NONE, cells: vec![cell, cell], said: vec![[0; 4]; 2], ..Table::default() };
+    let reused = || d.r.views.counts.reused_buffers();
+    let before = reused();
+    // SAFETY: the desk owns both entries and the buffer is live.
+    unsafe {
+        let first = d.rec.slot_of(0, 0, 0);
+        assert_eq!(reused(), before + 1);
+        assert_eq!(d.rec.slot_of(0, 0, 0), first);
+        // (Entries that say the same share a view here. This one is to be looked up.)
+        d.rec.known.clear();
+        let mut pending = None;
+        d.rec.cell_for_slot(0, 0, 1, |v| pending = Some(v));
+        assert!(pending.take().is_some());
+        d.rec.cell_for_slot(0, 0, 0, |v| pending = Some(v));
+        assert!(pending.is_none());
+        let second = d.rec.slot_of(0, 0, 1);
+        assert_ne!(first, second);
+        assert_eq!(d.r.views.va(first), d.r.space.va(HIGH + 256));
+        assert_eq!(d.r.views.va(first), d.r.views.va(second));
+        assert_eq!(reused(), before + 1);
+    }
+    let mut pending = None;
+    // SAFETY: the record of the test's buffer, still live.
+    unsafe { d.r.views.raw_bytes(&record, |v| pending = Some(v)) };
+    assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
+    let slot = d.rec.ring_slots(1);
+    // SAFETY: the retired object's slot remains readable.
+    assert!(!unsafe { d.r.views.draw_buffer(slot, pending.unwrap()) });
+    assert_eq!(reused(), before + 1);
+    d.quiet();
+}

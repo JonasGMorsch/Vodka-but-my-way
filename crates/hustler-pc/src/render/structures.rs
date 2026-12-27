@@ -375,13 +375,27 @@ impl Recorder {
         let r = self.shared();
         for v in plan.stages.iter().flat_map(|s| &s.structures) {
             // SAFETY: the caller's.
-            let Some(at) = roots.table_at(v.slot).and_then(|i| unsafe { self.structure_named(n, i, v.entry) }) else { continue };
+            let Some(at) = roots.table_at(v.slot).and_then(|i| unsafe { self.structure_named(n, i, v.entry) }) else {
+                self.says_empty();
+                continue;
+            };
             if let Err(why) = r.rays.traced(at) {
                 r.why_of("work left out: rays may not go through its structure", || format!("{at:#x}, {why}"));
                 return true;
             }
         }
         false
+    }
+
+    /// Says once of each program that it traces the empty structure, because the engine names none: if the card stops in one, the log has its name.
+    fn says_empty(&self) {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let Some(names) = self.program.as_ref().map(|(_, p)| p.names()) else { return };
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&names) {
+            tracing::info!(%names, "PC renderer: rays into the empty structure, the engine names none");
+            said.push(names);
+        }
     }
 
     /// The address in the record there, whether something is built at it or not.
