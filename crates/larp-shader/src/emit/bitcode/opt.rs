@@ -4165,7 +4165,13 @@ impl Module {
         false
     }
 
-    fn fold_idiom(&mut self, i: u32, uniform: &[bool], changed: &mut bool) -> Option<V> {
+    fn fold_idiom(
+        &mut self,
+        i: u32,
+        uniform: &[bool],
+        fold_half: bool,
+        changed: &mut bool,
+    ) -> Option<V> {
         if let Some((opcode, width, offset, value)) = self.bitfield_extract(i) {
             let ty = self.int(32);
             let sig = self.func_ty(ty, vec![ty; 4]);
@@ -4185,9 +4191,7 @@ impl Module {
             return self.replace_with_umin(i, x, 64, changed);
         }
         let v = V::Inst(i);
-        if self.fast_fp
-            && let Some(bits) = self.unary_arg(v, "dx.op.legacyF16ToF32", 131)
-        {
+        if fold_half && let Some(bits) = self.unary_arg(v, "dx.op.legacyF16ToF32", 131) {
             return self.widened_half_source(bits);
         }
         if let Some(bits) = self.unary_arg(v, "dx.op.unaryBits.i32", 31) {
@@ -7221,6 +7225,12 @@ impl Module {
             .then(|| self.memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
+        // Recompute before each walk, while all stores and their operands are still in place.
+        // Replacing a widening bypasses half rounding for every use, including shared outputs.
+        let strict_fp = (passes & IDIOMS != 0
+            && self.fast_fp
+            && self.func_ids.contains_key("dx.op.legacyF16ToF32"))
+        .then(|| self.strict_fp_insts());
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -7399,7 +7409,8 @@ impl Module {
                     continue;
                 }
                 if let Some(uniform) = &mut uniform {
-                    if let Some(v) = self.fold_idiom(i, uniform, &mut changed) {
+                    let fold_half = strict_fp.as_ref().is_some_and(|strict| !strict[i as usize]);
+                    if let Some(v) = self.fold_idiom(i, uniform, fold_half, &mut changed) {
                         repl[i as usize] = Some(v);
                         changed = true;
                         continue;
@@ -14091,6 +14102,80 @@ mod tests {
             );
             assert_eq!(stored.last(), Some(&packed_hi));
             assert_eq!(calls(&s.m, b, "dx.op.legacyF32ToF16"), [half]);
+        }
+    }
+
+    fn optimise_half_outputs(s: &mut Shader, fast: bool, outputs: [V; 2]) -> [V; 2] {
+        let b = s.entry;
+        let row = s.m.i32(0);
+        let i8t = s.m.int(8);
+        let col = s.m.int_const(i8t, 0);
+        for (id, value) in outputs.into_iter().enumerate() {
+            let sig = s.m.i32(id as u32);
+            let args = [sig, row, col, value];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.m.set_fast_fp(fast);
+        s.m.set_strict_outputs(vec![0]);
+        s.m.optimise(FOLD | DEAD | INT_RANGE | IDIOMS);
+
+        let stores = calls(&s.m, b, "dx.op.storeOutput.f32");
+        assert_eq!(stores.len(), 2);
+        std::array::from_fn(|id| {
+            let args = s.m.call_args(stores[id], "dx.op.storeOutput.f32").unwrap();
+            assert_eq!(s.m.int_value(args[1]), Some(id as i64));
+            args[4]
+        })
+    }
+
+    #[test]
+    fn f16_round_trip_folds_only_for_non_strict_outputs() {
+        for fast in [false, true] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let inputs = ["position", "texcoord"].map(|name| {
+                let ptr = s.m.global(name, s.t.f32, 3);
+                s.m.load(b, ptr)
+            });
+            let halves =
+                inputs.map(|x| s.op(b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 130, &[x]));
+            let wide =
+                halves.map(|h| s.op(b, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[h]));
+            let stored = optimise_half_outputs(&mut s, fast, wide);
+            assert_eq!(stored, [wide[0], if fast { inputs[1] } else { wide[1] }]);
+            let kept = if fast { 1 } else { 2 };
+            assert_eq!(calls(&s.m, b, "dx.op.legacyF32ToF16"), &halves[..kept]);
+            assert_eq!(calls(&s.m, b, "dx.op.legacyF16ToF32"), &wide[..kept]);
+        }
+    }
+
+    #[test]
+    fn f16_round_trip_keeps_shared_strict_widenings() {
+        for form in 0..3 {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let ptr = s.m.global("value", s.t.f32, 3);
+            let x = s.m.load(b, ptr);
+            let half = s.op(b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 130, &[x]);
+            let mask = s.m.i32(0xffff);
+            let bits = match form {
+                0 => half,
+                1 => s.m.bin(b, Bin::And, half, mask),
+                _ => {
+                    let ptr = s.m.global("bits", s.t.i32, 3);
+                    let old = s.m.load(b, ptr);
+                    let low = s.m.bin(b, Bin::And, old, mask);
+                    let shift = s.m.i32(16);
+                    let high = s.m.bin(b, Bin::Shl, half, shift);
+                    let packed = s.m.bin(b, Bin::Or, high, low);
+                    s.m.bin(b, Bin::LShr, packed, shift)
+                }
+            };
+            let wide = s.op(b, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[bits]);
+            assert_eq!(optimise_half_outputs(&mut s, true, [wide; 2]), [wide; 2]);
+            assert_eq!(calls(&s.m, b, "dx.op.legacyF32ToF16"), [half]);
+            assert_eq!(calls(&s.m, b, "dx.op.legacyF16ToF32"), [wide]);
         }
     }
 

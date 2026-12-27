@@ -1343,6 +1343,9 @@ pub struct Hooks {
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
     pub audio_mix_unlock: Option<Load>,
+    /// Where the title marks every object of a pool when the player is moved far: through a
+    /// pointer in each, which one still being made does not have. The same flags by their index.
+    pub pool_marks: Option<Load>,
     pub first_person: Option<FirstPerson>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
@@ -2143,6 +2146,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         old: &[0x0F, 0x84, 0xAE, 0x05, 0, 0],
         new: &[0x0F, 0x84, 0x32, 0x05, 0, 0],
     }),
+    // The walk at +0x1580F60 marks each entry in use (its index in EBX). The maker at +0xE50F40
+    // sets "in use" first, has the entry's memory committed next, and stores the pointer at +0xC38
+    // last: always the flags' table plus the index. mov rcx, [rax+rcx+0xC38]; call +0x43B750
+    // becomes mov ecx, ebx; call +0xBFCA20 (the title's own way to set a flag by its index); nop.
+    pool_marks: Some(Load {
+        rva: 0x158_11F3,
+        old: &[0x48, 0x8B, 0x8C, 0x08, 0x38, 0x0C, 0, 0, 0xE8, 0x50, 0xA5, 0xEB, 0xFE],
+        new: &[0x89, 0xD9, 0xE8, 0x26, 0xB8, 0x67, 0xFF, 0x0F, 0x1F, 0x44, 0, 0, 0x90],
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2607,6 +2619,23 @@ mod tests {
         assert_eq!(target(p.old), 0x526_7CFB);
         assert_eq!(target(p.new), 0x526_7C7F);
         assert!(hooks(&"0".repeat(64)).and_then(|h| h.audio_mix_unlock).is_none());
+    }
+
+    #[test]
+    fn the_pool_marks_go_by_the_index_through_the_titles_own_function() {
+        let p = retail().pool_marks.expect("1.0.2.1 pool_marks entry");
+        assert_eq!(p.old.len(), p.new.len());
+        let call = |bytes: &[u8], at: usize| {
+            assert_eq!(bytes[at], 0xE8, "call rel32");
+            let disp = i32::from_le_bytes(bytes[at + 1..at + 5].try_into().unwrap());
+            (p.rva + at + 5).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!(p.old[..8], [0x48, 0x8B, 0x8C, 0x08, 0x38, 0x0C, 0, 0], "mov rcx, [rax+rcx+0xC38]");
+        assert_eq!(p.new[..2], [0x89, 0xD9], "mov ecx, ebx");
+        assert_eq!(call(p.old, 8), 0x43_B750);
+        assert_eq!(call(p.new, 2), 0xBF_CA20);
+        assert_eq!(p.new[7..], [0x0F, 0x1F, 0x44, 0, 0, 0x90], "nops to the next instruction");
+        assert!(hooks(&"0".repeat(64)).and_then(|h| h.pool_marks).is_none());
     }
 
     fn retail() -> &'static Hooks {

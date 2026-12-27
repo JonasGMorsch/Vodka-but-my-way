@@ -232,6 +232,25 @@ pub unsafe fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Has the title mark a pool's objects by their index when the player is moved far, and not
+/// through a pointer in each: one that another thread is still making has none yet, or no memory
+/// to read it from, and the title ended there (`write 0x0` at +0x43B750).
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` before the title runs.
+pub unsafe fn pool_marks(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.pool_marks) else {
+        tracing::debug!("hook: none for this build (pool marks)");
+        return;
+    };
+    // SAFETY: the caller supplies the idle image for this table. The loader checks the original
+    // bytes, two whole instructions with no branch into them, before it changes them.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: a pool's objects are marked by their index (title+{:#x})", p.rva),
+        Err(e) => tracing::warn!("hook: pool marks at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 #[repr(C)]
 struct FenceDesc {
     context: usize,

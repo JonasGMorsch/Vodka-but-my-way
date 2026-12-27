@@ -379,3 +379,9 @@ mod tests {
         assert!(enough, "{:?}", all.iter().map(|(card, _)| device_of(card).map(|d| Can::of(&d))).collect::<Vec<_>>());
     }
 }
+
+/// The card of that maker, for tests on a PC with more than one.
+#[cfg(test)]
+pub(super) fn test_card(vendor: u32) -> Option<IDXGIAdapter1> {
+    cards().ok()?.into_iter().find(|(_, desc)| desc.VendorId == vendor).map(|(card, _)| card)
+}
