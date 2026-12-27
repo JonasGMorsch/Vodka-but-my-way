@@ -33,6 +33,13 @@ pub(crate) const COPIES: u64 = 2;
 pub(crate) const CLEARS: u64 = 3;
 pub(crate) const ASIDE: u64 = 4;
 pub(crate) const STRUCTURES: u64 = 5;
+pub(crate) const INSTANCES: u64 = 6;
+pub(crate) const UNPACKING: u64 = 7;
+pub(crate) const SMALLER: u64 = 8;
+
+/// What the frame's structures were made of, for the file of single frames: built, their triangles, brought up to date, their triangles, instances, made smaller. (Counted
+/// where they are recorded: about two frames before their times are in the file.)
+pub(crate) static MADE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
@@ -83,6 +90,7 @@ impl Frames {
         for ((queue, kind), ticks) in &all {
             text += &format!(" {queue}{kind:x}={:.3}", ms(*ticks));
         }
+        text += &format!(" made={}", MADE.each_ref().map(|n| n.swap(0, Relaxed).to_string()).join(","));
         self.busy = [0; 2];
         let _ = self.file.write_all((text + "\n").as_bytes());
         // (A title that ends does not take its statics down.)

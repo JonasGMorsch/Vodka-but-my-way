@@ -140,7 +140,8 @@ impl Recorder {
             }
             let r = self.shared();
             let mut list = self.list();
-            self.mark(clock::STRUCTURES, || "structures for rays".into());
+            self.mark(clock::SMALLER, || "structures for rays, made smaller".into());
+            clock::MADE[5].fetch_add(1, Relaxed);
             self.tracker.memory();
             self.tracker.emit(&list);
             let mut words = Vec::new();
@@ -527,11 +528,14 @@ impl Recorder {
         if top {
             c.of_instances.fetch_add(1, Relaxed);
             c.instances.fetch_add(job.of.count.into(), Relaxed);
+            clock::MADE[4].fetch_add(job.of.count.into(), Relaxed);
         } else {
             if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
             c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
             c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
             c.triangles.fetch_add(triangles.into(), Relaxed);
+            clock::MADE[2 * usize::from(again)].fetch_add(1, Relaxed);
+            clock::MADE[2 * usize::from(again) + 1].fetch_add(triangles.into(), Relaxed);
         }
         Ok(())
     }
@@ -602,7 +606,8 @@ impl Recorder {
         }
         let r = self.shared();
         let list = self.list();
-        self.mark(clock::STRUCTURES, || "structures for rays".into());
+        let kind = if batch.builds.iter().any(|b| b.of.kind == TOP) { (clock::INSTANCES, "structures for rays, of instances") } else { (clock::STRUCTURES, "structures for rays") };
+        self.mark(clock::UNPACKING, || "structures for rays, unpacking".into());
         self.tracker.memory();
         self.tracker.emit(&list);
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
@@ -633,6 +638,7 @@ impl Recorder {
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
+            self.mark(kind.0, || kind.1.into());
             for b in &batch.builds {
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.flags, if b.again { " again" } else { "" }));
                 let flags = if b.again { r.rays.again(b.flags) } else { b.flags };
