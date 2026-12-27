@@ -74,6 +74,8 @@ pub(crate) struct Mapper {
     waits: AtomicU64,
     /// Where the processor cannot write the card's memory in place: what copies there what it wrote.
     pub(super) twins: Option<Twins>,
+    /// What places without memory show ([`ground`]).
+    ground: Option<ID3D12Heap>,
 }
 
 // SAFETY: D3D12 queues and fences are free-threaded.
@@ -239,6 +241,49 @@ fn with_mapping(
     }
 }
 
+/// The memory of all places that have none, on AMD's cards (`LARP_PC_GROUND`: 1 on all, 0 on none). Direct3D says that a program reads noughts there. An
+/// RX 6800 (driver 32.0.21045) never comes back from one such read, by a view or by an address, and the card is lost (0x887A0006; measured in
+/// `unmapped_side.rs`). What is written there is not lost but seen in all these places: nobody is to rely on either.
+fn ground(device: &ID3D12Device) -> Result<Option<ID3D12Heap>, String> {
+    let wanted = match std::env::var("LARP_PC_GROUND").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => super::rays::maker(device) == super::rays::AMD,
+    };
+    if !wanted {
+        return Ok(None);
+    }
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: u64::from(GROUND) * 65536,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        ..Default::default()
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: a plain creation. (Its memory is all noughts: nothing says that it need not be.)
+    unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(err("the ground"))?;
+    tracing::info!("PC renderer: places without memory show {} MiB of noughts (LARP_PC_GROUND)", GROUND / 16);
+    Ok(heap)
+}
+
+/// Tiles of the ground. (To lay it out in a window of 4 GiB takes the card's memory manager 5.4 s with one tile for all, 2.7 s with 2 MiB and 0.28 s with 64.)
+const GROUND: u32 = 1024;
+
+/// Rows without memory as rows of the ground: each tile shows the one of its own place there, so that long rows stay in few pieces.
+fn on_ground(rows: &[Row]) -> Vec<Row> {
+    let mut all = Vec::new();
+    for r in rows {
+        let (mut to, end) = (r.to, r.to + r.tiles);
+        while to < end {
+            let from = to % GROUND;
+            let tiles = (GROUND - from).min(end - to);
+            all.push(Row { to, from, tiles });
+            to += tiles;
+        }
+    }
+    all
+}
+
 impl Mapper {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Mapper>, String> {
         // SAFETY: plain creations.
@@ -258,10 +303,18 @@ impl Mapper {
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             twins: (!super::space::in_place(device)).then(|| Twins::new(device)).transpose()?,
+            ground: ground(device)?,
         });
         #[cfg(test)]
         tests::ALL.lock().unwrap_or_else(|e| e.into_inner()).push((Interface::as_raw(device) as usize, Arc::downgrade(&made)));
         Ok(made)
+    }
+
+    /// A new reserved buffer, whose first memory may come later: what of it has none is [`Mapper::ground`], where the card needs that.
+    pub(super) fn begins(&self, buffer: &ID3D12Resource, bytes: u64) {
+        if self.ground.is_some() {
+            self.map(buffer, None, &[Row { to: 0, from: 0, tiles: (bytes / 65536) as u32 }]);
+        }
     }
 
     fn pending(&self) -> MutexGuard<'_, Pending> {
@@ -313,6 +366,9 @@ impl Mapper {
     }
 
     fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
+        if let (None, Some(ground)) = (heap, &self.ground) {
+            return self.call(buffer, Some(ground), &on_ground(rows));
+        }
         with_mapping(rows, heap.is_some(), |starts, sizes, from, tiles| {
             let nothing = D3D12_TILE_RANGE_FLAG_NULL;
             let flags = from.is_none().then_some(&raw const nothing);
@@ -411,6 +467,15 @@ pub(super) mod tests {
         for m in all.iter().filter(|(d, _)| *d == device.as_raw() as usize).filter_map(|(_, m)| m.upgrade()) {
             m.before(queue).expect("a wait");
         }
+    }
+
+    #[test]
+    fn places_without_memory_lie_on_the_ground_in_long_pieces() {
+        let row = |to, from, tiles| Row { to, from, tiles };
+        assert_eq!(on_ground(&[row(5, 0, 2), row(1020, 9, 10)]), [row(5, 5, 2), row(1020, 1020, 4), row(1024, 0, 6)]);
+        let whole = on_ground(&[row(0, 0, 65536)]);
+        assert!(whole.len() == 64 && whole.iter().all(|r| r.from == 0 && r.tiles == GROUND) && whole[63].to == 63 * 1024);
+        assert!(on_ground(&[]).is_empty());
     }
 
     #[test]

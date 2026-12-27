@@ -1021,6 +1021,8 @@ impl Space {
         let _ = unsafe { resource.SetName(&HSTRING::from(format!("window {:#x} -{earlier}", at * STEP))) };
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
+        self.mapper.begins(&resource, 2 * STEP);
+        tracing::info!("PC renderer: window {:#x} -{earlier} of the title's addresses", at * STEP);
         Ok(cell.get_or_init(|| Window { resource, va }))
     }
 
@@ -2917,9 +2919,8 @@ mod tests {
         gpu.run(|_| {});
         frames(1);
         assert_eq!(there(), (1, 2), "two of the fourteen empty ones went");
-        for from in [b + GRANULE, before + GRANULE] {
-            assert_eq!(seen(from, 64), vec![0; 64], "nothing is behind {from:#x}");
-        }
+        // (What was behind the seam lies in one heap with the third, which stays.)
+        assert_eq!(seen(b + GRANULE, 64), vec![0; 64], "nothing is behind its first heap's place");
         assert_eq!(gpu.read_buffer(twelve, at, 24), vec![0; 24]);
         assert!(seen(short, 64) == of_c[..64] && seen(c, 100) == of_c, "what leads elsewhere by now stays");
         // Used again, they have memory again, and a new heap has the number of one that went.
