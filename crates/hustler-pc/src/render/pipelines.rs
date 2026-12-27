@@ -829,17 +829,20 @@ impl Shared {
             return None;
         }
         let file = self.runs.get()?;
-        let (code, mut rows) = file.get(first.hash, &first.bindings, usual.stages.first()?)?;
+        // (Some hand on more than fits, and have a form of the pack's for each kind of pixel program: that has a form for this, under its own key.)
+        let (form, _, taken) = recipe.programs.fitting(&self.pack).ok()?;
+        let (code, mut rows) = file.get(form, &first.bindings, usual.stages.first()?)?;
         if let Pixel::None | Pixel::Of(_) = &recipe.programs.pixel {
             rows.seen = file.seen(if let Pixel::Of(p) = &recipe.programs.pixel { Some(p.hash) } else { None });
         }
-        let mine = Arc::new(Bindings::of_a_run(first.bindings.system));
+        let mine = Arc::new(Bindings::of_a_run(first.bindings.system, first.bindings.static_samplers.clone()));
         let mut stages = vec![(Stage::Mesh, &*mine)];
         let pixel = match &recipe.programs.pixel {
             Pixel::None => Pixel::None,
             Pixel::Of(p) => {
                 stages.push((p.stage, &p.bindings));
-                Pixel::Of(Shader { stage: p.stage, hash: p.hash, code: p.code.clone(), bindings: p.bindings.clone() })
+                let code = if let Some(Taken::Of(code)) = taken { code } else { p.code.clone() };
+                Pixel::Of(Shader { stage: p.stage, hash: p.hash, code, bindings: p.bindings.clone() })
             }
             Pixel::MaskAlone => {
                 stages.push((Stage::Quad, &QUAD_MASK_BINDINGS));
@@ -1063,15 +1066,20 @@ impl Programs {
 
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
     fn code(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
+        self.fitting(pack).map(|(_, first, pixel)| (first, pixel))
+    }
+
+    /// The same, with the hash of the first one's form ([`super::joined`]).
+    fn fitting(&self, pack: &Pack) -> Result<(u64, Code, Option<Taken>), String> {
         let first = &self.first;
         let mesh = first.stage == Stage::Mesh;
         let pixel = match &self.pixel {
-            Pixel::None => return Ok((first.code.clone(), None)),
+            Pixel::None => return Ok((first.hash, first.code.clone(), None)),
             Pixel::Of(p) => Taken::Of(p.code.clone()),
             Pixel::MaskAlone => Taken::MaskAlone,
         };
         let Some(why) = values::misfit(&values::handed_on(&first.code)?, &values::taken(&pixel)?, mesh) else {
-            return Ok((first.code.clone(), Some(pixel)));
+            return Ok((first.hash, first.code.clone(), Some(pixel)));
         };
         // A mesh program that hands on too much for its usual form: the one joined with this pixel program.
         let mut forms = joined::forms(first.hash).filter(|_| mesh).peekable();
@@ -1082,15 +1090,15 @@ impl Programs {
         let pixel = pack.joined(p.hash, p.stage).unwrap_or_else(|| p.code.clone());
         let taken = values::taken(&pixel)?;
         // (One joined with another may fit it too, and hands on values nobody takes: its own has the fewest.)
-        let mut own: Option<(usize, Code)> = None;
+        let mut own: Option<(usize, u64, Code)> = None;
         for form in forms {
             let Some(code) = pack.joined(form, Stage::Mesh) else { continue };
             let handed = values::handed_on(&code)?;
             if values::misfit(&handed, &taken, true).is_none() && own.as_ref().is_none_or(|o| handed.len() < o.0) {
-                own = Some((handed.len(), code));
+                own = Some((handed.len(), form, code));
             }
         }
-        own.map(|(_, code)| (code, Some(Taken::Of(pixel)))).ok_or_else(|| format!("no joined form of the mesh program fits; its usual form: {why}"))
+        own.map(|(_, form, code)| (form, code, Some(Taken::Of(pixel)))).ok_or_else(|| format!("no joined form of the mesh program fits; its usual form: {why}"))
     }
 }
 
