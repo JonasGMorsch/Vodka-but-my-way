@@ -460,3 +460,122 @@ fn what_rays_go_through_stays_with_all_its_parts() {
     r.built(top, is, 4, true);
     assert_eq!(r.traced(top), Ok(()));
 }
+
+/// What the card takes to build structures of triangles, by the flags they are built with and by how the same triangles are divided. (Run it alone:
+/// `--ignored --nocapture`.)
+#[test]
+#[ignore = "a measurement"]
+fn what_a_build_costs() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some((gpu, _r)) = rays() else { return };
+    let own: ID3D12Device5 = gpu.device.cast().unwrap();
+    // SAFETY: objects of the test's, which outlive what the card does with them.
+    unsafe {
+        let queue: ID3D12CommandQueue =
+            gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap).unwrap();
+        let (heap, answers) = (heap.unwrap(), committed(&gpu.device, D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE));
+        let rate = queue.GetTimestampFrequency().unwrap() as f64;
+        let mut seed = 5u64;
+        let mut shake = || (chance(&mut seed) % 1000) as f32 / 1000.0;
+        for (parts, side) in [(1u32, 256u32), (16, 64), (128, 22), (512, 11)] {
+            // A sheet with hills for each part, two triangles a square.
+            let mut corners: Vec<u8> = Vec::new();
+            for _ in 0..parts {
+                for i in 0..(side + 1) * (side + 1) {
+                    let at = [(i % (side + 1)) as f32 + 0.4 * shake(), 6.0 * shake(), (i / (side + 1)) as f32 + 0.4 * shake()];
+                    corners.extend(at.iter().flat_map(|f| f.to_le_bytes()));
+                }
+            }
+            let numbers: Vec<u8> = (0..side * side)
+                .flat_map(|q| {
+                    let a = q / side * (side + 1) + q % side;
+                    [a, a + 1, a + side + 1, a + 1, a + side + 2, a + side + 1]
+                })
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let (c, n) = [&corners, &numbers].map(|b| committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, b.len() as u64, D3D12_RESOURCE_FLAG_NONE)).into();
+            gpu.write_buffer(&c, 0, &corners);
+            gpu.write_buffer(&n, 0, &numbers);
+            let of = |part: u32| {
+                let stride = 12 * u64::from((side + 1) * (side + 1));
+                let g = triangles([NUMBERS_32, FLOATS_3], [6 * side * side, (side + 1) * (side + 1)], 0x10, 0x20, 12);
+                [g.for_card([0, n.GetGPUVirtualAddress(), c.GetGPUVirtualAddress() + stride * u64::from(part)])]
+            };
+            for (name, flags) in [
+                ("none", 0),
+                ("compaction", ALLOW_COMPACTION),
+                ("fast build", FAST_BUILD),
+                ("fast build, compaction", FAST_BUILD | ALLOW_COMPACTION),
+                ("fast trace", FAST_TRACE),
+                ("fast trace, compaction", FAST_TRACE | ALLOW_COMPACTION),
+                ("update", ALLOW_UPDATE),
+                ("update, fast build", ALLOW_UPDATE | FAST_BUILD),
+            ] {
+                let sizes = ask(&own, &inputs(BOTTOM, flags, 1, 0, &of(0)));
+                let (to, notes) = (committed_structures(&gpu.device, sizes[0] * u64::from(parts)), own_buffer(&gpu.device, sizes[1] * u64::from(parts)).unwrap());
+                let mut took: Vec<f64> = (0..9)
+                    .map(|_| {
+                        let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+                        let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).unwrap();
+                        barrier(&list);
+                        list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        for part in 0..parts {
+                            let g = of(part);
+                            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                                DestAccelerationStructureData: to.GetGPUVirtualAddress() + sizes[0] * u64::from(part),
+                                Inputs: inputs(BOTTOM, flags, 1, 0, &g),
+                                SourceAccelerationStructureData: 0,
+                                ScratchAccelerationStructureData: notes.GetGPUVirtualAddress() + sizes[1] * u64::from(part),
+                            };
+                            list.BuildRaytracingAccelerationStructure(&desc, None);
+                        }
+                        barrier(&list);
+                        list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &answers, 0);
+                        list.Close().unwrap();
+                        gpu.execute_on(&queue, &list);
+                        let mut p = std::ptr::null_mut();
+                        answers.Map(0, None, Some(&mut p)).unwrap();
+                        let t = p.cast::<[u64; 2]>().read();
+                        answers.Unmap(0, None);
+                        (t[1] - t[0]) as f64 / rate * 1e3
+                    })
+                    .collect();
+                took.sort_by(f64::total_cmp);
+                let thousands = f64::from(parts * 2 * side * side) / 1e3;
+                println!(
+                    "{parts:4} x {:6} triangles, {name:24} {:7.3} ms, {:6.2} us a thousand, {:5.1} bytes a triangle",
+                    2 * side * side,
+                    took[4],
+                    took[4] * 1e3 / thousands,
+                    (sizes[0] * u64::from(parts)) as f64 / thousands / 1e3
+                );
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Memory structures lie in.
+fn committed_structures(device: &ID3D12Device, bytes: u64) -> ID3D12Resource {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain descriptions.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, None, &mut made) }.unwrap();
+    made.unwrap()
+}
