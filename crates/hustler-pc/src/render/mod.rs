@@ -70,6 +70,11 @@ mod objects;
 mod on256;
 mod own;
 mod pace;
+// The older renderer's, so that both show their pictures alike.
+#[path = "../../../larp-gpu/src/frame/framepace.rs"]
+#[allow(dead_code)]
+mod framepace;
+mod twins;
 mod parts;
 pub mod pictures;
 mod present;

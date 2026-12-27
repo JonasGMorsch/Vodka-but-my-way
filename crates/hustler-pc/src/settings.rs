@@ -16,6 +16,8 @@ pub struct Wishes {
     pub by_intel: bool,
     /// The most frames a second.
     pub most: Option<u32>,
+    /// Pictures in even steps where the engine cannot keep its rate.
+    pub evenly: bool,
     pub whole_screen: bool,
 }
 
@@ -46,6 +48,7 @@ fn look() {
     }
     tracing::info!(?now, "direct: what the player wants of the picture");
     crate::render::frames::limit(now.most);
+    crate::render::frames::evenly(now.evenly);
     crate::render::sharpen(now.sharpening);
     crate::render::between::by_intel(now.by_intel);
     crate::render::between::want(now.between);

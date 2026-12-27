@@ -780,6 +780,11 @@ impl Rays {
         taken.values().filter(lately).filter_map(|t| t.top).min().unwrap_or(u64::MAX)
     }
 
+    /// Where a view of the structure at `address` leads: there if one is built, else to one with nothing in it.
+    pub(super) fn shown(&self, address: u64) -> u64 {
+        if self.at(address).is_some_and(|(_, built)| built.is_some()) { address } else { self.nothing }
+    }
+
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `top`: it is one of instances, of which there may be
     /// some more next time.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`]; and what the card has to write behind the build.

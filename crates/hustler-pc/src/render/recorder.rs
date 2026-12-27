@@ -2398,7 +2398,7 @@ impl Recorder {
             self.tally.views_again += 1;
             if keeps() == 2 {
                 // SAFETY: as above.
-                let now = unsafe { r.views.raw_bytes(record) }.map(|(address, len)| {
+                let now = unsafe { r.views.raw_bytes_at(record) }.map(|(address, len)| {
                     let address = r.space.title_address(address);
                     (if address % 16 == 0 { r.space.short(address, len).map_or(0, short_word) } else { 0 }, r.space.va(address))
                 });
@@ -2411,7 +2411,7 @@ impl Recorder {
         let bytes = match constants {
             Some((address, size)) => Some((address, u64::from(size))),
             // SAFETY: as above.
-            None => unsafe { r.views.raw_bytes(record) },
+            None => unsafe { r.views.raw_bytes_at(record) },
         };
         match bytes {
             Some((address, len)) => {
@@ -2498,7 +2498,7 @@ impl Recorder {
                 return 65536;
             }
             let says = Views::constants_at(record).map(|(_, size)| u64::from(size));
-            says.or_else(|| self.r.views.raw_bytes(record).map(|(_, bytes)| bytes)).map_or(65536, |bytes| bytes.min(65536) as u32)
+            says.or_else(|| self.r.views.raw_bytes_at(record).map(|(_, bytes)| bytes)).map_or(65536, |bytes| bytes.min(65536) as u32)
         }
     }
 

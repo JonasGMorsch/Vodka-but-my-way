@@ -52,6 +52,18 @@ pub(crate) enum Says {
     Placed { unordered: bool, resource: [u32; 14], desc: [u32; 16] },
 }
 
+impl Says {
+    /// The address of the structure for rays that the view shows, if it shows one.
+    pub(crate) fn structure(&self) -> Option<u64> {
+        let words = match self {
+            Says::Shader { desc: Some(d), .. } => &d[..],
+            Says::Placed { unordered: false, desc, .. } => &desc[..],
+            _ => return None,
+        };
+        (words[1] == STRUCTURE).then(|| u64::from(words[4]) | u64::from(words[5]) << 32)
+    }
+}
+
 /// Descriptions that a record has no room for, by the numbers records name them with.
 pub(crate) struct Numbers<K> {
     numbers: RwLock<HashMap<K, u16>>,
@@ -373,6 +385,11 @@ mod tests {
             let w = placed(&shapes, unordered, &resource, &desc, 5).unwrap_or_else(|| panic!("no room for {d:?}"));
             assert_eq!(read(&shapes, &w), Some(Says::Placed { unordered, resource, desc }));
             assert_eq!(super::origin(&w), Some(5));
+            // Of a structure for rays both ways of reading a record know the address, and of nothing else.
+            for w in [w, of_object(unordered, object, Some(&d), 5).expect("room")] {
+                let at = (d[1] == STRUCTURE).then_some(0x7f_1234_5600);
+                assert_eq!((structure_of(&w), read(&shapes, &w).expect("ours").structure()), (at, at), "{d:?}");
+            }
         }
         // A texture under the name the loader gave it.
         let resource = [3, 0, 0, 0, 640, 0, 480, 6 | 11 << 16, 71, 1, 0, 0x11b, 4, 0];
