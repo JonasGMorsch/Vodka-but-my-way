@@ -36,6 +36,8 @@ use crate::panels::Pane;
 use crate::system::{self, window};
 use crate::title::get;
 
+#[path = "screen_layer.rs"]
+mod layer;
 #[path = "screen_paced.rs"]
 mod paced;
 #[path = "screen_steps.rs"]
@@ -189,8 +191,10 @@ impl Screen {
             format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
         });
         let generated = if s.generated > 0 { format!(", {} generated between them", s.generated) } else { String::new() };
+        let layer = s.evenly.as_ref().and_then(|e| e.layer.as_ref());
+        let layer = layer.map_or(String::new(), |l| format!(", {} laid behind the engine's queue ({} not, with a texture of the frame before)", l.made, l.left));
         format!(
-            "screen: {} frames shown{generated}, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}",
+            "screen: {} frames shown{generated}{layer}, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}",
             s.shown,
             s.covered,
             s.microseconds as f64 / 1000.0,
@@ -222,6 +226,9 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
 impl State {
     /// Until the card is through with every list of ours.
     fn settle(&mut self) -> Result<(), String> {
+        if let Some(layer) = self.evenly.as_mut().and_then(|e| e.layer.as_mut()) {
+            layer.settle()?;
+        }
         settle(&mut self.air, &self.queue, self.evenly.as_mut().and_then(|e| e.beside.as_mut()))
     }
 
@@ -365,6 +372,9 @@ impl State {
     ) -> Result<(), String> {
         let e = self.evenly.as_mut().ok_or("there is no window")?;
         if (e.size, e.format) != (size, format) {
+            if let Some(layer) = &mut e.layer {
+                layer.settle()?;
+            }
             settle(&mut self.air, &self.queue, e.beside.as_mut())?;
             e.change(size, format)?;
         }
@@ -388,6 +398,8 @@ impl State {
         let panes = (self.over)(size);
         // SAFETY: an open list of ours; the pictures and the panels' sheets are kept until it has run, what is ours goes only behind that.
         let shot = self.shots.wants(frame);
+        // (Two of the engine's textures that are read behind its queue's list: see there.)
+        let layered = e.layer.as_mut().is_some_and(|l| l.may(&picture, over.as_ref().map(|(t, ..)| t))) && !shot;
         // (What a shot is read back from is made in one list.)
         let apart = e.beside.is_some() && !shot;
         let (mut both, later, read) = unsafe {
@@ -416,6 +428,9 @@ impl State {
             }
             // (The generated one is drawn behind its generation then.)
             for (i, Drawn { texture: target, view, .. }) in set.iter().enumerate().skip(usize::from(later.is_some())) {
+                if layered {
+                    break;
+                }
                 let bare = i == 0 && intels;
                 let under = match &e.made {
                     _ if i == 1 || bare && inputs.is_some() => &picture.resource,
@@ -454,16 +469,35 @@ impl State {
             let copy = unsafe { made.interface(&self.device, &list, &t.resource) };
             kept = Some((copy?, *f, *bright));
         }
-        flight.pictures.push(picture);
+        flight.pictures.push(picture.clone());
         self.covered += u64::from(over.is_some());
-        flight.pictures.extend(over.map(|(t, ..)| t));
+        flight.pictures.extend(over.as_ref().map(|(t, ..)| t.clone()));
         flight.inputs = inputs.clone();
+        if let Some(layer) = &e.layer {
+            // (The engine may draw into the textures of the last frame from here on.)
+            layer.air.before(&self.queue)?;
+        }
         if let Some(beside) = &e.beside {
             // (The textures of the last picture between are written again. As a rule it is long made.)
             beside.over.before(&self.queue)?;
         }
         self.air.fly(n, &self.queue)?;
         let mut made = self.air.n;
+        if let Some(layer) = &mut e.layer {
+            let mut laid = Vec::new();
+            // SAFETY: a plain query.
+            let done = unsafe { self.air.fence.GetCompletedValue() };
+            for pane in panes.iter().filter(|_| layered) {
+                match Sheet::of(&mut self.sheets, &self.device, pane, done) {
+                    Ok(at) => laid.push((pane.clone(), at)),
+                    Err(why) => note(&mut self.whys, format!("a panel: {why}")),
+                }
+            }
+            let wants = layered.then(|| layer::Wants { under: (&picture, format), over: over.as_ref().map(|(t, f, _)| (t, *f)), filtered: (self.filtered)(), panes: &laid });
+            layer.make(&self.device, &self.air, &set, size, format, wants.as_ref())?;
+            // (The thread that shows waits for this one's fence.)
+            made = layer.air.n;
+        }
         if let Some(beside) = &mut e.beside {
             if let (Some(frame), Some(ours)) = (later, &mut e.made)
                 && let Err(why) = beside.generate(&self.device, &self.air, ours, size, &inputs, !both, frame)
@@ -504,7 +538,7 @@ impl State {
             made = beside.over.n;
         }
         // (A sheet the other queue reads is free once the engine's has waited for that: with its next list.)
-        let until = self.air.n + u64::from(e.beside.is_some());
+        let until = self.air.n + u64::from(e.beside.is_some() || e.layer.is_some());
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = until);
         if let Some((_, footprint)) = read.first() {
             self.air.settle(&self.queue)?;
@@ -609,6 +643,8 @@ struct Evenly {
     paced: paced::Paced,
     /// None: AMD's pictures are made on the engine's queue.
     beside: Option<Beside>,
+    /// What Intel's library is given is made behind the engine's queue.
+    layer: Option<layer::Layer>,
     /// Intel's library makes them, for frames of this kind ([`xess::kind`]).
     kind: Option<u32>,
     window: usize,
@@ -680,7 +716,9 @@ unsafe impl Sync for Drawn {}
 
 impl Drawn {
     fn new(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<Drawn, String> {
-        let texture = texture_of_ours(device, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?;
+        // (Written by a program too, if one lays the interface over it.)
+        let written = if layer::wanted_ever() && layer::Layer::writes(device, format) { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
+        let texture = texture_of_ours(device, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | written)?;
         let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() };
         // SAFETY: plain creations, one view in a heap for one.
         unsafe {
@@ -705,9 +743,13 @@ impl Evenly {
         beside: bool,
     ) -> Result<Evenly, String> {
         let beside = beside.then(|| Beside::new(device)).transpose()?;
-        let made = beside.as_ref().map_or(made, |b| b.over.fence.clone());
+        let layer = (kind.is_some() && layer::wanted_ever() && layer::Layer::writes(device, format)).then(|| layer::Layer::new(device)).transpose()?;
+        if layer.is_some() {
+            tracing::info!("frame generation: the interface can be laid over the picture beside the engine's next frame (LARP_FG_LAYER)");
+        }
+        let made = layer.as_ref().map(|l| l.air.fence.clone()).or(beside.as_ref().map(|b| b.over.fence.clone())).unwrap_or(made);
         let paced = paced::Paced::new(device, made, window, size, format, kind)?;
-        Ok(Evenly { paced, beside, kind, window, size, format, beat: Default::default(), waited: Default::default(), sets: Vec::new(), made: None, fresh: true })
+        Ok(Evenly { paced, beside, layer, kind, window, size, format, beat: Default::default(), waited: Default::default(), sets: Vec::new(), made: None, fresh: true })
     }
 
     /// (The card is through with every present.)
@@ -847,6 +889,8 @@ pub(super) enum Use {
     Target,
     CopiedFrom,
     CopiedInto,
+    /// By a program of ours, which may read it too.
+    Written,
     /// By anybody who reads it, as all textures between two lists (`layouts.rs`).
     Home,
 }
@@ -858,6 +902,7 @@ impl Use {
             Use::Target => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
             Use::CopiedFrom => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
             Use::CopiedInto => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST),
+            Use::Written => (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
             Use::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON),
         }
     }

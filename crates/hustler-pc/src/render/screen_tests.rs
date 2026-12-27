@@ -577,3 +577,90 @@ fn a_picture_made_beside_the_engines_frame_is_the_same() {
     assert!(off <= Some(2), "they differ by {off:?}");
     assert_eq!(gpu.complaints(), [""; 0]);
 }
+
+/// What Intel's library is given, laid by a program on a queue for compute, is what the engine's queue would have drawn.
+#[test]
+fn pictures_laid_behind_the_engines_queue_are_those_it_would_draw() {
+    let Some(gpu) = Gpu::get() else { return };
+    let (device, size) = (&gpu.device, [100u32, 52]);
+    for (format, title) in [(DXGI_FORMAT_R8G8B8A8_UNORM, 28u32), (DXGI_FORMAT_R10G10B10A2_UNORM, 24)] {
+        if !layer::Layer::writes(device, format) {
+            continue;
+        }
+        let all = Textures::new(device).unwrap();
+        let picture = texture(&gpu, &all, 0x1000, size, title, |x, y| (x * 0x9e37 + y * 0x01f1_2345) ^ (y << 20 | x << 9));
+        // The interface: half as large, its colours multiplied by how much they cover.
+        let over = texture(&gpu, &all, 0x2000, [50, 26], 28, |x, y| if (x + y) % 5 == 0 { 0 } else { 0x8040_2010 + (x & 15) + ((y & 15) << 8) });
+        let panes = [Arc::new(panel([3, 1], [41, 19], 3)), Arc::new(panel([80, 40], [32, 32], 9))]; // (The second goes past the edge.)
+        let (mut sheets, mut pass) = (Vec::new(), Pass::new(device).unwrap());
+        let laid_at: Vec<_> = panes.iter().map(|p| (p.clone(), Sheet::of(&mut sheets, device, p, 0).unwrap())).collect();
+        for filtered in [false, true] {
+            // SAFETY: descriptions of plain textures.
+            let drawn = || {
+                let texture = texture_of_ours(device, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).unwrap();
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() };
+                // SAFETY: plain creations, one view in a heap for one.
+                unsafe {
+                    let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).unwrap();
+                    let view = heap.GetCPUDescriptorHandleForHeapStart();
+                    device.CreateRenderTargetView(&texture, None, view);
+                    Drawn { texture, view, _heap: heap }
+                }
+            };
+            let (theirs, ours) = ([drawn(), drawn()], [drawn(), drawn()]);
+            gpu.run(|list| {
+                for (i, to) in theirs.iter().enumerate() {
+                    let part = |t: &'_ Arc<Tex>, format| (t.resource.clone(), format);
+                    let (under, upper) = (part(&picture, format), part(&over, DXGI_FORMAT_R8G8B8A8_UNORM));
+                    let laid = Laid {
+                        under: Part { texture: &under.0, format: under.1, bright: false },
+                        over: (i == 1).then_some(Part { texture: &upper.0, format: upper.1, bright: false }),
+                        white: 0.0,
+                        filtered,
+                    };
+                    // SAFETY: an open list; everything outlives it.
+                    unsafe {
+                        barrier(list, &to.texture, Use::Home, Use::Target);
+                        pass.draw(device, list, i as u32, to.view, size, format, &laid).unwrap();
+                        for (pane, at) in laid_at.iter().filter(|_| i == 1) {
+                            pass.lay(device, list, format, pane, *at, 0.0).unwrap();
+                        }
+                        barrier(list, &to.texture, Use::Target, Use::Home);
+                    }
+                }
+            });
+            let mut layer = layer::Layer::new(device).unwrap();
+            let engines = Air::new(device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let wants = layer::Wants { under: (&picture, format), over: Some((&over, DXGI_FORMAT_R8G8B8A8_UNORM)), filtered, panes: &laid_at };
+            layer.make(device, &engines, &ours, size, format, Some(&wants)).unwrap();
+            layer.air.wait(layer.air.n).unwrap();
+            let read = |of: &ID3D12Resource| {
+                let mut got = None;
+                gpu.run(|list| {
+                    // SAFETY: an open list, a texture that outlives it.
+                    unsafe {
+                        barrier(list, of, Use::Home, Use::CopiedFrom);
+                        got = Some(read_back(device, list, of).unwrap());
+                        barrier(list, of, Use::CopiedFrom, Use::Home);
+                    }
+                });
+                let (bytes, footprint) = got.unwrap();
+                let bytes = mapped(&bytes).unwrap();
+                let texel = |x: u32, y: u32| u32::from_le_bytes(*bytes[(y * footprint.RowPitch + 4 * x) as usize..].first_chunk().unwrap());
+                (0..size[1]).flat_map(|y| (0..size[0]).map(move |x| (x, y))).map(|(x, y)| texel(x, y)).collect::<Vec<_>>()
+            };
+            for (i, what) in ["without the interface", "with it"].into_iter().enumerate() {
+                let (a, b) = (read(&theirs[i].texture), read(&ours[i].texture));
+                assert!(a.iter().any(|&t| t != a[0]), "there is something in it");
+                let split = |c: u32| if title == 28 { eight(c) } else { ten(c) };
+                // (The blending of the card's rounds by its own rule, and the panels are blended by a program here.)
+                let by = i32::from(i == 1 || filtered);
+                let wrong = a.iter().zip(&b).filter(|(a, b)| !near(split(**a), split(**b), by)).count();
+                let first = a.iter().zip(&b).position(|(a, b)| !near(split(*a), split(*b), by)).map(|n| (n as u32 % size[0], n as u32 / size[0], a[n], b[n]));
+                assert_eq!(wrong, 0, "{format:?} {what}, filtered {filtered}: {first:x?}");
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
