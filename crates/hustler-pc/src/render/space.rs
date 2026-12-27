@@ -101,8 +101,8 @@ fn low() -> usize {
 /// How long the worker leaves Windows alone after it has laid a piece of the pool ([`Space::lay_ahead`]): 32 MiB keep Windows busy for 8 ms, and
 /// mappings that lists wait for come behind that. `LARP_PC_POOL_PACE_MS=<n>`: another time.
 fn pace() -> Duration {
-    static SET: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_POOL_PACE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100));
-    Duration::from_millis(*SET)
+    static SET: super::live::Live = super::live::Live::new("LARP_PC_POOL_PACE_MS");
+    Duration::from_millis(SET.get().unwrap_or(100))
 }
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = if cfg!(test) { 12 } else { 2 };

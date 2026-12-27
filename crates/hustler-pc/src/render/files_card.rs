@@ -96,12 +96,12 @@ const BEHIND: u64 = 24;
 /// More than any frame gets: nothing is held.
 const MANY: u64 = 4096 << 20;
 fn finer_a_frame() -> u64 {
-    static SET: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| match std::env::var("LARP_PC_FINER_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+    static SET: super::live::Live = super::live::Live::new("LARP_PC_FINER_MIB");
+    match SET.get() {
         Some(0) => u64::MAX / 4,
         Some(n) => n.min(4096) << 20,
         None => FINER_A_FRAME,
-    });
-    *SET
+    }
 }
 /// When no frame begins for so long, as while the game loads, the next is taken to have begun.
 const FRAME_MOST: Duration = Duration::from_millis(250);

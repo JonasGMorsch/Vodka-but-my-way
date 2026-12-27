@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::decode::Part;
 use super::fast::Map;
+use super::live::Live;
 use super::textures::Tex;
 
 /// A layout a texture of ours can have.
@@ -55,10 +56,8 @@ pub(crate) fn home() -> D3D12_BARRIER_LAYOUT {
 /// pass read a target it had packed before all of it was there (12/26/2026; one channel of 16 bits, 480x270, blurred to and fro by four draws in turn): whole
 /// blocks of 8x8 texels came out as anything, and black and white patches stood in the picture at 3840x2160. `LARP_PC_HOME_READS=0`: as it was.
 fn reads() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        !std::env::var("LARP_PC_HOME_READS").is_ok_and(|v| v.trim() == "0") && home() == D3D12_BARRIER_LAYOUT_GENERIC_READ
-    });
-    *ON
+    static SET: Live = Live::new("LARP_PC_HOME_READS");
+    SET.get() != Some(0) && home() == D3D12_BARRIER_LAYOUT_GENERIC_READ
 }
 
 impl Layout {
@@ -314,10 +313,8 @@ impl Wait {
 
     /// `LARP_PC_WAIT_PROGRAMS=0`: everything for everything each time, as before.
     fn of_the_engine() -> Wait {
-        static KIND: std::sync::LazyLock<Wait> = std::sync::LazyLock::new(|| {
-            if std::env::var("LARP_PC_WAIT_PROGRAMS").is_ok_and(|v| v.trim() == "0") { Wait::Everything } else { Wait::Programs }
-        });
-        *KIND
+        static SET: Live = Live::new("LARP_PC_WAIT_PROGRAMS");
+        if SET.get() == Some(0) { Wait::Everything } else { Wait::Programs }
     }
 }
 

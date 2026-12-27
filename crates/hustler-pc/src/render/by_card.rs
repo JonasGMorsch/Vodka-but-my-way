@@ -4,8 +4,6 @@
 //! room on a card of 24 GB and pushes out what is needed on one of 8: Windows puts that away in the processor's memory then, and frames take seconds.
 //! (AMD advises to stay under some 80% of the card.) Before, each of these was one number for all, chosen on 16 GB, or an eighth of the card.
 //! `LARP_PC_BY_CARD=0`: that again.
-use std::sync::LazyLock;
-
 const MIB: u64 = 1 << 20;
 
 /// What has room by the card.
@@ -47,8 +45,8 @@ impl What {
 
     /// Bytes on a card of so many.
     pub(crate) fn of(self, card: u64) -> u64 {
-        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_PC_BY_CARD").map_or(true, |v| v.trim() != "0"));
-        if !*ON {
+        static SET: super::live::Live = super::live::Live::new("LARP_PC_BY_CARD");
+        if SET.get() == Some(0) {
             return self.before(card);
         }
         let (card, all) = (card / MIB, self.on());

@@ -285,10 +285,8 @@ const BRING: Duration = Duration::from_millis(50);
 /// `LARP_PC_TEXTURE_WAIT_MS=<n>`: how long a draw or copy waits for a file's texture that is still on its way (default 50; 0: never wait,
 /// show what is there now). A texture not ready yet leaves the draw with what it has rather than holding the frame up.
 fn bring_limit() -> Duration {
-    static SET: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
-        std::env::var("LARP_PC_TEXTURE_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(BRING, Duration::from_millis)
-    });
-    *SET
+    static SET: super::live::Live = super::live::Live::new("LARP_PC_TEXTURE_WAIT_MS");
+    SET.get().map_or(BRING, Duration::from_millis)
 }
 
 /// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, that is worth waiting for (nobody has in vain), and it is one

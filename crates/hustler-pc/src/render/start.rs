@@ -168,6 +168,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if let Some(path) = std::env::var_os("LARP_PC_RENDER_SHEET") {
         thread("pc-asked".into(), Box::new(move || sheets_when_asked(&std::path::PathBuf::from(path))))?;
     }
+    if let Some(file) = std::env::var_os("LARP_PC_LIVE") {
+        thread("pc-live".into(), Box::new(move || super::live::watch(&std::path::PathBuf::from(file))))?;
+    }
     {
         let t = textures.clone();
         thread("pc-targets".into(), Box::new(move || t.work_ahead()))?;
