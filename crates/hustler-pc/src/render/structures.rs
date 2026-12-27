@@ -284,7 +284,22 @@ impl Recorder {
             if listing::on() {
                 let pipe = if self.compute_queue { Pipe::Async } else { Pipe::Compute };
                 let what: Vec<String> = jobs.iter().map(|j| format!("{:#x}{} of {}", j.to, if j.again { " again" } else { "" }, j.of.count)).collect();
-                self.write_down(pipe, &format!("structures {}", what.join(", ")), None, None, None);
+                // (What the card reads for them, from and to: whoever writes there while they are built spoils them.)
+                let mut reads: Vec<String> = Vec::new();
+                for j in jobs {
+                    if j.of.kind == TOP {
+                        reads.push(format!("{:x}..{:x}", j.of.at, j.of.at + 64 * u64::from(j.of.count)));
+                        continue;
+                    }
+                    for g in j.of.geometries() {
+                        let [numbers, corners] = g.bytes();
+                        reads.push(format!("{:x}..{:x}", g.corners_at(), g.corners_at() + corners));
+                        if g.counts().0 != 0 {
+                            reads.push(format!("{:x}..{:x}", g.numbers_at(), g.numbers_at() + numbers));
+                        }
+                    }
+                }
+                self.write_down(pipe, &format!("structures {} READS {}", what.join(", "), reads.join(" ")), None, None, None);
             }
         }
     }
