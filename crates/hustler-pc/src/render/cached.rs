@@ -25,11 +25,18 @@
 //! hardly changes. V7 measured 17 MB a frame and 4 of them new. So the job keeps a mark of 64 bits for each [`MARKED`] bytes it sent, and sends
 //! only those whose mark is another now (`LARP_HEAP_UNCHANGED=0`: all). Whoever else sends bytes has their marks forgotten, before and after.
 //! Where the card itself may write ([`Cached::card_writes`]), nothing is ever taken for known.
+//!
+//! But for one view: the engine makes a writable one of the whole block, for seven programs that put the parts of things that are to be drawn into a
+//! list of the card's own. Taken at its word it made nothing known at all, ever (found on 12/27): 17 MB a frame were marked for nothing and sent, one
+//! thread was at it for 4.3 ms, and the card waited for that before it began a frame. It is not taken at its word: `LARP_PC_KNOWN_FRAMES=0` (live) does,
+//! and `LARP_PC_KNOWN_CHECK=1` looks into the card's copy for bytes that are not those last sent there.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst, fence};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
+
+use super::live::Live;
 
 /// A line of a cache, and what the card's memory is best written in.
 const LINE: usize = 64;
@@ -63,7 +70,14 @@ struct Known {
     sent: Box<[AtomicU64]>,
     /// The card may write there.
     wary: Box<[AtomicBool]>,
+    /// There is a view of all of it the card may write to.
+    all: AtomicBool,
+    /// How far [`Cached::overwritten`] has come.
+    looked: AtomicUsize,
 }
+
+/// `LARP_PC_KNOWN_FRAMES=0`: with a writable view of the whole block nothing in it is known.
+static KNOWN_FRAMES: Live = Live::new("LARP_PC_KNOWN_FRAMES");
 
 /// One stretch in [`Cached::sent`]; the bytes lie below.
 const ONE: u64 = 1 << 40;
@@ -141,6 +155,8 @@ impl Cached {
             marks,
             sent: std::iter::repeat_with(|| AtomicU64::new(0)).take(n).collect(),
             wary: std::iter::repeat_with(|| AtomicBool::new(false)).take(n).collect(),
+            all: AtomicBool::new(false),
+            looked: AtomicUsize::new(0),
         });
     }
 
@@ -148,6 +164,9 @@ impl Cached {
     /// is used again without a word.)
     pub(crate) fn card_writes(&self, at: usize, bytes: usize) {
         let (Some(k), Some((off, n))) = (&self.known, self.inside(at, bytes)) else { return };
+        if (off, n) == (0, self.len) {
+            return k.all.store(true, SeqCst);
+        }
         k.wary[off / MARKED..=(off + n - 1) / MARKED].iter().filter(|w| !w.load(Relaxed)).for_each(|w| w.store(true, SeqCst));
     }
 
@@ -241,11 +260,12 @@ impl Cached {
             self.forget(from, to - from);
             return send(from, to);
         };
+        let all = k.all.load(Relaxed) && KNOWN_FRAMES.get() == Some(0);
         // What is new, as far as it goes on. (A piece at an end that is no whole one goes with it, and is never known.)
         let mut run = (from < first).then_some(from);
         for (at, mark) in (first..last).step_by(MARKED).zip(now) {
             let sent = &k.sent[at / MARKED];
-            let wary = k.wary[at / MARKED].load(Relaxed);
+            let wary = all || k.wary[at / MARKED].load(Relaxed);
             if !wary && sent.load(Relaxed) == mark {
                 if let Some(from) = run.take() {
                     send(from, at);
@@ -265,6 +285,35 @@ impl Cached {
         if let Some(from) = run {
             send(from, to);
         }
+    }
+
+    /// Stretches (from the beginning of this, bytes) of the card's copy that are not what was last sent there: the card wrote to them. Looks at the next
+    /// `bytes` of those that are known, and at all of them in time. For tests: the processor reads that memory slowly. (Not while a job copies.)
+    pub(crate) fn overwritten(&self, bytes: usize) -> Vec<(usize, usize)> {
+        let Some(k) = &self.known else { return Vec::new() };
+        let (mut at, mut left, mut all) = (k.looked.load(Relaxed), bytes / MARKED, Vec::<(usize, usize)>::new());
+        for _ in 0..k.sent.len() {
+            if left == 0 {
+                break;
+            }
+            let (i, mut now) = (at % k.sent.len(), [0]);
+            at = i + 1;
+            let sent = k.sent[i].load(Acquire);
+            if sent == 0 || (i + 1) * MARKED > self.len {
+                continue;
+            }
+            left -= 1;
+            let same = !(k.marks)((self.card + i * MARKED) as *const u8, &mut now) || now[0] == sent;
+            // (Somebody may have sent something meanwhile.)
+            if !same && k.sent[i].load(Acquire) == sent {
+                match all.last_mut() {
+                    Some((from, n)) if *from + *n == i * MARKED => *n += MARKED,
+                    _ => all.push((i * MARKED, MARKED)),
+                }
+            }
+        }
+        k.looked.store(at, Relaxed);
+        all
     }
 
     /// The part of a stretch that is in here: where it begins, and its bytes.
@@ -382,9 +431,10 @@ impl Cached {
         let sent: u64 = self.sent.iter().map(|c| c.0.swap(0, Relaxed)).sum();
         let [large, ns, new, again] = [&self.large, &self.ns, &self.new, &self.again].map(|c| c.swap(0, Relaxed));
         let wary = self.known.as_ref().map_or(0, |k| k.wary.iter().filter(|w| w.load(Relaxed)).count() * MARKED);
+        let all = if self.known.as_ref().is_some_and(|k| k.all.load(Relaxed)) { ", and there is a view of it all" } else { "" };
         format!(
             "{} stretches the engine was done with since the last line ({} MiB) copied there, the large ones ({} MiB, {} of them new to the card) in {:.1} ms, \
-             {again} blocks of them again because somebody was at work there; {} KiB the card may write itself",
+             {again} blocks of them again because somebody was at work there; {} KiB the card may write itself{all}",
             sent / ONE,
             (sent % ONE) >> 20,
             large >> 20,
@@ -574,6 +624,12 @@ mod tests {
         unsafe { ((to + 2 * MARKED + 10) as *mut u8).write_volatile(77) };
         assert_eq!((sent(0, LEN), sent(0, LEN)), (MARKED, MARKED));
         assert!(bytes(from) == bytes(to));
+        // A view of all of it says nothing of any place; what the card does write is found.
+        c.card_writes(from, LEN);
+        assert_eq!(sent(0, LEN), MARKED);
+        assert_eq!(c.overwritten(LEN), vec![]);
+        [10 * MARKED + 3, 11 * MARKED, 40 * MARKED].into_iter().for_each(|i| unsafe { ((to + i) as *mut u8).write_volatile(!((to + i) as *const u8).read_volatile()) });
+        assert_eq!(c.overwritten(LEN), vec![(10 * MARKED, 2 * MARKED), (40 * MARKED, MARKED)]);
     }
 
     /// Threads change words and say so, or leave it to the next job, while jobs copy: in the end the card has all of it.

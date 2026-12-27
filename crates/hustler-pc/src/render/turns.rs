@@ -47,6 +47,8 @@ impl Frame {
 pub(super) trait Card {
     fn copy(&self, at: usize, bytes: usize);
     fn told(&self, count: u64);
+    /// A frame went, and the card was told.
+    fn went(&self) {}
 }
 
 pub(super) struct Turns {
@@ -163,6 +165,7 @@ impl Turns {
         }
         drop(frames);
         self.ended.notify_all();
+        card.went();
         true
     }
 

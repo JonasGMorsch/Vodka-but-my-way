@@ -515,6 +515,28 @@ impl Card for State {
             }
         }
     }
+
+    /// `LARP_PC_KNOWN_CHECK=1`: did the card write into what it is taken to have as it was sent ([`super::cached::Cached::overwritten`])?
+    fn went(&self) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        static WHERE: Mutex<(u64, std::collections::BTreeMap<usize, u64>)> = Mutex::new((0, std::collections::BTreeMap::new()));
+        if !*ON.get_or_init(|| std::env::var("LARP_PC_KNOWN_CHECK").is_ok_and(|v| v.trim() == "1")) {
+            return;
+        }
+        let Some(c) = self.r.space.cached() else { return };
+        let all = c.overwritten(128 << 10);
+        let mut w = WHERE.lock().unwrap_or_else(|e| e.into_inner());
+        w.0 += 1;
+        for (from, n) in all {
+            (from..from + n).step_by(256).for_each(|at| *w.1.entry(at >> 16).or_default() += 1);
+        }
+        if w.0 % 300 == 0 {
+            let some: Vec<_> = w.1.iter().take(40).map(|(k, n)| format!("{}K:{n}", k * 64)).collect();
+            let all: u64 = w.1.values().sum();
+            tracing::info!("PC renderer: the card's copy of the frames' data: {all} pieces of 256 bytes were not as sent in {} looks at 128 KiB, by 64 KiB: {}", w.0, some.join(" "));
+            w.1.clear();
+        }
+    }
 }
 
 /// The engine counts a frame whose data its processor is through with, just before it starts the job that has the card see it.
