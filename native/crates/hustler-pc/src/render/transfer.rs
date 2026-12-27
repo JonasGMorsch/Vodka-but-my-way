@@ -86,25 +86,62 @@ impl Uploads {
 #[derive(Default)]
 pub(crate) struct Queries {
     /// For the title's heaps.
-    theirs: Mutex<HashMap<(usize, u32, i32), ID3D12QueryHeap>>,
+    theirs: Mutex<HashMap<(usize, u32, i32), Asked>>,
     /// The card's clock, which answers at once: places are used one after the other.
-    clock: OnceLock<ID3D12QueryHeap>,
+    clock: OnceLock<Asked>,
     asked: AtomicU32,
+}
+
+/// A heap for queries, and a buffer with a word of eight bytes for each, in which the card leaves the answers first: AMD's driver (32.0.21045) leaves
+/// none in a buffer whose memory is mapped piece by piece, as the title's is here, and says nothing. (Copies go there as they should.)
+#[derive(Clone)]
+struct Asked {
+    heap: ID3D12QueryHeap,
+    answers: ID3D12Resource,
+}
+
+impl Asked {
+    fn new(device: &ID3D12Device, kind: D3D12_QUERY_HEAP_TYPE, count: u32) -> Result<Asked, String> {
+        let desc = D3D12_QUERY_HEAP_DESC { Type: kind, Count: count, NodeMask: 0 };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: a plain creation.
+        unsafe { device.CreateQueryHeap(&desc, &mut heap) }.map_err(err("a heap for queries"))?;
+        Ok(Asked { heap: heap.ok_or("no heap for queries")?, answers: super::super::rays::own_buffer(device, 8 * u64::from(count.max(1)))? })
+    }
+
+    /// The answers of so many queries from `first` on go to these places: a buffer and where in it.
+    ///
+    /// # Safety
+    /// An open list; what is named lives until it has run.
+    unsafe fn tell(&self, list: &ID3D12GraphicsCommandList7, kind: D3D12_QUERY_TYPE, runs: &[(u32, u32, &ID3D12Resource, u64)]) {
+        let settled = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let group = [D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &settled } }];
+        // SAFETY: the caller's; the barrier lives for the calls.
+        unsafe {
+            // (What another list left there before.)
+            list.Barrier(&group);
+            runs.iter().for_each(|&(first, count, ..)| list.ResolveQueryData(&self.heap, kind, first, count, &self.answers, 8 * u64::from(first)));
+            list.Barrier(&group);
+            runs.iter().for_each(|&(first, count, to, at)| list.CopyBufferRegion(to, at, &self.answers, 8 * u64::from(first), 8 * u64::from(count)));
+        }
+    }
 }
 
 impl Queries {
     /// Places for the clock: far more than lists on their way have in them.
     const CLOCKS: u32 = 4096;
 
-    fn clock(&self, device: &ID3D12Device) -> Result<(ID3D12QueryHeap, u32), String> {
+    fn clock(&self, device: &ID3D12Device) -> Result<(Asked, u32), String> {
         let heap = match self.clock.get() {
             Some(h) => h.clone(),
             None => {
-                let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: Self::CLOCKS, NodeMask: 0 };
-                let mut h: Option<ID3D12QueryHeap> = None;
-                // SAFETY: a plain creation.
-                unsafe { device.CreateQueryHeap(&desc, &mut h) }.map_err(err("a heap for the clock"))?;
-                self.clock.get_or_init(|| h.expect("it was made")).clone()
+                let made = Asked::new(device, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Self::CLOCKS)?;
+                self.clock.get_or_init(|| made).clone()
             }
         };
         Ok((heap, self.asked.fetch_add(1, Relaxed) % Self::CLOCKS))
@@ -767,26 +804,19 @@ impl Recorder {
     }
 
     /// Our heap for a query object of the engine's, and the kind of its queries.
-    unsafe fn query_heap(&self, q: usize) -> Result<(ID3D12QueryHeap, D3D12_QUERY_TYPE), String> {
+    unsafe fn query_heap(&self, q: usize) -> Result<(Asked, D3D12_QUERY_TYPE), String> {
         // SAFETY: the caller's.
         let (theirs, count, kind) = unsafe { (get::<usize>(q + 0x58), get::<u32>(q + 8), get::<i32>(q + 0x68)) };
         let mut all = self.r.queries.theirs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(h) = all.get(&(theirs, count, kind)) {
             return Ok((h.clone(), D3D12_QUERY_TYPE(kind)));
         }
-        let desc = D3D12_QUERY_HEAP_DESC {
-            Type: match D3D12_QUERY_TYPE(kind) {
-                D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION => D3D12_QUERY_HEAP_TYPE_OCCLUSION,
-                D3D12_QUERY_TYPE_TIMESTAMP => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                _ => return Err(format!("queries of kind {kind}")),
-            },
-            Count: count,
-            NodeMask: 0,
+        let of = match D3D12_QUERY_TYPE(kind) {
+            D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION => D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+            D3D12_QUERY_TYPE_TIMESTAMP => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            _ => return Err(format!("queries of kind {kind}")),
         };
-        let mut h: Option<ID3D12QueryHeap> = None;
-        // SAFETY: a plain creation.
-        unsafe { self.r.device.CreateQueryHeap(&desc, &mut h) }.map_err(err("a heap for queries"))?;
-        let h = h.ok_or("no heap for queries")?;
+        let h = Asked::new(&self.r.device, of, count)?;
         all.insert((theirs, count, kind), h.clone());
         Ok((h, D3D12_QUERY_TYPE(kind)))
     }
@@ -817,7 +847,7 @@ impl Recorder {
                 return;
             }
             match self.query_heap(q) {
-                Ok((heap, kind)) => {
+                Ok((Asked { heap, .. }, kind)) => {
                     self.list().BeginQuery(&heap, kind, n);
                     self.asking.push(Asking { heap, kind, n });
                     self.worked = true;
@@ -835,7 +865,7 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe {
             match self.query_heap(q) {
-                Ok((heap, kind)) => match self.asking.iter().position(|a| a.n == n && a.heap == heap) {
+                Ok((Asked { heap, .. }, kind)) => match self.asking.iter().position(|a| a.n == n && a.heap == heap) {
                     Some(k) => {
                         self.asking.swap_remove(k);
                         self.list().EndQuery(&heap, kind, n);
@@ -883,9 +913,9 @@ impl Recorder {
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
-                    (Ok((heap, n)), Some((buffer, at))) => {
-                        list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
-                        list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, buffer, at);
+                    (Ok((clock, n)), Some((buffer, at))) => {
+                        list.EndQuery(&clock.heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
+                        clock.tell(&list, D3D12_QUERY_TYPE_TIMESTAMP, &[(n, 1, buffer, at)]);
                         self.tracker.memory();
                         self.worked = true;
                     }
@@ -948,14 +978,16 @@ impl Recorder {
             self.barriers();
             let list = self.list();
             self.tracker.emit(&list);
+            let mut places = Vec::with_capacity(runs.len());
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
                 match r.space.place_of_any(to) {
-                    Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
+                    Some((buffer, at)) => places.push((from, count, buffer, at)),
                     None => r.why("answers to queries outside the space"),
                 }
             }
+            heap.tell(&list, kind, &places);
             self.tracker.memory();
             self.worked = true;
         }
