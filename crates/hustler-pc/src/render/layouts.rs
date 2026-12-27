@@ -51,6 +51,16 @@ pub(crate) fn home() -> D3D12_BARRIER_LAYOUT {
     *HOME
 }
 
+/// What is done with a texture at home is said to be reading alone. "Anything" (`COMMON`) is allowed for its layout too, but then an RX 6800 let the next
+/// pass read a target it had packed before all of it was there (12/26/2026; one channel of 16 bits, 480x270, blurred to and fro by four draws in turn): whole
+/// blocks of 8x8 texels came out as anything, and black and white patches stood in the picture at 3840x2160. `LARP_PC_HOME_READS=0`: as it was.
+fn reads() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !std::env::var("LARP_PC_HOME_READS").is_ok_and(|v| v.trim() == "0") && home() == D3D12_BARRIER_LAYOUT_GENERIC_READ
+    });
+    *ON
+}
+
 impl Layout {
     fn api(self) -> D3D12_BARRIER_LAYOUT {
         match self {
@@ -67,6 +77,8 @@ impl Layout {
     /// Who does something with a texture in this layout, and what.
     fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
         match self {
+            // (Said as what it is: read by programs, and copied from.)
+            Layout::Home if reads() => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0)),
             // (Read by anybody, and copied from.)
             Layout::Home | Layout::Lent => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
             Layout::Written => (
