@@ -53,6 +53,8 @@ pub(crate) struct Clock {
     names: Mutex<HashMap<u64, String>>,
     frames: Option<Mutex<Frames>>,
     counts: Option<Counts>,
+    /// The frame each list was begun in.
+    begun: Vec<AtomicU64>,
 }
 
 /// What the card counted in stretches of draws, to tell what their time goes to. In the file of single frames: `G <kind> <ms> <draws> <threads of mesh programs>
@@ -99,32 +101,62 @@ impl Counts {
     }
 }
 
-/// The file of single frames: `F <frame> <ms since the last one> <graphics queue's ms> <compute queue's ms>`, then ` <queue><kind>=<ms>` for each kind
-/// that took a hundredth of a millisecond; `K <kind> <name>` before a kind is there the first time. What a frame has is what the card was done with
-/// between two ends of frames of the engine's: about two frames behind it.
+/// The file of single frames: `F <frame> <ms from the end of the last one to its own on the graphics queue> <graphics queue's ms> <compute queues' ms>`, then
+/// ` <queue><kind>=<ms>` for each kind that took a hundredth of a millisecond, and what its structures were made of ([`MADE`]); `K <kind> <name>` before a kind is there the
+/// first time. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
+/// frames: a long frame had half of the next one in it, and every pass seemed to take longer in it.)
 struct Frames {
     file: std::io::BufWriter<std::fs::File>,
     number: u64,
-    last: Instant,
     said: std::collections::HashSet<u64>,
-    now: HashMap<(usize, u64), u64>,
-    busy: [u64; 2],
+    /// Those that are not written yet, by number.
+    now: std::collections::BTreeMap<u64, Frame>,
+    /// When the last one that was written ended on the graphics queue.
+    ended: u64,
 }
 
+#[derive(Default)]
+struct Frame {
+    kinds: HashMap<(usize, u64), u64>,
+    busy: [u64; 2],
+    ended: u64,
+    made: [u64; 7],
+}
+
+/// The frame that is recorded now, for [`Clock::mark`].
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
 impl Frames {
+    /// So many frames later all of one is there. (The card is three behind at the most.)
+    const LATER: u64 = 8;
+
     fn wanted() -> Option<Mutex<Frames>> {
         let path = std::env::var_os("LARP_PC_RENDER_TIMES_FILE")?;
         let file = std::fs::File::create(&path).inspect_err(|why| tracing::warn!(%why, "PC renderer: no file for the frames' times")).ok()?;
         let file = std::io::BufWriter::with_capacity(1 << 20, file);
-        Some(Mutex::new(Frames { file, number: 0, last: Instant::now(), said: Default::default(), now: HashMap::new(), busy: [0; 2] }))
+        Some(Mutex::new(Frames { file, number: 0, said: Default::default(), now: Default::default(), ended: 0 }))
     }
 
+    /// The frame that was recorded until now is over.
     fn ends(&mut self, names: &HashMap<u64, String>, rate: f64) {
-        let took = self.last.elapsed().as_secs_f64() * 1e3;
-        self.last = Instant::now();
+        self.now.entry(self.number).or_default().made = MADE.each_ref().map(|n| n.swap(0, Relaxed));
         self.number += 1;
+        FRAME.store(self.number, Relaxed);
+        while let Some(first) = self.now.first_entry()
+            && first.key() + Self::LATER <= self.number
+        {
+            let (number, frame) = first.remove_entry();
+            self.writes(number, frame, names, rate);
+        }
+        // (A title that ends does not take its statics down.)
+        if self.number % 30 == 0 {
+            let _ = self.file.flush();
+        }
+    }
+
+    fn writes(&mut self, number: u64, frame: Frame, names: &HashMap<u64, String>, rate: f64) {
         let ms = |ticks: u64| ticks as f64 / rate;
-        let mut all: Vec<_> = self.now.drain().filter(|(_, ticks)| ms(*ticks) >= 0.01).collect();
+        let mut all: Vec<_> = frame.kinds.into_iter().filter(|(_, ticks)| ms(*ticks) >= 0.01).collect();
         all.sort_unstable();
         let mut text = String::new();
         for ((_, kind), _) in &all {
@@ -132,17 +164,14 @@ impl Frames {
                 text += &format!("K {kind:x} {}\n", names.get(kind).map_or("?", |n| n.as_str()));
             }
         }
-        text += &format!("F {} {took:.3} {:.3} {:.3}", self.number, ms(self.busy[0]), ms(self.busy[1]));
+        let took = if self.ended == 0 { 0 } else { frame.ended.saturating_sub(self.ended) };
+        self.ended = self.ended.max(frame.ended);
+        text += &format!("F {number} {:.3} {:.3} {:.3}", ms(took), ms(frame.busy[0]), ms(frame.busy[1]));
         for ((queue, kind), ticks) in &all {
             text += &format!(" {queue}{kind:x}={:.3}", ms(*ticks));
         }
-        text += &format!(" made={}", MADE.each_ref().map(|n| n.swap(0, Relaxed).to_string()).join(","));
-        self.busy = [0; 2];
-        let _ = self.file.write_all((text + "\n").as_bytes());
-        // (A title that ends does not take its statics down.)
-        if self.number % 30 == 0 {
-            let _ = self.file.flush();
-        }
+        text += &format!(" made={}\n", frame.made.map(|n| n.to_string()).join(","));
+        let _ = self.file.write_all(text.as_bytes());
     }
 }
 
@@ -188,7 +217,7 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), frames: Frames::wanted(), counts: None })
+            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), frames: Frames::wanted(), counts: None, begun: (0..LISTS).map(|_| AtomicU64::new(0)).collect() })
         }
     }
 
@@ -205,6 +234,9 @@ impl Clock {
                 }
             }
             return;
+        }
+        if open.marks.is_empty() {
+            self.begun[open.number].store(FRAME.load(Relaxed), Relaxed);
         }
         if let Some(c) = &self.counts {
             let mut list = lock(&c.lists[open.number]);
@@ -280,8 +312,12 @@ impl Clock {
         }
         if let Some(f) = &self.frames {
             let mut f = lock(f);
+            let frame = f.now.entry(self.begun[number].load(Relaxed)).or_default();
             for (i, &kind) in marks.iter().enumerate() {
-                *f.now.entry((queue, kind)).or_default() += at[i + 1].saturating_sub(at[i]);
+                *frame.kinds.entry((queue, kind)).or_default() += at[i + 1].saturating_sub(at[i]);
+            }
+            if queue == 0 {
+                frame.ended = frame.ended.max(at[marks.len()]);
             }
             if let Some(c) = &self.counts {
                 let list = std::mem::take(&mut *lock(&c.lists[number]));
@@ -304,7 +340,7 @@ impl Clock {
         q.busy += busy;
         q.last = q.last.max(to);
         if let Some(f) = &self.frames {
-            lock(f).busy[queue] += busy;
+            lock(f).now.entry(self.begun[number].load(Relaxed)).or_default().busy[queue] += busy;
         }
     }
 
