@@ -43,6 +43,11 @@ impl Live {
         (n != UNSAID).then_some(n)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set(&'static self, to: u64) {
+        self.now.store(to, Relaxed);
+    }
+
     #[cold]
     fn first(&'static self) -> u64 {
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);

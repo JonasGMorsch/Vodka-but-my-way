@@ -346,6 +346,7 @@ fn instances_are_built_as_they_were_when_the_engine_asked() {
 fn what_the_processor_alone_fills_is_built_early() {
     let Some(mut s) = Scene::new() else { return };
     s.d.r.rays.wait(false);
+    super::super::structures::EARLY.set(1);
     s.d.ran.lock().unwrap().late = Some(Vec::new());
     let early = |s: &Scene| s.d.ran.lock().unwrap().early;
     let own = s.packed(0);

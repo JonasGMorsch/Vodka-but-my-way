@@ -34,8 +34,92 @@ impl Kept {
     const BYTES: u64 = 8 << 20;
 }
 
-/// `LARP_PC_RAYS_EARLY=0` (live): every structure waits for all the graphics queue had before it.
-static EARLY: Live = Live::new("LARP_PC_RAYS_EARLY");
+/// `LARP_PC_RAYS_EARLY=1` (live): what [`Recorder::needs_nothing`] does not wait for the graphics queue. OFF: it closes the last of that queue's wait, but some structures
+/// are built of triangles that are not there yet and stay wrong until they go (12/27, q13 and q14: rays take up to ten times as long, 28.8 frames a second against 33).
+pub(super) static EARLY: Live = Live::new("LARP_PC_RAYS_EARLY");
+
+/// `LARP_PC_RAYS_EARLY_CHECK=1` (a tool): what [`Recorder::needs_nothing`] is looked at when its build is recorded and three frames later, in the title's memory and in the
+/// card's: does the card have all of it by then, and who changes it after that? Samples of 64 bytes, for the processor reads the card's memory slowly.
+struct Later {
+    at: u64,
+    len: u64,
+    frame: u64,
+    then: [u64; 2],
+}
+
+static LATER: Mutex<(Vec<Later>, [u64; 7])> = Mutex::new((Vec::new(), [0; 7]));
+
+fn look_later<'a>(r: &Renderer, jobs: impl Iterator<Item = &'a Job>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_PC_RAYS_EARLY_CHECK").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    // (The card's memory lies in pieces of 64 KiB for the processor: each sample is looked for by itself, inside one.)
+    let both = |at: u64, len: u64| -> Option<[u64; 2]> {
+        let (n, mut sums) = (len.div_ceil(64).min(12), [0xcbf2_9ce4_8422_2325u64; 2]);
+        for i in 0..n {
+            let from = (at + if n < 2 { 0 } else { (len - 64) / (n - 1) * i }).next_multiple_of(4);
+            let bytes = 64.min(at + len - from).min((from | 0xffff) + 1 - from) as usize;
+            let mut words = [[0u8; 64]; 2];
+            if !crate::render::files::copied(from, &mut words[0][..bytes]) {
+                return None;
+            }
+            // SAFETY: inside a piece of memory of the card's.
+            unsafe { std::ptr::copy_nonoverlapping(r.space.pointer(from)?, words[1].as_mut_ptr(), bytes) };
+            for (sum, words) in sums.iter_mut().zip(&words) {
+                words.iter().for_each(|b| *sum = (*sum ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+            }
+        }
+        Some(sums)
+    };
+    let (mut l, now) = (LATER.lock().unwrap_or_else(|e| e.into_inner()), r.space.frames());
+    for job in jobs {
+        // SAFETY: geometry the engine has described, while its call lasts.
+        for g in unsafe { job.of.geometries() } {
+            let [numbers, corners] = g.bytes();
+            for (at, len) in [(g.corners_at(), corners), (g.numbers_at(), if g.counts().0 == 0 { 0 } else { numbers })] {
+                let at = r.space.title_address(at);
+                if len < 64 {
+                    continue;
+                }
+                match both(at, len) {
+                    Some(then) => l.0.push(Later { at, len, frame: now, then }),
+                    None => l.1[6] += 1,
+                }
+            }
+        }
+    }
+    let (list, counts) = &mut *l;
+    list.retain(|w| {
+        if now < w.frame + 3 {
+            return true;
+        }
+        let Some(is) = both(w.at, w.len) else {
+            counts[5] += 1;
+            return false;
+        };
+        let missing = w.then[0] != w.then[1];
+        let kind = match (missing, is[1] != w.then[1], is[0] != w.then[0]) {
+            (false, false, _) => 0,
+            (true, false, _) => 1,
+            (true, true, false) => 2,
+            (true, true, true) => 3,
+            (false, true, _) => 4,
+        };
+        counts[kind] += 1;
+        if kind != 0 && counts[kind] <= 6 {
+            tracing::info!("early structures: {:#x} +{:#x}, kind {kind}: title {:x} -> {:x}, card {:x} -> {:x}", w.at, w.len, w.then[0], is[0], w.then[1], is[1]);
+        }
+        false
+    });
+    if counts.iter().sum::<u64>() / 20_000 != (counts.iter().sum::<u64>().saturating_sub(300)) / 20_000 {
+        tracing::info!(
+            "early structures: of what they are made of, {} the card had and nothing changed; {} it had otherwise than the title and still has; {} came to it later, {} with the title's \
+             changed too; {} it had and has something else now; {} is gone by now, {} could not be looked at",
+            counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]
+        );
+    }
+}
 
 /// A structure the engine wants built.
 #[derive(Clone, Copy)]
@@ -316,7 +400,8 @@ impl Recorder {
     unsafe fn structures(&mut self, jobs: &[Job]) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if self.compute_queue || !self.shared().lists.beside() || EARLY.get() == Some(0) {
+            if self.compute_queue || !self.shared().lists.beside() || EARLY.get() != Some(1) {
+                look_later(self.shared(), jobs.iter().filter(|j| self.needs_nothing(j)));
                 return self.structures_of(jobs, false);
             }
             let (early, others): (Vec<Job>, Vec<Job>) = jobs.iter().copied().partition(|j| self.needs_nothing(j));
