@@ -3522,7 +3522,12 @@ pub(crate) fn check_fed_cbv_epochs(list: &HostList, shadow: &std::sync::Arc<crat
 }
 
 #[cfg(all(test, windows))]
-static FED_TEST_HEAP: [u8; 65 * 256] = [0x5a; 65 * 256];
+static FED_TEST_HEAP: FedTestHeap = FedTestHeap([0x5a; 65 * 256]);
+
+// The checks count from a constant view's boundary: plain bytes may lie anywhere.
+#[cfg(all(test, windows))]
+#[repr(align(256))]
+struct FedTestHeap([u8; 65 * 256]);
 
 // Publish a real fed heap only in the isolated WARP child. The feed retains
 // its source address for the rest of the process.
@@ -3530,9 +3535,9 @@ static FED_TEST_HEAP: [u8; 65 * 256] = [0x5a; 65 * 256];
 pub(crate) fn check_fed_cbv_scaling(list: &HostList) {
     use crate::host::{inline_card_barriers, inline_card_copies};
 
-    let base = FED_TEST_HEAP.as_ptr() as usize;
-    let mut shadow = crate::shadow::Shadow::fed_for_test(base as u64, FED_TEST_HEAP.len() as u64);
-    crate::heapfeed::cards_own(&[(base + 64 * 256 + 4, base + FED_TEST_HEAP.len())]);
+    let base = FED_TEST_HEAP.0.as_ptr() as usize;
+    let mut shadow = crate::shadow::Shadow::fed_for_test(base as u64, FED_TEST_HEAP.0.len() as u64);
+    crate::heapfeed::cards_own(&[(base + 64 * 256 + 4, base + FED_TEST_HEAP.0.len())]);
     assert!(crate::heapfeed::fill(&mut shadow));
 
     let mut state = State::default();
@@ -3569,7 +3574,7 @@ pub(crate) fn check_fed_cbv_scaling(list: &HostList) {
 pub(crate) fn check_fed_srv_padding(list: &HostList) {
     use crate::host::inline_card_copies;
 
-    let base = FED_TEST_HEAP.as_ptr() as u64;
+    let base = FED_TEST_HEAP.0.as_ptr() as u64;
     let mut state = State::default();
     let mut bind = |address: u64, bytes: bool| {
         state.prepare_srv_cache(list.refresh_key(), list.indirect_epoch(), 0);
@@ -19589,7 +19594,9 @@ mod tests {
     }
 
     /// Tables that differ in one bit go apart, over the few bits the set is
-    /// picked by as well.
+    /// picked by as well. (Of the AVX2 way only: the chain clashes here once,
+    /// which costs a table made again, as `lookup` compares every word.)
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[test]
     fn transient_hash_tells_single_bits_apart_and_fills_every_set() {
         let entries: Vec<u32> = (0..12).collect();

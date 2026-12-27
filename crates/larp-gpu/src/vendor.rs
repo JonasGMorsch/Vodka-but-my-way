@@ -1710,7 +1710,11 @@ mod tests {
                 "shader/emit/mod.rs",
                 "RX_9000.load(std::sync::atomic::Ordering::Relaxed)",
             ),
-            ("shader/emit/mod.rs", "if !host_is_amd() {"),
+            ("shader/emit/mod.rs", "let mask = if !host_is_amd() {"),
+            (
+                "shader/emit/mod.rs",
+                "let two_sizes = host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32();",
+            ),
             (
                 "shader/emit/mod.rs",
                 "} else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {",

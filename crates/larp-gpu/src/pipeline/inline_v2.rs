@@ -322,7 +322,10 @@ fn plan(base: &HostShader, x: Choice) -> Option<(HostShader, Vec<Move>)> {
 // v1 keyed the entire parent file. Omit just the v2 wiring when computing
 // that legacy fingerprint. Changes to the v1 pass still invalidate it.
 pub(super) fn legacy_pass() -> blake3::Hash {
-    let source = include_str!("../pipeline.rs");
+    legacy_pass_of(include_str!("../pipeline.rs"))
+}
+
+fn legacy_pass_of(source: &str) -> blake3::Hash {
     let crlf = source.contains("\r\n");
     let s = source
         .replace("\r\n", "\n")
@@ -805,13 +808,15 @@ mod tests {
     // key covers the parent file, so existing v1 variants warm again.
     #[test]
     fn legacy_v1_fingerprint() {
+        // Both line ends, whichever this checkout has.
+        let lf = include_str!("../pipeline.rs").replace("\r\n", "\n");
+        let of = |s: &str| legacy_pass_of(s).to_hex().to_string();
         assert_eq!(
-            legacy_pass().to_hex().as_str(),
-            if include_str!("../pipeline.rs").contains("\r\n") {
-                "cc53076df170afb40748ed4c9f6da9ddc0d4de3282e830dfc79a5e24adad2a49"
-            } else {
-                "5ec02b84d0b59a8e0801bb11f1811f1b1e83e1470281b6c66764b31e751b2e7b"
-            }
+            [of(&lf), of(&lf.replace('\n', "\r\n"))],
+            [
+                "df0c153ada7a6bceaa0015abf845e871eadad5f0456a335bf9156b05065e3ea3",
+                "cc53076df170afb40748ed4c9f6da9ddc0d4de3282e830dfc79a5e24adad2a49",
+            ]
         );
     }
     #[test]

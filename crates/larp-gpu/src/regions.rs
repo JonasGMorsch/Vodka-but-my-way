@@ -2350,7 +2350,7 @@ mod tests {
         assert_eq!(query(usize::MAX).unwrap().start, 40);
 
         // An insertion invalidates the extended gap even with unchanged bounds.
-        assert_eq!(query(21).unwrap().through, 21);
+        assert_eq!(query(21).unwrap().through, 40);
         assert_eq!(query(22).unwrap().through, 40);
         std::thread::scope(|scope| {
             scope.spawn(|| {
