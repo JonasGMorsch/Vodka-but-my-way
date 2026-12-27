@@ -537,6 +537,28 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     }
     assert!(lines[0].ends_with(" ARGS [0, 1, 1]") && lines[1].ends_with(" ARGS [1, 1, 1]"), "{list}");
     println!("{list}");
+    // A bench (`HUSTLER_BENCH_ARGUMENTS=1`; `LARP_PC_KEEP_CELLS=0`: as it was): what a dispatch costs that has one constant buffer of its own, as nearly all have.
+    if std::env::var_os("HUSTLER_BENCH_ARGUMENTS").is_some() {
+        let mut best = f64::MAX;
+        for _ in 0..std::env::var("HUSTLER_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40) {
+            let began = Instant::now();
+            for n in 0..2000u64 {
+                d.constants(1, ARENA + 0x40 * (1 + n % 7), 16);
+                d.raise(engine::table_bits(2));
+                unsafe { d.rec.dispatch([1, 1, 1], None) };
+            }
+            best = best.min(began.elapsed().as_secs_f64() * 1e9 / 2000.0);
+            d.rec.end();
+        }
+        d.rec.tell();
+        let image: usize;
+        // SAFETY: where the process's image lies, out of its own block.
+        unsafe { std::arch::asm!("mov {0}, gs:[0x60]", "mov {0}, [{0} + 0x10]", out(reg) image) };
+        println!("AT {image:x}");
+        println!("BENCH {name}: {best:.0} ns a dispatch; {}", d.r.line().split("tables of").nth(1).unwrap_or("").split("; pieces").next().unwrap_or(""));
+        d.constants(1, ARENA + 0x300, 16);
+        d.raise(engine::table_bits(2));
+    }
     // Constants that begin between two multiples of 256, as in the game's files: read by their address, and from one copy both as a root
     // view and through a slot, for as long as nobody writes them.
     let between = HIGH + 0x1250;

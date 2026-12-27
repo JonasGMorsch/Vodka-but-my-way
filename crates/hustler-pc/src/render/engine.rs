@@ -229,7 +229,10 @@ impl Roots {
     /// Which table a root parameter is.
     #[inline]
     pub(crate) fn table_at(&self, slot: u8) -> Option<usize> {
-        self.tables.iter().position(|t| t.0 != 0 && t.1 == slot)
+        // (Asked for every argument of every draw: the four at once. The lowest byte that is nought after this is the first that was `slot`.)
+        let four = u32::from_le_bytes([self.tables[0].1, self.tables[1].1, self.tables[2].1, self.tables[3].1]) ^ u32::from(slot) * 0x0101_0101;
+        let found = (four.wrapping_sub(0x0101_0101) & !four & 0x8080_8080).trailing_zeros() as usize / 8;
+        (found < 4 && self.tables[found].0 != 0).then_some(found)
     }
 }
 

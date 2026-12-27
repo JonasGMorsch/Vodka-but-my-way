@@ -775,7 +775,7 @@ impl Recorder {
     }
 
     /// Makes the parts of our textures ready for a copy, out of `from` and `into` another; the list to record it in.
-    fn visit(&mut self, into: Option<&(&Side, [[u32; 2]; 3])>, from: Option<&(&Side, [[u32; 2]; 3])>) -> ID3D12GraphicsCommandList7 {
+    fn visit(&mut self, into: Option<&(&Side, [[u32; 2]; 3])>, from: Option<&(&Side, [[u32; 2]; 3])>) -> std::mem::ManuallyDrop<ID3D12GraphicsCommandList7> {
         if let Some((Side::Ours(t), part)) = from {
             self.tracker.visit(t, range(*part));
         }
