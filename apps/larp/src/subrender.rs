@@ -6817,6 +6817,16 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        // `LARP_SUBRENDER_NO_ASYNC=1`, a test: the title's five threads without its async compute, to tell what each of the two is worth.
+        if std::env::var("LARP_SUBRENDER_NO_ASYNC").is_ok_and(|v| v.trim() == "1") {
+            let mut new = s.async_compute.old.to_vec();
+            if let Some(last) = new.last_mut() {
+                *last = 0;
+            }
+            // SAFETY: the table is for this exact image; the bytes that are replaced are compared, and no title code runs yet.
+            let done = unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &new) };
+            tracing::info!(?done, "recording threads: the title's {BUILT}, async compute off");
+        }
         install_lpt_scheduler(blake3_hex, s, base, BUILT);
         return;
     };
