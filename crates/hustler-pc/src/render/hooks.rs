@@ -845,7 +845,10 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
 
 extern "system" fn unlocked(lock: usize) -> u64 {
     // SAFETY: the engine's lock, still open.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock) });
+    listening("an unlock", |s| unsafe {
+        super::census::begins(s.base);
+        s.buffers.unlocked(lock);
+    });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
@@ -1015,7 +1018,7 @@ impl State {
     fn say(&self) {
         let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
         let r = &self.r;
-        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), super::parts::line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
+        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), super::census::line(), r.rays.line(), super::parts::line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()].into_iter().filter(|l| !l.is_empty()) {
             tracing::info!("PC renderer: {line}");
         }
         // SAFETY: the engine's image.

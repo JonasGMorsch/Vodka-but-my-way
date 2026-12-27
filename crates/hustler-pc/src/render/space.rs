@@ -36,7 +36,7 @@
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -313,8 +313,24 @@ struct Part {
     shown_at: Box<[AtomicU16]>,
     /// How often each granule was written, or got other memory.
     written: Box<[AtomicU32]>,
+    /// Whether the card was ever told that it may write into a granule: through a view, which is used again without a word, or by a copy, which may run
+    /// long after it was recorded.
+    by_card: Box<[AtomicBool]>,
     /// The second address of each granule for itself, as [`Second::of`] has it (its number and one; 0: none).
     second: Box<[AtomicU32]>,
+}
+
+/// What [`Space::write_new`] knows of some bytes it wrote.
+#[derive(Default)]
+pub(crate) struct Sent {
+    address: u64,
+    len: u64,
+    /// Of each piece of [`super::cached::MARKED`] bytes a mark of what went to the card (0: not known).
+    marks: Vec<u64>,
+    /// Of each granule how often it had been written when this had written there last.
+    granules: Vec<Option<u32>>,
+    /// How far [`Space::not_as_sent`] has come.
+    checked: usize,
 }
 
 /// A buffer over a block of the title's own memory.
@@ -561,6 +577,7 @@ impl Space {
                 pinned: (0..PER).map(|_| AtomicBool::new(false)).collect(),
                 shown_at: (0..PER).map(|_| AtomicU16::new(0)).collect(),
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
+                by_card: (0..PER).map(|_| AtomicBool::new(false)).collect(),
                 second: (0..PER).map(|_| AtomicU32::new(0)).collect(),
             })
         })
@@ -744,8 +761,16 @@ impl Space {
     }
 
     /// The card may write to bytes at a title address, from work that is recorded now or later ([`Cached::card_writes`]).
-    #[inline]
     pub(crate) fn card_writes(&self, address: u64, len: u64) {
+        if len != 0 && Self::holds(address, len) && !self.in_arena(address) {
+            for g in address / GRANULE..=(address + len - 1) / GRANULE {
+                let by_card = &self.part_of(g / PER).by_card[(g % PER) as usize];
+                if !by_card.load(Relaxed) {
+                    by_card.store(true, SeqCst);
+                }
+            }
+            return;
+        }
         if let Some(b) = self.arena.get()
             && address.wrapping_sub(b.address) < b.len
             && let Some(c) = &b.cached
@@ -1874,6 +1899,98 @@ impl Space {
         Ok(())
     }
 
+    /// As [`Self::write`], but only what is new, by what was written here before (`sent`: the same bytes' own, and nobody else's meanwhile). What somebody
+    /// else wrote since, what has got other memory, and what the card may have written goes whole. Says how many bytes went.
+    ///
+    /// # Safety
+    /// As there.
+    pub(crate) unsafe fn write_new(&self, marks: super::cached::Marks, address: u64, from: *const u8, len: u64, sent: &mut Sent) -> Result<u64, String> {
+        const PIECE: u64 = super::cached::MARKED as u64;
+        if (sent.address, sent.len) != (address, len) {
+            // (Once is no habit: the marks are made when it comes again.)
+            *sent = Sent { address, len, marks: Vec::new(), granules: Vec::new(), checked: 0 };
+            // SAFETY: the caller's.
+            return unsafe { self.write(address, from, len) }.map(|()| len);
+        }
+        let (first, last) = (address.next_multiple_of(PIECE), (address + len) / PIECE * PIECE);
+        if from as u64 % PIECE != address % PIECE || last < first + PIECE || self.in_arena(address) {
+            // SAFETY: the caller's.
+            return unsafe { self.write(address, from, len) }.map(|()| len);
+        }
+        self.back(address, len)?;
+        if sent.marks.is_empty() {
+            sent.marks = vec![0; ((last - first) / PIECE) as usize];
+            sent.granules = vec![None; ((address + len - 1) / GRANULE - address / GRANULE + 1) as usize];
+        }
+        let (mut at, mut all) = (address, 0);
+        while at < address + len {
+            let end = ((at / GRANULE + 1) * GRANULE).min(address + len);
+            // SAFETY: inside, the caller's.
+            let from = |a: u64| unsafe { from.add((a - address) as usize) };
+            let (whole, part) = ((at.max(first), end.min(last)), self.part(at / STEP));
+            let to = self.pointer(at);
+            let (Some(to), Some(part), false) = (to, part, whole.0 >= whole.1) else {
+                // SAFETY: the caller's.
+                unsafe { self.write(at, from(at), end - at) }?;
+                all += end - at;
+                at = end;
+                continue;
+            };
+            if to.cast_const() == from(at) {
+                // (Memory shown in place is its own source.)
+                at = end;
+                continue;
+            }
+            let i = (at % STEP / GRANULE) as usize;
+            let (written, by_card) = (part.written[i].load(SeqCst), part.by_card[i].load(SeqCst));
+            let stands = &mut sent.granules[(at / GRANULE - address / GRANULE) as usize];
+            let any = by_card || *stands != Some(written);
+            let pieces = ((whole.0 - first) / PIECE) as usize..((whole.1 - first) / PIECE) as usize;
+            // SAFETY: the granule's memory is one piece, and what is written stays within it; the source is the caller's.
+            let went = unsafe {
+                let to = |a: u64| to.add((a - at) as usize);
+                // The ends that are no whole pieces go every time.
+                std::ptr::copy_nonoverlapping(from(at), to(at), (whole.0 - at) as usize);
+                std::ptr::copy_nonoverlapping(from(whole.1), to(whole.1), (end - whole.1) as usize);
+                let went = super::cached::send_new(marks, from(whole.0), to(whole.0), &mut sent.marks[pieces], any);
+                if went.is_none() {
+                    std::ptr::copy_nonoverlapping(from(whole.0), to(whole.0), (whole.1 - whole.0) as usize);
+                }
+                went
+            };
+            let ends = (whole.0 - at) + (end - whole.1);
+            let bytes = ends + went.map_or(whole.1 - whole.0, |n| n as u64);
+            let now = if bytes == 0 { written } else { part.written[i].fetch_add(1, SeqCst) };
+            // (Somebody else wrote here meanwhile, most likely his own bytes in the same granule: next time it goes whole.)
+            *stands = (went.is_some() && now == written).then_some(if bytes == 0 { now } else { now.wrapping_add(1) });
+            all += bytes;
+            at = end;
+        }
+        self.counts.writes.fetch_add(1, Relaxed);
+        self.counts.written.fetch_add(all, Relaxed);
+        Ok(all)
+    }
+
+    /// Looks at some pieces of what `sent` says the card has (the next `n` of them; slow, for tests): how many hold something else.
+    pub(crate) fn not_as_sent(&self, marks: super::cached::Marks, sent: &mut Sent, n: usize) -> (usize, usize) {
+        const PIECE: u64 = super::cached::MARKED as u64;
+        let (first, mut looked, mut other) = (sent.address.next_multiple_of(PIECE), 0, 0);
+        for _ in 0..n.min(sent.marks.len()) {
+            let i = sent.checked % sent.marks.len();
+            sent.checked = i + 1;
+            let at = first + i as u64 * PIECE;
+            let (Some(p), g) = (self.part(at / STEP), (at % STEP / GRANULE) as usize) else { continue };
+            let now = Some(p.written[g].load(SeqCst)).filter(|_| !p.by_card[g].load(SeqCst));
+            let (Some(there), mut mark) = (self.pointer(at), [0]) else { continue };
+            if now.is_none() || sent.marks[i] == 0 || sent.granules[(at / GRANULE - sent.address / GRANULE) as usize] != now {
+                continue;
+            }
+            looked += 1;
+            other += usize::from(marks(there, &mut mark) && mark[0] != sent.marks[i]);
+        }
+        (looked, other)
+    }
+
     /// The counters in one line.
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
@@ -2546,6 +2663,85 @@ mod tests {
         assert!(space.on_twelve(5 * gib + 2, 100).is_none() && space.on_twelve(SPAN, 12).is_none());
         assert_eq!(gpu.complaints(), Vec::<String>::new());
         println!("{}", space.line());
+    }
+
+    /// Somebody writes a buffer again and again and changes a little, much or nothing; others write beside it and into it; the card is told to; its memory goes
+    /// and comes back. The card's copy is the same after each time, and what was there already did not go again.
+    #[test]
+    fn a_buffer_that_is_written_again_goes_as_far_as_it_is_new() {
+        fn marks(from: *const u8, to: &mut [u64]) -> bool {
+            for (i, m) in to.iter_mut().enumerate() {
+                // SAFETY: the test's memory.
+                let piece = unsafe { std::slice::from_raw_parts(from.add(256 * i), 256) };
+                *m = piece.chunks(8).fold(1, |h: u64, c| (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)) | 1;
+            }
+            true
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let mut seed = 7u64;
+        let mut some = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for (begins, len) in [(0x10u64, 300_000usize), (0, 131_072), (0xFF00, 70_000), (0x40, 1000)] {
+            let address = (3 << 30) + (some(50) as u64) * (16 << 20) + begins;
+            space.back(address & !(GRANULE - 1), 8 * GRANULE).expect("backed");
+            // (As the engine's memory: it lies in a piece of 256 bytes as the address does.)
+            let room = vec![0u8; len + 1024];
+            let skip = (address as usize).wrapping_sub(room.as_ptr() as usize) % 256;
+            let own = unsafe { std::slice::from_raw_parts_mut(room.as_ptr().add(skip).cast_mut(), len) };
+            let mut sent = Sent::default();
+            let same = |own: &[u8]| {
+                (address..address + len as u64).step_by(4096).chain([address + len as u64 - 1]).all(|a| {
+                    let i = (a - address) as usize;
+                    let n = (GRANULE - a % GRANULE).min(4096).min((len - i) as u64) as usize;
+                    // SAFETY: backed; `n` bytes stay in the granule.
+                    unsafe { std::slice::from_raw_parts(space.pointer(a).unwrap(), n) == &own[i..i + n] }
+                })
+            };
+            for round in 0..200 {
+                let (mut quiet, changes) = (round > 2, some(4));
+                for _ in 0..changes {
+                    let (at, n) = (some(len), some(3000) + 1);
+                    own[at..(at + n).min(len)].fill(some(256) as u8);
+                }
+                match some(12) {
+                    0 => {
+                        // Somebody writes other bytes into it.
+                        let (at, bytes) = (some(len - 64), [some(256) as u8; 64]);
+                        // SAFETY: our own bytes.
+                        unsafe { space.write(address + at as u64, bytes.as_ptr(), 64) }.expect("written");
+                        quiet = false;
+                    }
+                    1 => {
+                        // And behind it.
+                        // SAFETY: as above.
+                        unsafe { space.write(address + len as u64, [9u8; 64].as_ptr(), 64) }.expect("written");
+                        quiet = false;
+                    }
+                    _ => {}
+                }
+                // SAFETY: our own bytes.
+                let went = unsafe { space.write_new(marks, address, own.as_ptr(), len as u64, &mut sent) }.expect("written") as usize;
+                assert!(same(own), "{begins:#x} + {len}, round {round}");
+                assert!(!quiet || went <= 512 + changes * 3600, "{begins:#x} + {len}, round {round}: {went} bytes went for {changes} changes");
+                assert_eq!(space.not_as_sent(marks, &mut sent, 40).1, 0);
+            }
+            // What the card did there is seen by the check, and from the moment it is said nothing is taken for known.
+            if len > 4096 {
+                // SAFETY: backed.
+                unsafe { space.pointer(address + 1024).unwrap().write_volatile(own[1024] ^ 1) };
+                assert_eq!(space.not_as_sent(marks, &mut sent, len).1, 1);
+                space.card_writes(address + 1024, 4);
+                assert_eq!(space.not_as_sent(marks, &mut sent, len).1, 0);
+                // SAFETY: as above.
+                let went = |sent: &mut Sent| unsafe { space.write_new(marks, address, own.as_ptr(), len as u64, sent) }.expect("written");
+                let first = went(&mut sent);
+                assert!(same(own) && first >= (len as u64).min(GRANULE - begins % GRANULE));
+                assert_eq!(went(&mut sent), first);
+            }
+        }
     }
 
     #[test]

@@ -6,14 +6,15 @@
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
 use super::files;
+use super::live::Live;
 use super::slow::{self, On};
-use super::space::{GRANULE, Space, Wants};
+use super::space::{GRANULE, Sent, Space, Wants};
 use crate::system::pieces;
 use crate::title::get;
 
@@ -28,6 +29,16 @@ struct Seen {
 
 /// Its bind bit for constants: the object then has a view record of its own.
 const CONSTANTS: u16 = 4;
+/// A buffer of fewer bytes is copied sooner than looked at.
+const SMALL: u64 = 8 << 10;
+static KNOWN: Live = Live::new("LARP_PC_KNOWN_BUFFERS");
+
+/// `LARP_PC_KNOWN_CHECK=1`: looks whether the card has what it is taken to have.
+fn checked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_KNOWN_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The memory flags that say it lies inside another object's bytes.
 const INSIDE: u16 = 0x2040;
 
@@ -89,6 +100,8 @@ pub(crate) struct Buffers {
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
     moved: Box<dyn Fn(u64, u64) + Send + Sync>,
+    /// Of buffers that are written again and again what the card has, by address.
+    again: Mutex<HashMap<u64, Arc<Mutex<Sent>>>>,
     counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
@@ -111,6 +124,10 @@ struct Counts {
     bytes: AtomicU64,
     filled: AtomicU64,
     microseconds: AtomicU64,
+    /// Bytes the card had already; pieces that were looked at again, and those that were others.
+    spared: AtomicU64,
+    looked: AtomicU64,
+    other: AtomicU64,
 }
 
 /// Whether the processor may read all of the bytes, of which there are some.
@@ -124,7 +141,7 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), whys: Mutex::default() }
+        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, again: Mutex::default(), counts: Counts::default(), whys: Mutex::default() }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -164,11 +181,45 @@ impl Buffers {
     /// # Safety
     /// `from` is readable for `len` bytes.
     unsafe fn put(&self, address: u64, from: usize, len: u64) {
+        if super::census::on() {
+            // SAFETY: the caller's.
+            unsafe { super::census::sent("", address, from, len) };
+        }
         // SAFETY: the caller's.
         match unsafe { self.space.write(address, from as *const u8, len) } {
             Ok(()) => _ = self.counts.bytes.fetch_add(len, Relaxed),
             Err(why) => self.why(&why),
         }
+    }
+
+    /// The same for a buffer that is written again and again, though little in it is new: only that goes. (12/27: the engine never says which part it wrote,
+    /// and of 23.5 MiB a frame 18.7 were on the card already.) `LARP_PC_KNOWN_BUFFERS=0` (live): all goes.
+    ///
+    /// # Safety
+    /// As [`Self::put`].
+    unsafe fn put_new(&self, marks: super::cached::Marks, address: u64, from: usize, len: u64) {
+        let sent = self.again().entry(address).or_default().clone();
+        let mut sent = sent.lock().unwrap_or_else(|e| e.into_inner());
+        if checked() {
+            let (looked, other) = self.space.not_as_sent(marks, &mut sent, 16);
+            self.counts.looked.fetch_add(looked as u64, Relaxed);
+            if other != 0 {
+                self.counts.other.fetch_add(other as u64, Relaxed);
+                self.why(&format!("the card has something else than was sent, in a buffer of {len} bytes"));
+            }
+        }
+        // SAFETY: the caller's.
+        match unsafe { self.space.write_new(marks, address, from as *const u8, len, &mut sent) } {
+            Ok(went) => {
+                self.counts.bytes.fetch_add(went, Relaxed);
+                self.counts.spared.fetch_add(len - went, Relaxed);
+            }
+            Err(why) => self.why(&why),
+        }
+    }
+
+    fn again(&self) -> MutexGuard<'_, HashMap<u64, Arc<Mutex<Sent>>>> {
+        self.again.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether a buffer both use lies in memory that was opened for the card when it was new. Opened later, by its address, a page of streamed memory
@@ -297,8 +348,14 @@ impl Buffers {
         self.counts.parts.fetch_add(u64::from(part), Relaxed);
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
-        // SAFETY: the memory of the lock, or the part of it that was written.
-        unsafe { self.put(address + at, from + at as usize, len) };
+        const TO_WRITE_BY_CARD: u16 = 0x80;
+        let marks = super::MARKS.get().filter(|_| len >= SMALL && s.bind & TO_WRITE_BY_CARD == 0 && KNOWN.get() != Some(0));
+        match marks {
+            // SAFETY: the memory of the lock, or the part of it that was written.
+            Some(&marks) => unsafe { self.put_new(marks, address + at, from + at as usize, len) },
+            // SAFETY: as above.
+            None => unsafe { self.put(address + at, from + at as usize, len) },
+        }
         self.took(began);
     }
 
@@ -329,6 +386,7 @@ impl Buffers {
         }
         let held = self.books().remove(object);
         if let Some((address, len)) = held {
+            self.again().remove(&address);
             self.space.let_go(address, len);
         }
         held.is_some()
@@ -345,6 +403,7 @@ impl Buffers {
         both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
         self.counts.streamed_out.fetch_add(gone.len() as u64, Relaxed);
         for (address, len) in gone {
+            self.again().remove(&address);
             self.space.let_go(address, len);
         }
     }
@@ -385,7 +444,7 @@ impl Buffers {
         let held = self.books().by_object.len();
         format!(
             "buffers: {} made ({} shown in place, {} beside memory of the card's, {} in the frames' data, {} without memory), {} gone, {} streamed out, {held} held; {} unlocks ({} of a part), \
-             {} filled; {} MiB copied, {:.1} ms; {:?}",
+             {} filled; {} MiB copied, {} MiB not (the card had them; looked at again: {} pieces of 256 bytes, {} others), {:.1} ms; {:?}",
             n(&c.made),
             n(&c.shown),
             n(&c.beside),
@@ -397,6 +456,9 @@ impl Buffers {
             n(&c.parts),
             n(&c.filled),
             n(&c.bytes) >> 20,
+            n(&c.spared) >> 20,
+            n(&c.looked),
+            n(&c.other),
             n(&c.microseconds) as f64 / 1000.0,
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
         )

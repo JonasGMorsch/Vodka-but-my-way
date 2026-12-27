@@ -9,7 +9,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use super::live::Live;
 
 static HELPERS: Live = Live::new("LARP_PC_FRAME_HELPERS");
-const USUAL: usize = 3;
+/// (Three brought a frame's data to the card in 1.55 ms in place of 3.7, and not one more picture a second: nobody waited for it. 12/27, session n8.)
+const USUAL: usize = 0;
 const MOST: usize = 8;
 
 /// A piece of work: `run(0)` to `run(parts - 1)`, each once.
@@ -65,7 +66,11 @@ fn help() {
 
 /// Calls `run` with 0 to `parts - 1`, on this thread and the helpers', and returns when all are done.
 pub(super) fn each(parts: usize, run: &(dyn Fn(usize) + Sync)) {
-    let helpers = HELPERS.get().map_or(USUAL, |n| n as usize).min(MOST).min(parts.saturating_sub(1));
+    with(HELPERS.get().map_or(USUAL, |n| n as usize), parts, run);
+}
+
+pub(super) fn with(helpers: usize, parts: usize, run: &(dyn Fn(usize) + Sync)) {
+    let helpers = helpers.min(MOST).min(parts.saturating_sub(1));
     if helpers == 0 {
         return (0..parts).for_each(run);
     }
@@ -103,9 +108,10 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..3 {
                 s.spawn(|| {
+                    // (Whatever is usual, here some help.)
                     for parts in (0..200).cycle().take(2000) {
                         let done: Vec<_> = (0..parts).map(|_| AtomicUsize::new(0)).collect();
-                        each(parts, &|i| _ = done[i].fetch_add(1, Relaxed));
+                        with(3, parts, &|i| _ = done[i].fetch_add(1, Relaxed));
                         assert!(done.iter().all(|d| d.load(Relaxed) == 1));
                     }
                 });
