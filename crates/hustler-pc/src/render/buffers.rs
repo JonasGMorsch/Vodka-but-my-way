@@ -15,7 +15,7 @@ use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use super::files;
 use super::live::Live;
 use super::slow::{self, On};
-use super::space::{GRANULE, Sent, Space, Wants};
+use super::space::{GRANULE, PAGE, Sent, Space, Wants};
 use crate::system::pieces;
 use crate::title::get;
 
@@ -35,6 +35,8 @@ const TO_WRITE_BY_CARD: u16 = 0x80;
 /// A buffer of fewer bytes is copied sooner than looked at.
 const SMALL: u64 = 8 << 10;
 static KNOWN: Live = Live::new("LARP_PC_KNOWN_BUFFERS");
+/// `LARP_PC_KNOWN_PAGES=0`: what somebody else wrote is known of 64 KiB at a time, not of 4.
+static PAGES: Live = Live::new("LARP_PC_KNOWN_PAGES");
 
 /// `LARP_PC_KNOWN_CHECK=1`: looks whether the card has what it is taken to have.
 fn checked() -> bool {
@@ -169,6 +171,9 @@ struct Counts {
     bytes: AtomicU64,
     filled: AtomicU64,
     microseconds: AtomicU64,
+    /// Bytes copied when a buffer was made; and at an unlock without a look: of small ones, of those the card writes.
+    at_making: AtomicU64,
+    as_they_are: [AtomicU64; 2],
     /// Bytes the card had already; pieces that were looked at again, and those that were others.
     spared: AtomicU64,
     looked: AtomicU64,
@@ -254,7 +259,7 @@ impl Buffers {
             }
         }
         // SAFETY: the caller's.
-        match unsafe { self.space.write_new(marks, address, from as *const u8, len, &mut sent) } {
+        match unsafe { self.space.write_new(marks, address, from as *const u8, len, if PAGES.get() == Some(0) { GRANULE } else { PAGE }, &mut sent) } {
             Ok(went) => {
                 self.counts.bytes.fetch_add(went, Relaxed);
                 self.counts.spared.fetch_add(len - went, Relaxed);
@@ -333,6 +338,7 @@ impl Buffers {
                     if readable(s.address, s.len) {
                         // SAFETY: just looked.
                         unsafe { self.put(s.address, s.address as usize, s.len) };
+                        self.counts.at_making.fetch_add(s.len, Relaxed);
                     } else {
                         self.why("memory the processor cannot read");
                     }
@@ -397,8 +403,11 @@ impl Buffers {
         match marks {
             // SAFETY: the memory of the lock, or the part of it that was written.
             Some(&marks) => unsafe { self.put_new(marks, address + at, from + at as usize, len) },
-            // SAFETY: as above.
-            None => unsafe { self.put(address + at, from + at as usize, len) },
+            None => {
+                self.counts.as_they_are[usize::from(s.bind & TO_WRITE_BY_CARD != 0)].fetch_add(len, Relaxed);
+                // SAFETY: as above.
+                unsafe { self.put(address + at, from + at as usize, len) }
+            }
         }
         self.took(began);
     }
@@ -507,7 +516,16 @@ impl Buffers {
             n(&c.other),
             n(&c.microseconds) as f64 / 1000.0,
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
-        )
+        ) + &{
+            let [first, lies, card, others, new, ends] = self.space.counts.went.each_ref().map(|v| n(v) >> 20);
+            format!(
+                "; copied, MiB: {} at the making, {} small, {} of buffers the card writes; at unlocks: {first} seen first, {lies} lie otherwise, {card} where the card wrote, {others} where somebody else wrote, \
+                 {new} new, {ends} ends",
+                n(&c.at_making) >> 20,
+                n(&c.as_they_are[0]) >> 20,
+                n(&c.as_they_are[1]) >> 20,
+            )
+        }
     }
 }
 
