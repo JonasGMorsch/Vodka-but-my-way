@@ -1127,7 +1127,8 @@ impl Views {
         self.unborn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The engine wrote a view for one draw at `record`: into `slot` of the ring. `false`: the slot shows nothing.
+    /// The engine wrote a view for one draw at `record`: into `slot` of the ring. `true`: another record that says the same may be shown by the slot too, as
+    /// long as the list is recorded (it only reads bytes; what a writer does is noted for each, and a texture may come meanwhile).
     ///
     /// # Safety
     /// As [`Self::record`].
@@ -1137,13 +1138,19 @@ impl Views {
         match unsafe { self.read(record) } {
             Some(r) => {
                 self.describe(slot, &r);
-                true
+                matches!(r, Says::Shader { .. } | Says::Placed { unordered: false, .. }) && self.va(slot) != 0
             }
             None => {
                 self.null(slot, 4);
                 false
             }
         }
+    }
+
+    /// The record of a view of memory for one draw, as the device writes it.
+    #[cfg(test)]
+    pub(crate) fn placed(&self, resource: &[u32; 14], desc: &[u32; 16]) -> Option<Words> {
+        records::placed(&self.shapes, false, resource, desc, records::NOWHERE)
     }
 
     /// The bytes a view made for one draw shows, if it is one of raw bytes for shaders to read: their address and number.

@@ -233,6 +233,8 @@ counts! {
     /// Words of tables taken over from the way they were, and root arguments nothing was asked for again.
     words_kept,
     arguments_kept,
+    /// Views for single draws that another draw of the list had made.
+    views_again,
     ready_copied,
     /// Tables the engine has made itself, bound anew.
     ready,
@@ -440,7 +442,7 @@ impl Renderer {
         whys.truncate(16);
         format!(
             "recorded: {} draws, {} dispatches ({} of both with arguments of the card's, {} of far windows after a wait), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
-             their quad mask; {} tables of {} words ({} more were the same as before; {} entries stayed, {} were others; {} words and {} root arguments kept), {} ready ones ({} copied); {} runs of views copied, {} kept, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
+             their quad mask; {} tables of {} words ({} more were the same as before; {} entries stayed, {} were others; {} words and {} root arguments kept, {} views of draws again), {} ready ones ({} copied); {} runs of views copied, {} kept, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
              many; {whys:?}",
             n(&c.draws),
             n(&c.dispatches),
@@ -461,6 +463,7 @@ impl Renderer {
             n(&c.cells_new),
             n(&c.words_kept),
             n(&c.arguments_kept),
+            n(&c.views_again),
             n(&c.ready),
             n(&c.ready_copied),
             n(&c.runs),
@@ -651,6 +654,8 @@ pub(crate) struct Recorder {
     tally: Tally,
     /// Graphics, compute.
     sets: [Set; 2],
+    /// What was made of a view for one draw, by the 32 bytes of its record: right as long as the list is recorded.
+    known: Map<[u64; 4], Cell>,
     tables: [[Table; 4]; 2],
     stamps: u64,
     fixed: Fixed,
@@ -735,6 +740,7 @@ impl Recorder {
             tracker: Tracker::default(),
             tally: Tally::default(),
             sets: Default::default(),
+            known: Map::default(),
             tables: Default::default(),
             stamps: 0,
             fixed: Fixed::default(),
@@ -879,6 +885,7 @@ impl Recorder {
         self.worked = false;
         self.calls = 0;
         self.sets = Default::default();
+        self.known.clear();
         self.fixed = Fixed::default();
         self.vertices.clear();
         self.state = 0;
@@ -1968,6 +1975,24 @@ impl Recorder {
         // Made for this draw. Constants stand whole in their record.
         // SAFETY: the caller's: 32 bytes the engine wrote.
         let constants = unsafe { Views::constants_at(record) };
+        // (Three of four such records say what another of the list has said, and a view of its own for each cost 5 ms a frame.)
+        // SAFETY: as above.
+        if constants.is_none()
+            && let Some(&known) = self.known.get(&unsafe { get::<[u64; 4]>(record as usize) })
+        {
+            self.tally.views_again += 1;
+            if keeps() == 2 {
+                // SAFETY: as above.
+                let now = unsafe { r.views.raw_bytes(record) }.map(|(address, len)| {
+                    let address = r.space.title_address(address);
+                    (if address % 16 == 0 { r.space.short(address, len).map_or(0, short_word) } else { 0 }, r.space.va(address))
+                });
+                if now.is_some_and(|now| now != (known.short, known.va)) {
+                    r.why_of("a view was used again that is another now", || format!("{known:x?} {now:x?}"));
+                }
+            }
+            return Cell { record, ..known };
+        }
         let bytes = match constants {
             Some((address, size)) => Some((address, u64::from(size))),
             // SAFETY: as above.
@@ -1985,7 +2010,12 @@ impl Recorder {
                     }
                     r.why_of("constants of a draw the programs cannot name", || format!("{len} bytes at {address:#x}"));
                 }
-                Cell { record, slot: NONE, short, va: r.space.va(address), ..EMPTY }
+                let c = Cell { record, slot: NONE, short, va: r.space.va(address), ..EMPTY };
+                if constants.is_none() && c.va != 0 && keeps() != 0 {
+                    // SAFETY: as above.
+                    self.known.insert(unsafe { get::<[u64; 4]>(record as usize) }, c);
+                }
+                c
             }
             None => Cell { record, slot: NONE, short: 0, va: 0, ..EMPTY },
         }
@@ -2016,7 +2046,9 @@ impl Recorder {
                     self.r.views.copied(slot, va, size);
                 }
                 None => {
-                    self.r.views.transient(slot, c.record);
+                    if self.r.views.transient(slot, c.record) && keeps() != 0 {
+                        self.known.insert(get::<[u64; 4]>(c.record as usize), Cell { record: 0, slot, va: if c.va == 0 { self.r.views.va(slot) } else { c.va }, ..c });
+                    }
                 }
             }
         }

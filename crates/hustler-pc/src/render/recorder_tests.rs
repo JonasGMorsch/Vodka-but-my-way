@@ -537,6 +537,45 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     }
     assert!(lines[0].ends_with(" ARGS [0, 1, 1]") && lines[1].ends_with(" ARGS [1, 1, 1]"), "{list}");
     println!("{list}");
+    // Views for one draw, in records of their own: two that say the same are one view, one that says something else is another, and a new list makes its own.
+    let view = |d: &mut Desk, address: u64, words: [u32; 10]| {
+        let (mut shape, mut desc) = ([0u32; 14], [0u32; 16]);
+        shape[0] = 1;
+        desc[..10].copy_from_slice(&words);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let words = d.r.views.placed(&shape, &desc).expect("a record");
+        d.m.of(words)
+    };
+    d.write(HIGH + 0x600, &[0, 74, 75]);
+    d.write(HIGH + 0x700, &[0, 84, 85]);
+    d.write(HIGH + 0x800, &floats([0.0, 1.5, 0.0, 0.0, 2.25, 0.0, 0.0, 0.0]));
+    d.write(HIGH + 0x900, &floats([0.0, 3.5, 0.0, 0.0, 4.25, 0.0, 0.0, 0.0]));
+    let (raw, typed) = ([39, 1, 0x1688, 0, 0, 0, 64, 0, 1, 0], [2, 1, 0x1688, 0, 0, 0, 8, 0, 0, 0]);
+    let mut own = |d: &mut Desk, at: u64| {
+        let (one, other) = (view(d, HIGH + 0x600 + at, raw), view(d, HIGH + 0x800 + at, typed));
+        d.bind(0, 3, one);
+        d.bind(0, 5, other);
+        // (All of them write to the same place.)
+        d.rec.tracker.memory();
+        d.raise(engine::table_bits(2));
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        d.rec.tell();
+        d.count(|c| &c.views_again)
+    };
+    let mut theirs = want;
+    let start = d.count(|c| &c.views_again);
+    let counts = [0, 0x100, 0, 0x100].map(|at| own(&mut d, at) - start);
+    assert_eq!(counts, [0, 0, 2, 4], "both views of the third and of the fourth had been made");
+    (theirs[2], theirs[15], theirs[9], theirs[17], theirs[10]) = (85, 84, 4.25f32.to_bits(), 4.25f32.to_bits(), 3.5f32.to_bits());
+    assert_eq!(d.results(want.len()), theirs);
+    // (`results` ended the list.)
+    assert_eq!(own(&mut d, 0) - start, 4, "a new list makes its own");
+    (theirs[2], theirs[15], theirs[9], theirs[17], theirs[10]) = (75, 74, 2.25f32.to_bits(), 2.25f32.to_bits(), 1.5f32.to_bits());
+    assert_eq!(d.results(want.len()), theirs);
+    [(3, 7), (5, 9)].iter().for_each(|&(slot, record)| d.bind(0, slot, d.record(record)));
+    d.raise(engine::table_bits(2));
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!(d.results(want.len()), want);
     // A bench (`HUSTLER_BENCH_ARGUMENTS=1`; `LARP_PC_KEEP_CELLS=0`: as it was): what a dispatch costs that has one constant buffer of its own, as nearly all have.
     if std::env::var_os("HUSTLER_BENCH_ARGUMENTS").is_some() {
         let mut best = f64::MAX;
