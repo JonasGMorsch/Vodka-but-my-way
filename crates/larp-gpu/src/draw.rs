@@ -4023,6 +4023,21 @@ impl Drop for State {
     }
 }
 
+/// Clips a title vertex/index buffer view length to the bytes remaining in its
+/// host shadow copy so oversized views never fetch past the D3D12 allocation.
+#[inline]
+fn clipped_input_view_size(room: u64, requested: u32) -> u32 {
+    room.min(u64::from(requested)) as u32
+}
+
+/// Resolves a root CBV GPU address, falling back to the shared zero buffer
+/// when a root CBV was left unset or has no host copy so the slot never keeps
+/// a previous draw's binding.
+#[inline]
+fn fallback_root_cbv_gpu(resolved: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    resolved.or_else(zeros)
+}
+
 impl State {
     /// At final back-list return keep small allocations for reuse.
     /// The host list still owns the uploaded buffers. Hand oversized
@@ -9645,13 +9660,17 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                // Clipped to the host copy's end: a view longer than the
+                // buffer would read past the allocation on the card.
+                let clipped = clipped_input_view_size(shadow.room(v.address), v.size);
+                let room = u64::from(clipped);
+                shadow.refresh(list, v.address, room, Ask::sized(Who::Vertex, room));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: clipped,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies.push((false, shadow, v.address, room));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -9670,15 +9689,18 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            // Clipped to the host copy's end, as for vertex buffers above.
+            let clipped = clipped_input_view_size(shadow.room(v.address), v.size);
+            let room = u64::from(clipped);
+            shadow.refresh(list, v.address, room, Ask::sized(Who::Index, room));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: clipped,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow, v.address, room));
             self.input_index = Some(index_key);
         }
         true
@@ -10595,9 +10617,15 @@ impl State {
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                            return false;
+                        // A root view left unset is undefined: zeros, so the
+                        // slot never keeps a previous draw's binding.
+                        if srv {
+                            if !root_srv_at(&mut self.sent, list, None, param, compute) {
+                                return false;
+                            }
+                        } else if let Some(gpu) = fallback_root_cbv_gpu(None, crate::shadow::zeros) {
+                            // SAFETY: an open list; the zeros buffer never moves.
+                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                         }
                         continue;
                     };
@@ -10621,13 +10649,16 @@ impl State {
                         .and_then(|b| b.view(list, address))
                         .map(|(_, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let gpu = match block {
-                        Some(gpu) => gpu,
+                    let resolved = match block {
+                        Some(gpu) => Some(gpu),
                         None => match root_view(list, &mut self.memo, address, size) {
-                            Ok(Some(gpu)) => gpu,
-                            Ok(None) => continue,
+                            Ok(gpu) => gpu,
                             Err(_) => return false,
                         },
+                    };
+                    // No host copy for it: zeros, never the slot's last binding.
+                    let Some(gpu) = fallback_root_cbv_gpu(resolved, crate::shadow::zeros) else {
+                        continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
@@ -24907,5 +24938,25 @@ mod promoted_stage_cache_tests {
         assert_eq!(state.card_cbv_key, (0, 0, 0, 0, 0, 0));
         assert!(state.card_cbv_gpu_cache.is_empty());
         assert!(state.card_const_raw_srv.is_empty());
+    }
+
+    #[test]
+    fn oversized_input_views_clip_to_shadow_room_and_missing_root_cbvs_fall_back_to_zeros() {
+        assert_eq!(clipped_input_view_size(256, 1024), 256);
+        assert_eq!(clipped_input_view_size(4096, 1024), 1024);
+        assert_eq!(clipped_input_view_size(0, 64), 0);
+        assert_eq!(clipped_input_view_size(u64::MAX, 512), 512);
+
+        let mut zeros_called = false;
+        assert_eq!(
+            fallback_root_cbv_gpu(Some(0x1000), || {
+                zeros_called = true;
+                Some(0x2000)
+            }),
+            Some(0x1000)
+        );
+        assert!(!zeros_called);
+        assert_eq!(fallback_root_cbv_gpu(None, || Some(0x2000)), Some(0x2000));
+        assert_eq!(fallback_root_cbv_gpu(None, || None), None);
     }
 }
