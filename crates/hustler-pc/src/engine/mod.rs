@@ -17,7 +17,7 @@ mod ranges;
 mod records;
 pub mod scene_queue;
 mod tables;
-mod textures;
+pub(crate) mod textures;
 mod unheld;
 mod upscaler;
 mod watchdog;

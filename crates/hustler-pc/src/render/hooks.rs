@@ -996,6 +996,7 @@ impl State {
             tracing::info!("PC renderer: {}", self.left.line());
             tracing::info!("PC renderer: {}", self.stock.line());
             tracing::info!("PC renderer: {}", self.turns.line());
+            tracing::info!("PC renderer: {}", crate::engine::textures::line());
         }
         for line in crate::system::line() {
             tracing::info!("{line}");

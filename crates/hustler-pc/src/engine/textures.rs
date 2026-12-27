@@ -574,13 +574,19 @@ fn set_levels(handle: u64, first: u32) {
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    // SAFETY: the title's job: where its ring is read from and written to.
+    let entries = unsafe {
+        let (from, to, ring) = (get::<u32>(job as usize + 0x68), get::<u32>(job as usize + 0x6C), get::<usize>(job as usize + 0x60));
+        if from <= to || ring == 0 { to.wrapping_sub(from) } else { to + get::<u32>(ring + 0x10) - from }
+    };
     let began = std::time::Instant::now();
     let seq = residency_job(job);
+    let took = began.elapsed().as_micros() as u64;
     let t = at();
     // SAFETY: the title's words; it holds the lock of its jobs around this call.
     unsafe {
         let (frame, next) = (get::<u32>(t.g(t.m.globals.render_frame)), get::<usize>(t.g(t.m.globals.jobs_pending)));
-        if frame_is_full(frame, began.elapsed().as_micros() as u64) && next != 0 && get::<u32>(next + 0x88) <= frame {
+        if frame_is_full(frame, took, entries) && next != 0 && get::<u32>(next + 0x88) <= frame {
             put::<u32>(next + 0x88, frame + 1);
             PUT_OFF.fetch_add(1, Ordering::Relaxed);
         }
@@ -588,23 +594,51 @@ extern "system" fn residency_update(job: u64) -> u64 {
     seq
 }
 
-/// Jobs that were left for the next frame.
-pub(crate) static PUT_OFF: AtomicU64 = AtomicU64::new(0);
+/// Jobs that were left for the next frame; those that were done, their entries and microseconds.
+static PUT_OFF: AtomicU64 = AtomicU64::new(0);
+static JOBS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the last line: the job that took longest (microseconds, and its entries below them), and the most of a frame.
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+static MOST: AtomicU64 = AtomicU64::new(0);
+
+/// For the log. (The longest job says whether the limit can hold at all: a job is never cut.)
+pub(crate) fn line() -> String {
+    let [jobs, entries, us] = JOBS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let (longest, most) = (LONGEST.swap(0, Ordering::Relaxed), MOST.swap(0, Ordering::Relaxed));
+    format!(
+        "texture jobs: {jobs} of {entries} entries in {} ms, {} left for the next frame; since the last line the longest job {} us with {} entries, the most in a frame {most} us",
+        us / 1000,
+        PUT_OFF.load(Ordering::Relaxed),
+        longest >> 32,
+        longest & 0xffff_ffff
+    )
+}
+
+/// The microseconds a frame has had, and which frame.
+struct Spent(AtomicU64);
+
+impl Spent {
+    /// `us` more in `frame`: what it has had by now. (Under the title's lock of its jobs.)
+    fn add(&self, frame: u32, us: u64) -> u64 {
+        let before = self.0.load(Ordering::Relaxed);
+        let spent = if before >> 32 == u64::from(frame) { before & 0xffff_ffff } else { 0 } + us.min(1 << 30);
+        self.0.store(u64::from(frame) << 32 | spent.min(0xffff_ffff), Ordering::Relaxed);
+        spent
+    }
+}
 
 /// Whether the jobs of this frame have had their time, with one that took `us` microseconds. The render thread does them, up to 9 ms of them in a frame
 /// when the camera begins to move; what is left waits for the next frame with the levels it has. One job is done in every frame, however long it takes.
 /// (After larp-more-better's frame budget, GPL-3.0-or-later.) `LARP_PC_TEXTURE_JOBS_US=<n>`: another time; 0: all at once, as before.
-fn frame_is_full(frame: u32, us: u64) -> bool {
+fn frame_is_full(frame: u32, us: u64, entries: u32) -> bool {
     static SET: crate::render::live::Live = crate::render::live::Live::new("LARP_PC_TEXTURE_JOBS_US");
-    static SPENT: AtomicU64 = AtomicU64::new(0);
+    static SPENT: Spent = Spent(AtomicU64::new(0));
+    let spent = SPENT.add(frame, us);
+    JOBS.iter().zip([1, u64::from(entries), us]).for_each(|(n, by)| _ = n.fetch_add(by, Ordering::Relaxed));
+    LONGEST.fetch_max(us << 32 | u64::from(entries), Ordering::Relaxed);
+    MOST.fetch_max(spent, Ordering::Relaxed);
     let most = SET.get().unwrap_or(3000);
-    if most == 0 || frame == 0 || frame == u32::MAX {
-        return false;
-    }
-    let before = SPENT.load(Ordering::Relaxed);
-    let spent = if before >> 32 == u64::from(frame) { before & 0xffff_ffff } else { 0 } + us.min(1 << 30);
-    SPENT.store(u64::from(frame) << 32 | spent.min(0xffff_ffff), Ordering::Relaxed);
-    spent >= most
+    most != 0 && frame != 0 && frame != u32::MAX && spent >= most
 }
 
 fn residency_job(job: u64) -> u64 {
@@ -2700,6 +2734,18 @@ mod row_tests {
         let handle = layer::hand_out_loaded(&layer::Loaded { desc: [0; 14], memory: bytes.as_ptr() as usize, size: bytes.len() as u64, row_prefix_len });
         layer::field_names(handle, true);
         handle
+    }
+
+    #[test]
+    fn a_frame_has_its_share_of_the_jobs_and_the_next_one_begins_anew() {
+        let spent = Spent(AtomicU64::new(0));
+        assert_eq!([1000, 1500, 600].map(|us| spent.add(7, us)), [1000, 2500, 3100]);
+        assert_eq!([9000, 1].map(|us| spent.add(8, us)), [9000, 9001]);
+        // (However long one took, it does not run into the frame's number.)
+        assert_eq!([u64::MAX; 6].map(|us| spent.add(9, us)).map(|s| s >= 3000), [true; 6]);
+        assert_eq!(spent.add(10, 5), 5);
+        // One job always runs; it is the one behind it that waits.
+        assert!(frame_is_full(3, 3000, 1) && !frame_is_full(4, 2999, 1) && frame_is_full(4, 1, 1) && !frame_is_full(0, 9000, 1));
     }
 
     #[test]
