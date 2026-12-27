@@ -1511,7 +1511,7 @@ mod tests {
         assert!(!card_has_room(0, gb(14), 0), "no figures");
         for (limit, retain, kept) in [(CARD_SPARES, true, 2), (0, false, 1), (UPLOAD_LIMIT, false, 1)] {
             let mut heaps: Vec<_> = (0..5).map(|_| {
-                Some(Heap { heap: (), size: 64, free: BTreeMap::new(), free_bytes: 0, empty_since: None })
+                Some(Heap { heap: (), size: 64, free: BTreeMap::new(), free_bytes: 0, span_limit: 0, empty_since: None })
             }).collect();
             for i in 0..heaps.len() {
                 if let (Some(extra), _) = return_piece(&mut heaps, Kind::Card, i, 0, 64, (limit, retain), || i as u64) {

@@ -30634,7 +30634,7 @@ mod line_wait_lock_tests {
 
     #[test]
     fn release_submission_lock_drops_submission_guard_immediately() {
-        let submission = Mutex::new([0u64; 2]);
+        let submission = larp_core::sync::Mutex::new([0u64; 2]);
         let guard = SubmissionGuard::<()>::lock(&submission);
         assert!(submission.try_lock().is_err());
         release_submission_lock(guard);
