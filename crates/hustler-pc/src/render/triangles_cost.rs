@@ -16,17 +16,25 @@ const GROUPS: u32 = 8192;
 #[test]
 #[ignore = "a measurement"]
 fn what_a_small_triangle_costs() {
-    measure(false);
+    measure(false, false);
 }
 
 /// The same triangles in eight parts, with between them what stands between two of our lists ([`super::layouts::a_border`]), in the kinds of targets the game has.
 #[test]
 #[ignore = "a measurement"]
 fn what_a_border_costs() {
-    measure(true);
+    measure(true, false);
 }
 
-fn measure(borders: bool) {
+/// Many small draws with the same pipelines in different orders: what a change of pipeline costs where draws take their time, as in the geometry pass (12/27/2026: 4,874
+/// draws of it change their programs 1,308 times, and would 162 times if each list were sorted). Mesh draws told directly, or by numbers alone; nothing else.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_change_costs() {
+    measure(true, true);
+}
+
+fn measure(borders: bool, changes: bool) {
     let Some(gpu) = Gpu::get() else { return };
     let d = &gpu.device;
     let device: ID3D12Device2 = d.cast().unwrap();
@@ -128,40 +136,110 @@ fn measure(borders: bool) {
         let (times, counts) = (times.unwrap(), counts.unwrap());
         let answers = committed(d, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
         let rate = gpu.queue.GetTimestampFrequency().unwrap() as f64;
+        let mut plain = 0.0;
+        let made = |ms: &Vec<u8>, ps: &Vec<u8>| -> ID3D12PipelineState {
+            let mut s = Stream::default();
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw());
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(&ms));
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(&ps));
+            s.add(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+                D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+            );
+            let test = D3D12_DEPTH_STENCIL_DESC1 {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                ..Default::default()
+            };
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, test);
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_D32_FLOAT);
+            let mut formats = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 6, ..Default::default() };
+            formats.RTFormats[..6].copy_from_slice(&kinds);
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 });
+            let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of_val(&s.0[..]), pPipelineStateSubobjectStream: s.0.as_mut_ptr().cast() };
+            device.CreatePipelineState(&desc).unwrap()
+        };
+        if changes {
+            const DRAWS: u32 = 3200;
+            const KINDS: usize = 16;
+            let said = [D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, ..Default::default() }];
+            let of = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: said.as_ptr(), NodeMask: 0 };
+            let mut own: Option<ID3D12CommandSignature> = None;
+            d.CreateCommandSignature(&of, None, &mut own).unwrap();
+            let own = own.unwrap();
+            let numbers = committed(d, D3D12_HEAP_TYPE_DEFAULT, 64 << 10, D3D12_RESOURCE_FLAG_NONE);
+            for (groups, size, turns) in [(1u32, 1.0f32, 40u32), (4, 1.0, 40), (4, 3.0, 40), (4, 1.0, 160)] {
+                let bytes: Vec<u8> = (0..DRAWS).flat_map(|_| [groups, 1, 1]).flat_map(u32::to_le_bytes).collect();
+                gpu.write_buffer(&numbers, 0, &bytes);
+                // Sixteen that differ in what the corners hand on and in the pixel program.
+                let all: Vec<_> = (0..KINDS as u32)
+                    .map(|k| {
+                        let handed = 4 + k % 8;
+                        made(&mesh(handed, size, 0).unwrap(), &pixel(handed, turns + k).unwrap())
+                    })
+                    .collect();
+                for indirect in [false, true] {
+                    // How many draws in a row have the same pipeline.
+                    for row in [DRAWS / KINDS as u32, 32, 8, 4, 2, 1] {
+                        let mut took: Vec<f64> = (0..9)
+                            .map(|_| {
+                                gpu.run(|l| {
+                                    l.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+                                    l.OMSetRenderTargets(6, Some(views.as_ptr()), false, Some(&dsv));
+                                    l.RSSetViewports(&[D3D12_VIEWPORT { Width: W as f32, Height: H as f32, MaxDepth: 1.0, ..Default::default() }]);
+                                    l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: W as i32, bottom: H as i32 }]);
+                                    l.SetGraphicsRootSignature(&root);
+                                    l.EndQuery(&times, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                                    for n in 0..DRAWS {
+                                        if n % row == 0 {
+                                            l.SetPipelineState(&all[(n / row) as usize % KINDS]);
+                                        }
+                                        if indirect {
+                                            l.ExecuteIndirect(&own, 1, &numbers, u64::from(n) * 12, None, 0);
+                                        } else {
+                                            l.DispatchMesh(groups, 1, 1);
+                                        }
+                                    }
+                                    l.EndQuery(&times, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                                    l.ResolveQueryData(&times, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &answers, 0);
+                                });
+                                let a = gpu.read_buffer(&answers, 0, 16);
+                                let t = a.as_ptr().cast::<[u64; 2]>().read_unaligned();
+                                (t[1] - t[0]) as f64 / rate * 1e9
+                            })
+                            .collect();
+                        took.sort_by(f64::total_cmp);
+                        if row == DRAWS / KINDS as u32 {
+                            plain = took[4];
+                        }
+                        let more = f64::from(DRAWS / row) - KINDS as f64;
+                        println!(
+                            "{groups} groups, side {size}, {turns} turns, {}, {row:3} in a row: {:.3} ms, {:4.0} ns a draw, {:4.0} ns a change",
+                            if indirect { "by numbers" } else { "told      " },
+                            took[4] / 1e6,
+                            took[4] / f64::from(DRAWS),
+                            if more > 0.0 { (took[4] - plain) / more } else { 0.0 }
+                        );
+                    }
+                }
+            }
+            println!("{:?}", gpu.complaints());
+            return;
+        }
         println!("size: pixels a triangle's side; {} triangles each", GROUPS * 128);
         let sizes = [(1u32, 4u32), (11, 4), (1, 80), (11, 80)].into_iter().flat_map(|(h, t)| [1.0f32, 1.5, 3.0].map(|s| (h, t, s, 0u32)));
         let values = [2u32, 4, 6, 8, 11, 14].map(|h| (h, 40u32, 1.5f32, 0u32));
         let culled = [1u32, 2].into_iter().flat_map(|c| [4u32, 11].map(|h| (h, 40u32, 1.5f32, c)));
         let all: Vec<_> = if borders { vec![(8, 40, 1.5, 0), (8, 40, 3.0, 0)] } else { sizes.chain(values).chain(culled).collect() };
         let ways: &[(u32, u32)] = if borders { &[(1, 0), (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 6), (8, 0)] } else { &[(1, 0)] };
-        let mut plain = 0.0;
         for (handed, turns, size, cull) in all {
             let Some(ps) = pixel(handed, turns) else { return };
             {
                 let ms = mesh(handed, size, cull).unwrap();
-                let mut s = Stream::default();
-                s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw());
-                s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(&ms));
-                s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-                s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(&ps));
-                s.add(
-                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
-                    D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
-                );
-                let test = D3D12_DEPTH_STENCIL_DESC1 {
-                    DepthEnable: true.into(),
-                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
-                    DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
-                    ..Default::default()
-                };
-                s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, test);
-                s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_D32_FLOAT);
-                let mut formats = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 6, ..Default::default() };
-                formats.RTFormats[..6].copy_from_slice(&kinds);
-                s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
-                s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 });
-                let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of_val(&s.0[..]), pPipelineStateSubobjectStream: s.0.as_mut_ptr().cast() };
-                let pipeline: ID3D12PipelineState = device.CreatePipelineState(&desc).unwrap();
+                let pipeline = made(&ms, &ps);
                 for (seen, &(parts, how)) in [true, false].into_iter().flat_map(|seen| ways.iter().map(move |w| (seen, w))) {
                     let mut took: Vec<(f64, D3D12_QUERY_DATA_PIPELINE_STATISTICS1)> = (0..9)
                         .map(|_| {
