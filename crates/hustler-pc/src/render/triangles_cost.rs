@@ -16,6 +16,17 @@ const GROUPS: u32 = 8192;
 #[test]
 #[ignore = "a measurement"]
 fn what_a_small_triangle_costs() {
+    measure(false);
+}
+
+/// The same triangles in eight parts, with between them what stands between two of our lists ([`super::layouts::a_border`]), in the kinds of targets the game has.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_border_costs() {
+    measure(true);
+}
+
+fn measure(borders: bool) {
     let Some(gpu) = Gpu::get() else { return };
     let d = &gpu.device;
     let device: ID3D12Device2 = d.cast().unwrap();
@@ -94,10 +105,16 @@ fn what_a_small_triangle_costs() {
         let step = d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
         let first = rtvs.GetCPUDescriptorHandleForHeapStart();
         let views: Vec<_> = (0..6).map(|i| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + i * step }).collect();
+        let kinds: [DXGI_FORMAT; 6] = if borders {
+            [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
+        } else {
+            [DXGI_FORMAT_R8G8B8A8_UNORM; 6]
+        };
         let targets: Vec<_> = views
             .iter()
-            .map(|v| {
-                let t = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, 0.0);
+            .zip(kinds)
+            .map(|(v, kind)| {
+                let t = texture(kind, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, 0.0);
                 d.CreateRenderTargetView(&t, None, *v);
                 t
             })
@@ -115,7 +132,10 @@ fn what_a_small_triangle_costs() {
         let sizes = [(1u32, 4u32), (11, 4), (1, 80), (11, 80)].into_iter().flat_map(|(h, t)| [1.0f32, 1.5, 3.0].map(|s| (h, t, s, 0u32)));
         let values = [2u32, 4, 6, 8, 11, 14].map(|h| (h, 40u32, 1.5f32, 0u32));
         let culled = [1u32, 2].into_iter().flat_map(|c| [4u32, 11].map(|h| (h, 40u32, 1.5f32, c)));
-        for (handed, turns, size, cull) in sizes.chain(values).chain(culled) {
+        let all: Vec<_> = if borders { vec![(8, 40, 1.5, 0), (8, 40, 3.0, 0)] } else { sizes.chain(values).chain(culled).collect() };
+        let ways: &[(u32, u32)] = if borders { &[(1, 0), (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 6), (8, 0)] } else { &[(1, 0)] };
+        let mut plain = 0.0;
+        for (handed, turns, size, cull) in all {
             let Some(ps) = pixel(handed, turns) else { return };
             {
                 let ms = mesh(handed, size, cull).unwrap();
@@ -137,12 +157,12 @@ fn what_a_small_triangle_costs() {
                 s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, test);
                 s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_D32_FLOAT);
                 let mut formats = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 6, ..Default::default() };
-                formats.RTFormats[..6].fill(DXGI_FORMAT_R8G8B8A8_UNORM);
+                formats.RTFormats[..6].copy_from_slice(&kinds);
                 s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
                 s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 });
                 let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of_val(&s.0[..]), pPipelineStateSubobjectStream: s.0.as_mut_ptr().cast() };
                 let pipeline: ID3D12PipelineState = device.CreatePipelineState(&desc).unwrap();
-                for seen in [true, false] {
+                for (seen, &(parts, how)) in [true, false].into_iter().flat_map(|seen| ways.iter().map(move |w| (seen, w))) {
                     let mut took: Vec<(f64, D3D12_QUERY_DATA_PIPELINE_STATISTICS1)> = (0..9)
                         .map(|_| {
                             gpu.run(|l| {
@@ -154,7 +174,13 @@ fn what_a_small_triangle_costs() {
                                 l.SetPipelineState(&pipeline);
                                 l.BeginQuery(&counts, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
                                 l.EndQuery(&times, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                                l.DispatchMesh(GROUPS, 1, 1);
+                                for part in 0..parts {
+                                    if part != 0 && how != 0 {
+                                        let colours: Vec<usize> = targets.iter().map(|t| t.as_raw() as usize).collect();
+                                        super::layouts::a_border(l, &colours, depth.as_raw() as usize, how);
+                                    }
+                                    l.DispatchMesh(GROUPS / parts, 1, 1);
+                                }
                                 l.EndQuery(&times, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                                 l.EndQuery(&counts, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
                                 l.ResolveQueryData(&times, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &answers, 0);
@@ -167,6 +193,13 @@ fn what_a_small_triangle_costs() {
                         .collect();
                     took.sort_by(|a, b| a.0.total_cmp(&b.0));
                     let (ns, c) = &took[4];
+                    if borders {
+                        if how == 0 && parts == 8 {
+                            plain = *ns;
+                        }
+                        println!("size {size}, {}, {parts} parts, between them {how}: {:.3} ms, {:.1} us a border", if seen { "seen" } else { "hidden" }, ns / 1e6, (ns - plain) / 7e3);
+                        continue;
+                    }
                     println!(
                         "corners hand on {handed:2}, pixels {turns:2} turns, size {size}, cull {cull}: {} {:6.3} ms, {:6.3} ns a triangle, {:5.2} pixels shaded a triangle",
                         if seen { "seen  " } else { "hidden" },

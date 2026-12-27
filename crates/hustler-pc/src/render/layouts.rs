@@ -386,6 +386,21 @@ fn put(list: &ID3D12GraphicsCommandList7, wait: Wait, textures: &[D3D12_TEXTURE_
     !groups.is_empty()
 }
 
+/// What stands between two lists that draw into the same targets (a measurement): 1 all of it, as [`Tracker`] writes it; 2 the way home and back without the
+/// wait for everything; 3 that wait alone; 4 a wait for programs alone; 5 all of it for the depth alone, 6 for the colours alone.
+#[cfg(test)]
+pub(crate) fn a_border(list: &ID3D12GraphicsCommandList7, colours: &[usize], depth: usize, how: u32) {
+    let colours = colours.iter().filter(|_| matches!(how, 1 | 2 | 6)).map(|&t| (t, Layout::Target));
+    let all: Vec<_> = colours.chain((matches!(how, 1 | 2 | 5)).then_some((depth, Layout::Depth))).collect();
+    put(list, Wait::Nothing, &all.iter().map(|&(t, l)| barrier(t, l, Layout::Home, None)).collect::<Vec<_>>());
+    let wait = match how {
+        1 | 3 | 5 | 6 => Wait::Everything,
+        4 => Wait::Programs,
+        _ => Wait::Nothing,
+    };
+    put(list, wait, &all.iter().map(|&(t, l)| barrier(t, Layout::Home, l, None)).collect::<Vec<_>>());
+}
+
 /// Copies something into a whole texture that is at home, and leaves it there.
 #[cfg(test)]
 pub(crate) fn fill_at_home(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, copy: impl FnOnce(&ID3D12GraphicsCommandList7)) {
