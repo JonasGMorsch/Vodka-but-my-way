@@ -5,7 +5,8 @@
 //! ([`super::submit`] knows), the time between two of them is added to what the work was. Nothing waits for a timestamp. Work of two kinds that
 //! overlaps on the card counts for the later one, and a queue's time holds whatever the other queue's work took from it.
 //!
-//! `LARP_PC_RENDER_TIMES_FILE=<file>`: one line for each frame too, to look at the slow ones by themselves ([`Frames`]).
+//! `LARP_PC_RENDER_TIMES_FILE=<file>`: one line for each frame too, to look at the slow ones by themselves ([`Frames`]). With `LARP_PC_RENDER_COUNTS=1` one for
+//! each stretch of draws as well, with what the card counted in it ([`Counts`]).
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -51,6 +52,51 @@ pub(crate) struct Clock {
     sums: Mutex<Sums>,
     names: Mutex<HashMap<u64, String>>,
     frames: Option<Mutex<Frames>>,
+    counts: Option<Counts>,
+}
+
+/// What the card counted in stretches of draws, to tell what their time goes to. In the file of single frames: `G <kind> <ms> <draws> <threads of mesh programs>
+/// <triangles> <of them not cut away> <pixels shaded>`.
+struct Counts {
+    heap: ID3D12QueryHeap,
+    answers: ID3D12Resource,
+    seen: usize,
+    /// Of each list: whether the last one still counts, and for each its mark and its draws.
+    lists: Vec<Mutex<(bool, Vec<(usize, u64)>)>>,
+}
+
+impl Counts {
+    /// Stretches of a list at most.
+    const EACH: usize = 8;
+    const SIZE: usize = size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>();
+
+    fn new(device: &ID3D12Device) -> Result<Counts, String> {
+        let count = (LISTS * Self::EACH) as u32;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = super::space::buffer_desc(u64::from(count) * Self::SIZE as u64, D3D12_RESOURCE_FLAG_NONE);
+        let (mut queries, mut answers): (Option<ID3D12QueryHeap>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: plain creations; the descriptions live for the calls. The buffer stays mapped as long as it lives.
+        unsafe {
+            let of = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: count, NodeMask: 0 };
+            device.CreateQueryHeap(&of, &mut queries).map_err(err("counts"))?;
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut answers)
+                .map_err(err("room for counts"))?;
+            let (heap, answers) = (queries.ok_or("no counts")?, answers.ok_or("no room for counts")?);
+            let mut seen = std::ptr::null_mut();
+            answers.Map(0, None, Some(&mut seen)).map_err(err("counts for the processor"))?;
+            Ok(Counts { heap, answers, seen: seen as usize, lists: (0..LISTS).map(|_| Mutex::default()).collect() })
+        }
+    }
+
+    /// The stretch that counts ends here.
+    fn ends(&self, open: &Open, list: &mut (bool, Vec<(usize, u64)>)) {
+        if std::mem::take(&mut list.0) {
+            let n = (open.number * Self::EACH + list.1.len() - 1) as u32;
+            // SAFETY: a list that is open, where this one was begun.
+            unsafe { open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, n) };
+        }
+    }
 }
 
 /// The file of single frames: `F <frame> <ms since the last one> <graphics queue's ms> <compute queue's ms>`, then ` <queue><kind>=<ms>` for each kind
@@ -142,7 +188,7 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), frames: Frames::wanted() })
+            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), frames: Frames::wanted(), counts: None })
         }
     }
 
@@ -152,18 +198,62 @@ impl Clock {
             FULL.fetch_add(1, Relaxed);
         }
         if open.number >= LISTS || open.marks.len() >= MARKS - 1 || open.marks.last() == Some(&kind) {
+            if let Some(c) = self.counts.as_ref().filter(|_| open.number < LISTS) {
+                let mut list = lock(&c.lists[open.number]);
+                if list.0 && let Some(last) = list.1.last_mut() {
+                    last.1 += 1;
+                }
+            }
             return;
+        }
+        if let Some(c) = &self.counts {
+            let mut list = lock(&c.lists[open.number]);
+            if open.marks.is_empty() {
+                *list = Default::default();
+            }
+            c.ends(open, &mut list);
         }
         // SAFETY: a list that is open; a place of its own in the heap.
         unsafe { open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (open.number * MARKS + open.marks.len()) as u32) };
         open.marks.push(kind);
-        lock(&self.names).entry(kind).or_insert_with(name);
+        let mut names = lock(&self.names);
+        let name = names.entry(kind).or_insert_with(name);
+        if let Some(c) = &self.counts
+            && name.starts_with("draws")
+        {
+            let mut list = lock(&c.lists[open.number]);
+            if list.1.len() < Counts::EACH {
+                let n = (open.number * Counts::EACH + list.1.len()) as u32;
+                // SAFETY: a list for graphics that is open; a place of its own in the heap.
+                unsafe { open.list.BeginQuery(&c.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, n) };
+                list.1.push((open.marks.len() - 1, 1));
+                list.0 = true;
+            }
+        }
     }
 
     /// The list is closed next.
     pub(crate) fn close(&self, open: &mut Open) {
         if open.marks.is_empty() {
             return;
+        }
+        if let Some(c) = self.counts.as_ref().filter(|_| open.number < LISTS) {
+            let mut list = lock(&c.lists[open.number]);
+            c.ends(open, &mut list);
+            let first = open.number * Counts::EACH;
+            if !list.1.is_empty() {
+                // SAFETY: a list that is open; the answers have a place for each.
+                unsafe {
+                    open.list.ResolveQueryData(
+                        &c.heap,
+                        D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
+                        first as u32,
+                        list.1.len() as u32,
+                        &c.answers,
+                        (first * Counts::SIZE) as u64,
+                    )
+                };
+            }
         }
         let first = (open.number * MARKS) as u32;
         let count = open.marks.len() as u32;
@@ -192,6 +282,16 @@ impl Clock {
             let mut f = lock(f);
             for (i, &kind) in marks.iter().enumerate() {
                 *f.now.entry((queue, kind)).or_default() += at[i + 1].saturating_sub(at[i]);
+            }
+            if let Some(c) = &self.counts {
+                let list = std::mem::take(&mut *lock(&c.lists[number]));
+                // SAFETY: as above.
+                let says = unsafe { std::slice::from_raw_parts((c.seen as *const D3D12_QUERY_DATA_PIPELINE_STATISTICS1).add(number * Counts::EACH), list.1.len()) };
+                for (&(i, draws), s) in list.1.iter().zip(says).filter(|((i, _), _)| *i < marks.len()) {
+                    let ms = at[i + 1].saturating_sub(at[i]) as f64 / self.rate;
+                    let text = format!("G {:x} {ms:.4} {draws} {} {} {} {}\n", marks[i], s.MSInvocations, s.CInvocations, s.CPrimitives, s.PSInvocations);
+                    let _ = f.file.write_all(text.as_bytes());
+                }
             }
         }
         let q = &mut s.queues[queue];
@@ -270,7 +370,11 @@ pub(crate) fn start(device: &ID3D12Device) {
         if wanted() == 0 {
             return None;
         }
-        Clock::new(device).inspect_err(|why| tracing::warn!(why, "PC renderer: no clock of the card's")).ok()
+        let mut clock = Clock::new(device).inspect_err(|why| tracing::warn!(why, "PC renderer: no clock of the card's")).ok()?;
+        if clock.frames.is_some() && std::env::var("LARP_PC_RENDER_COUNTS").is_ok_and(|v| v.trim() == "1") {
+            clock.counts = Counts::new(device).inspect_err(|why| tracing::warn!(why, "PC renderer: no counts of the card's")).ok();
+        }
+        Some(clock)
     });
 }
 
