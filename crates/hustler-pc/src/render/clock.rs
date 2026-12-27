@@ -103,7 +103,8 @@ impl Counts {
 
 /// The file of single frames: `F <frame> <ms from the end of the last one to its own on the graphics queue> <graphics queue's ms> <compute queues' ms>`, then
 /// ` <queue><kind>=<ms>` for each kind that took a hundredth of a millisecond, and what its structures were made of ([`MADE`]); `K <kind> <name>` before a kind is there the
-/// first time. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
+/// first time. `W <frame> <ms> <kind before> <kind behind> <how far into the frame, ms>`: the graphics queue did nothing between two of its lists for a tenth of a
+/// millisecond and more. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
 /// frames: a long frame had half of the next one in it, and every pass seemed to take longer in it.)
 struct Frames {
     file: std::io::BufWriter<std::fs::File>,
@@ -121,6 +122,8 @@ struct Frame {
     busy: [u64; 2],
     ended: u64,
     made: [u64; 7],
+    /// Pauses between lists of the graphics queue: ticks, the kinds before and behind, and when.
+    pauses: Vec<(u64, u64, u64, u64)>,
 }
 
 /// The frame that is recorded now, for [`Clock::mark`].
@@ -164,6 +167,9 @@ impl Frames {
                 text += &format!("K {kind:x} {}\n", names.get(kind).map_or("?", |n| n.as_str()));
             }
         }
+        for (ticks, before, behind, at) in &frame.pauses {
+            text += &format!("W {number} {:.3} {before:x} {behind:x} {:.3}\n", ms(*ticks), ms(at.saturating_sub(self.ended)));
+        }
         let took = if self.ended == 0 { 0 } else { frame.ended.saturating_sub(self.ended) };
         self.ended = self.ended.max(frame.ended);
         text += &format!("F {number} {:.3} {:.3} {:.3}", ms(took), ms(frame.busy[0]), ms(frame.busy[1]));
@@ -192,6 +198,8 @@ struct Queue {
     last: u64,
     busy: u64,
     lists: u64,
+    /// What the last list ended with.
+    kind: u64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -336,11 +344,17 @@ impl Clock {
             (q.first, q.last) = (from, from);
         }
         q.lists += 1;
+        let (still, before) = (from.saturating_sub(q.last), std::mem::replace(&mut q.kind, marks[marks.len() - 1]));
         let busy = to.saturating_sub(from.max(q.last));
         q.busy += busy;
         q.last = q.last.max(to);
         if let Some(f) = &self.frames {
-            lock(f).now.entry(self.begun[number].load(Relaxed)).or_default().busy[queue] += busy;
+            let mut f = lock(f);
+            let frame = f.now.entry(self.begun[number].load(Relaxed)).or_default();
+            frame.busy[queue] += busy;
+            if queue == 0 && still as f64 / self.rate >= 0.1 {
+                frame.pauses.push((still, before, marks[0], from));
+            }
         }
     }
 
