@@ -2465,6 +2465,46 @@ pub(crate) mod tests {
         made.unwrap()
     }
 
+    /// Each pair's twin for many draws in one call, made by the driver; and why some are not. `LARP_PC_RUNS_FILE`, `HUSTLER_TWINS_PACK`, `HUSTLER_TWINS_LIST` (a list of
+    /// pipelines), `HUSTLER_TWINS_EACH` (one pair of so many).
+    #[test]
+    #[ignore = "needs a pack, a list of the game's pipelines and the joined forms"]
+    fn every_pair_has_a_twin_the_driver_takes() {
+        let named = |name: &str| std::path::PathBuf::from(std::env::var(name).unwrap());
+        let device = chosen_device(false);
+        let pack = Arc::new(Pack::open(&named("HUSTLER_TWINS_PACK")).unwrap());
+        let pipelines = Pipelines::new(&device, pack.clone(), 0).unwrap();
+        let each: usize = std::env::var("HUSTLER_TWINS_EACH").map_or(1, |v| v.parse().unwrap());
+        let mut seen = std::collections::BTreeSet::new();
+        let all = created::pipelines(&named("HUSTLER_TWINS_LIST")).unwrap();
+        let pairs: Vec<&Pipeline> = all.iter().filter(|p| p.mesh.is_some() && seen.insert((p.mesh, p.pixel))).step_by(each).collect();
+        let (next, said) = (AtomicU64::new(0), Mutex::new(BTreeMap::<String, (usize, String)>::new()));
+        std::thread::scope(|s| {
+            for _ in 0..32 {
+                s.spawn(|| {
+                    while let Some(p) = pairs.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                        let of = &pipelines.shared;
+                        let why = match of.recipe(p, false) {
+                            Err(why) => format!("no usual one: {why}"),
+                            Ok((plan, recipe)) => match of.recipe_of_twin(&recipe, &plan) {
+                                None => "no form".into(),
+                                Some((_, twin, _)) => twin.make(&of.device, &pack, None).err().map_or("made".into(), |why| why.split_once(": ").map_or(why.clone(), |w| w.1.to_owned())),
+                            },
+                        };
+                        let why: String = why.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).take(160).collect();
+                        let mut said = lock(&said);
+                        let of = said.entry(why).or_insert_with(|| (0, format!("{:x?} {:x?}", p.mesh, p.pixel)));
+                        of.0 += 1;
+                    }
+                });
+            }
+        });
+        for (why, (n, first)) in lock(&said).iter() {
+            println!("{n:6} {why} (e.g. {first})");
+        }
+        complaints(&device).iter().take(6).for_each(|c| println!("said: {c}"));
+    }
+
     /// The pairs that do not fit as they are, given to D3D12 all the same: it takes none of them. So our own look at the values refuses
     /// nothing that would have worked, and the software device does tell a wrong pipeline from a right one.
     #[test]
