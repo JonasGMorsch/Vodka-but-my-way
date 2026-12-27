@@ -3,7 +3,6 @@
 use std::mem::ManuallyDrop;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::pipelines::tests::compiled;
@@ -42,11 +41,6 @@ fn which_compute_queues_run_side_by_side() {
         };
         let state: ID3D12PipelineState = d.CreateComputePipelineState(&desc).expect("a pipeline");
         let out = committed(d, D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        let back = committed(d, D3D12_HEAP_TYPE_READBACK, 65536, D3D12_RESOURCE_FLAG_NONE);
-        let mut times: Option<ID3D12QueryHeap> = None;
-        let asks = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 64, NodeMask: 0 };
-        d.CreateQueryHeap(&asks, &mut times).expect("times");
-        let times = times.unwrap();
         let lanes: Vec<Lane> = (0u32..)
             .zip(&kinds)
             .map(|(n, (_, kind, priority))| {
@@ -56,69 +50,53 @@ fn which_compute_queues_run_side_by_side() {
                 l.SetComputeRootSignature(&signature);
                 l.SetComputeRoot32BitConstant(0, TURNS, 0);
                 l.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress() + u64::from(n) * 1024);
-                l.EndQuery(&times, D3D12_QUERY_TYPE_TIMESTAMP, n * 2);
                 l.Dispatch(1, 1, 1);
-                let done = D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }) },
-                    ..Default::default()
-                };
-                l.ResourceBarrier(&[done]);
-                l.EndQuery(&times, D3D12_QUERY_TYPE_TIMESTAMP, n * 2 + 1);
-                l.ResolveQueryData(&times, D3D12_QUERY_TYPE_TIMESTAMP, n * 2, 2, &back, u64::from(n) * 16);
                 l.Close().unwrap();
                 Lane { queue, list: l, _room: room }
             })
             .collect();
-        let rate = lanes[0].queue.GetTimestampFrequency().unwrap() as f64;
         let gate: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-        let end: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let ends: Vec<ID3D12Fence> = lanes.iter().map(|_| d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()).collect();
         let mut turn = 0u64;
-        let mut run = |these: &[usize]| -> Vec<[f64; 2]> {
+        // The time from the gate's opening until all of these are done.
+        let mut run = |these: &[usize]| -> f64 {
             turn += 1;
             for &n in these {
                 let lane = &lanes[n];
                 lane.queue.Wait(&gate, turn).unwrap();
                 lane.queue.ExecuteCommandLists(&[Some(lane.list.cast().unwrap())]);
-                lane.queue.Signal(&end, turn * 100 + n as u64).unwrap();
+                lane.queue.Signal(&ends[n], turn).unwrap();
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
+            let began = std::time::Instant::now();
             gate.Signal(turn).unwrap();
-            // (Each says its own number, in any order: all are waited for by a queue of their own.)
-            for &n in these {
-                let own: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-                lanes[n].queue.Signal(&own, 1).unwrap();
-                own.SetEventOnCompletion(1, Default::default()).unwrap();
+            while these.iter().any(|&n| ends[n].GetCompletedValue() < turn) {
+                std::hint::spin_loop();
             }
-            let mut p = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut p)).unwrap();
-            let read = these.iter().map(|&n| [0, 1].map(|k| p.cast::<u64>().add(n * 2 + k).read() as f64 / rate * 1e3)).collect();
-            back.Unmap(0, None);
-            read
+            began.elapsed().as_secs_f64() * 1e3
         };
-        run(&[0]);
-        let alone: Vec<f64> = (0..lanes.len()).map(|n| run(&[n])[0]).map(|[a, b]| b - a).collect();
+        let mut middle = |these: &[usize]| {
+            let mut all: Vec<f64> = (0..5).map(|_| run(these)).collect();
+            all.sort_by(f64::total_cmp);
+            all[2]
+        };
+        middle(&[0]);
+        let alone: Vec<f64> = (0..lanes.len()).map(|n| middle(&[n])).collect();
         println!("alone, ms: {}", kinds.iter().zip(&alone).map(|(k, ms)| format!("{} {ms:.1}", k.0)).collect::<Vec<_>>().join(", "));
-        println!("side by side, in % of the shorter one (0: one after the other):");
+        println!("two at once, as a share of one after the other (50: side by side, 100: in turns):");
         println!("{:>6}{}", "", kinds.iter().map(|k| format!("{:>6}", k.0)).collect::<String>());
         for a in 0..lanes.len() {
             let mut row = format!("{:>6}", kinds[a].0);
             for b in 0..lanes.len() {
-                if a == b {
-                    row += "     -";
-                    continue;
-                }
-                let mut shares: Vec<f64> = (0..3)
-                    .map(|_| {
-                        let t = run(&[a, b]);
-                        let both = t[0][1].min(t[1][1]) - t[0][0].max(t[1][0]);
-                        100.0 * both.max(0.0) / (t[0][1] - t[0][0]).min(t[1][1] - t[1][0])
-                    })
-                    .collect();
-                shares.sort_by(f64::total_cmp);
-                row += &format!("{:>6.0}", shares[1]);
+                row += &if a == b { "     -".into() } else { format!("{:>6.0}", 100.0 * middle(&[a, b]) / (alone[a] + alone[b])) };
             }
             println!("{row}");
+        }
+        for (name, these) in [("normal compute queues", (1..7).collect::<Vec<_>>()), ("the same beside the drawing", vec![0, 1, 2, 3, 4, 5, 6]),
+            ("high ones first, then normal", vec![7, 8, 9, 1, 2, 3, 4, 5, 6]), ("drawing, one high, then normal", vec![0, 7, 1, 2, 3, 4, 5, 6])]
+        {
+            let each: Vec<String> = (1..=these.len()).map(|k| format!("{:.1}", middle(&these[..k]))).collect();
+            println!("{name}, 1 to {} at once, ms: {}", these.len(), each.join(" "));
         }
         d.GetDeviceRemovedReason().expect("the card is there");
     }

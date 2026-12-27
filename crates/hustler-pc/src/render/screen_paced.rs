@@ -211,6 +211,14 @@ pub(super) struct Paced {
     thread: Option<JoinHandle<()>>,
 }
 
+/// The rank of the queue the pictures are shown from. `LARP_XEFG_QUEUE_PRIORITY=normal`: as all others. An RX 6800 works on four compute queues at once
+/// beside the drawing, but on no more than two normal ones beside one of a higher rank: the next waits for a whole packet of another (measured off the game,
+/// `queues_side.rs`), and the engine's own dispatches beside the drawing stood so for the 6 ms of a picture between.
+fn rank(computes: bool) -> D3D12_COMMAND_QUEUE_PRIORITY {
+    let normal = computes && std::env::var("LARP_XEFG_QUEUE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("normal"));
+    if normal { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL } else { D3D12_COMMAND_QUEUE_PRIORITY_HIGH }
+}
+
 impl Paced {
     /// `made`: the fence [`Frame::made`] counts by. `intel`: its library makes the pictures between, for frames of this kind ([`xess::kind`]). Nobody
     /// else has buffers of the window.
@@ -226,7 +234,7 @@ impl Paced {
         let computes = intel.is_some() && std::env::var("LARP_XEFG_QUEUE").as_deref() != Ok("graphics") && xess::there() && super::super::INTEL_COMPUTES.get().is_some_and(|make| make(device));
         let kind = if computes { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         tracing::info!("frame generation: shown from a {} queue", if computes { "compute" } else { "graphics" });
-        let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
+        let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: rank(computes).0, ..Default::default() };
         // SAFETY: a plain creation.
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue to show from"))?;
         let chain = Chain::new(device, &queue, window, size, format, intel)?;
