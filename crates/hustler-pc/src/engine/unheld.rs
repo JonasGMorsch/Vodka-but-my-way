@@ -36,6 +36,7 @@ struct Map {
 ///
 /// # Safety
 /// There is a `T` of the engine's, on its own size.
+#[inline(always)]
 unsafe fn get<T: Copy>(at: usize) -> T {
     // SAFETY: by contract. (Others may write there: it is read once.)
     unsafe { (at as *const T).read_volatile() }

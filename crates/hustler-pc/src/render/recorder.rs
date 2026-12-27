@@ -801,6 +801,7 @@ impl Recorder {
         self.r.counts.take(&mut self.tally);
     }
 
+    #[inline(always)]
     fn put<T>(&self, at: usize, value: T) {
         // SAFETY: a place in the context, whose thread we are on (every caller's promise).
         unsafe { ((self.ctx + at) as *mut T).write(value) }

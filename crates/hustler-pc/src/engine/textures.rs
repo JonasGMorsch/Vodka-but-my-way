@@ -52,6 +52,7 @@ const TEXINFO: u64 = 0x1FFF_FFFF_FFFF_FFF8;
 ///
 /// # Safety
 /// `at` is readable for `T`.
+#[inline(always)]
 unsafe fn get<T: Copy>(at: usize) -> T {
     unsafe { (at as *const T).read_unaligned() }
 }

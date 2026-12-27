@@ -13,6 +13,7 @@ pub const STORAGE_BYTES: u64 = 2048 << 20;
 ///
 /// # Safety
 /// `at` can be read as a `T`.
+#[inline(always)]
 pub(crate) unsafe fn get<T: Copy>(at: usize) -> T {
     // SAFETY: by contract.
     unsafe { (at as *const T).read_unaligned() }
@@ -22,6 +23,7 @@ pub(crate) unsafe fn get<T: Copy>(at: usize) -> T {
 ///
 /// # Safety
 /// A `T` can be written there, and nobody else reads or writes it meanwhile.
+#[inline(always)]
 pub(crate) unsafe fn put<T>(at: usize, value: T) {
     // SAFETY: by contract.
     unsafe { (at as *mut T).write_unaligned(value) }
