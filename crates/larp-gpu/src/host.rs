@@ -10532,14 +10532,10 @@ struct Deferred {
     copies: Vec<Step>,
     /// Sorted union of mirrored and fed GPU writes. Promoted
     /// bindings can check these without scanning every refresh and fill.
-<<<<<<< HEAD
     gpu_writes: std::collections::VecDeque<(usize, usize)>,
-=======
-    gpu_writes: Vec<(usize, usize)>,
     /// Of the fed heap, the ranges the list's shaders write as far as known:
     /// of a view too large to say only its beginning (`Shadow::gpu_writes`).
     card_writes: Vec<(usize, usize)>,
->>>>>>> v7/latest
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -10717,7 +10713,6 @@ impl Deferred {
         if address >= end {
             return;
         }
-<<<<<<< HEAD
         let ranges = &mut self.gpu_writes;
         // Disjoint writes can arrive in either address order. Keep
         // both ends cheap without moving the existing intervals.
@@ -10733,8 +10728,16 @@ impl Deferred {
             }
         } else if end < ranges[0].0 {
             ranges.push_front((address, end));
-=======
-        Self::join(&mut self.gpu_writes, address, end);
+        } else {
+            let first = ranges.partition_point(|&(_, b)| b < address);
+            if end < ranges[first].0 {
+                ranges.insert(first, (address, end));
+                return;
+            }
+            let after = ranges.partition_point(|&(a, _)| a <= end);
+            ranges[first] = (address.min(ranges[first].0), end.max(ranges[after - 1].1));
+            ranges.drain(first + 1..after);
+        }
     }
 
     /// Adds `[address, end)` to `ranges`, which are in order and apart.
@@ -10743,14 +10746,7 @@ impl Deferred {
         let after = first + ranges[first..].partition_point(|&(a, _)| a <= end);
         if first == after {
             ranges.insert(first, (address, end));
->>>>>>> v7/latest
         } else {
-            let first = ranges.partition_point(|&(_, b)| b < address);
-            if end < ranges[first].0 {
-                ranges.insert(first, (address, end));
-                return;
-            }
-            let after = ranges.partition_point(|&(a, _)| a <= end);
             ranges[first] = (address.min(ranges[first].0), end.max(ranges[after - 1].1));
             ranges.drain(first + 1..after);
         }
@@ -11237,7 +11233,6 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-<<<<<<< HEAD
 /// Of the line's things in order (a flight: its host queue and the value
 /// signalled on that queue's fence behind it; a write or a signal behind a
 /// flight: `None`): how many, from the front, can be landed when the card
@@ -11264,8 +11259,6 @@ fn take_landed<T>(pending: &mut Vec<T>, n: usize, ready: &mut Vec<T>) {
     }
 }
 
-=======
->>>>>>> v7/latest
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -12126,13 +12119,6 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-#[derive(Debug, PartialEq, Eq)]
-enum RelayBatch {
-    Ready,
-    Wait(usize, u64),
-    Removed,
-}
-
 impl Line {
     const fn new() -> Self {
         Self {
@@ -12145,42 +12131,6 @@ impl Line {
             landed: Vec::new(),
             in_hand: Vec::new(),
         }
-    }
-
-    /// Take everything before the first unfinished flight, including writes and
-    /// signals behind completed flights. Neither queue can pass the other.
-    /// If the front is blocked, return the fence to wait for without taking anything.
-    fn take_ready(&mut self, completed: [u64; 2], items: &mut Vec<Late>) -> RelayBatch {
-        debug_assert!(!self.line.is_empty() && items.is_empty() && self.in_hand.is_empty());
-        // MAX on either fence means removal. Even a ready prefix must stay
-        // alive for the failure report, including its writes and signals.
-        if completed.contains(&u64::MAX) {
-            return RelayBatch::Removed;
-        }
-        let mut ready = self.line.len();
-        for (i, item) in self.line.iter().enumerate() {
-            if let Late::Run(flight) = item
-                && flight.fence > completed[flight.queue]
-            {
-                if i == 0 {
-                    return RelayBatch::Wait(flight.queue, flight.fence);
-                }
-                ready = i;
-                break;
-            }
-        }
-        self.settling = true;
-        if ready == self.line.len() {
-            // Give the producers the relay's empty buffer instead of copying every flight.
-            std::mem::swap(&mut self.line, items);
-        } else {
-            items.extend(self.line.drain(..ready));
-        }
-        self.in_hand.extend(items.iter().filter_map(|item| match item {
-            Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-            _ => None,
-        }));
-        RelayBatch::Ready
     }
 }
 
@@ -13881,7 +13831,6 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
-<<<<<<< HEAD
     let mut ready = Vec::new();
     loop {
         let next = {
@@ -13901,31 +13850,10 @@ fn relay_worker() {
                 let Some(n) = landable(fences.clone(), completed) else {
                     // Never hold LINE during a driver query, a wait for the
                     // thread that reports, or logging.
-=======
-    let mut items = Vec::new();
-    loop {
-        let next = {
-            let mut line = line();
-            while line.line.is_empty() {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
-            }
-            // SAFETY: plain queries.
-            let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-            match line.take_ready(completed, &mut items) {
-                RelayBatch::Ready => Ok(()),
-                RelayBatch::Wait(queue, target) => Err((queue, target)),
-                RelayBatch::Removed => {
-                    // Keep all detached lists alive, but never hold LINE during
-                    // a driver query, a wait for another reporter, or logging.
-                    line.settling = true;
-                    let items = std::mem::take(&mut line.line);
->>>>>>> v7/latest
                     drop(line);
                     let flights = flights_of(&items);
                     let runs = flight_runs(&flights);
                     let text = format!("device removed while checking relay fences ({completed:?})");
-<<<<<<< HEAD
                     let claim = ending::claim(&text);
                     fail_in_flight(claim, host, text, Some(Removal::Fence), &[]);
                 };
@@ -13948,23 +13876,6 @@ fn relay_worker() {
                 host.relay_land(&mut ready, &mut fetch);
                 ready.reuse();
             }
-=======
-                    let mut claim = ending::claim(&text);
-                    let reason = report_removal(host, &mut claim, Removal::Fence, &runs);
-                    finish_failure(
-                        claim,
-                        Some(host),
-                        Failure {
-                            flights: ("checking relay fences at the removal", flight_snapshot(&flights, 3)),
-                            ..failure_details(text, Some(reason), &runs)
-                        },
-                    );
-                }
-            }
-        };
-        match next {
-            Ok(()) => host.relay_land(&mut items, &mut fetch),
->>>>>>> v7/latest
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -16187,22 +16098,13 @@ impl Host {
         &self,
         number: u64,
         mut coalesce: Option<&mut PreludeSends>,
-<<<<<<< HEAD
         mut laps: Option<&mut hitch_detail::SendLaps>,
-    ) {
-        let _zone = larp_tracy::zone!("texture_send");
-        // The mip handles' first: a handle's slots are made again after its
-        // texture's copies, under the same holds.
-        self.mips_send(number, coalesce.as_deref_mut(), laps.as_deref_mut());
-=======
-        laps: Option<&mut hitch_detail::SendLaps>,
     ) -> Option<u64> {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let mips_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS);
-        self.mips_send(number, coalesce.as_deref_mut());
->>>>>>> v7/latest
+        self.mips_send(number, coalesce.as_deref_mut(), laps.as_deref_mut());
         if let Some(laps) = laps {
             laps.mark(hitch_detail::SendPart::MipsSlots);
         }
@@ -16382,24 +16284,23 @@ impl Host {
     ) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
-<<<<<<< HEAD
         let ops = hitch_detail::mips_ahead(
             laps.as_deref_mut(),
             std::time::Instant::now,
             // The kept textures' look at the card's memory, once a submission.
-            crate::mips::submission,
-            crate::mips::land_needed,
-            crate::mips::take,
+            || {
+                let _prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_MAINT);
+                crate::mips::submission()
+            },
+            || {
+                let _prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_MAINT);
+                crate::mips::land_needed()
+            },
+            || {
+                let _prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_TAKE);
+                crate::mips::take()
+            },
         );
-=======
-        // The kept textures' look at the card's memory, once a submission.
-        let maint_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_MAINT);
-        crate::mips::submission();
-        crate::mips::land_needed();
-        drop(maint_prof);
-        let take_prof = crate::prefprof::T::new(crate::prefprof::TEX_MIPS_TAKE);
-        let ops = crate::mips::take();
->>>>>>> v7/latest
         if ops.is_empty() {
             return;
         }
@@ -16497,13 +16398,9 @@ impl Host {
                 }
             }
         }
-<<<<<<< HEAD
         if let Some(laps) = laps.as_deref_mut() {
             laps.mark(hitch_detail::SendPart::MipsTextures);
         }
-        let private = private_texture_batch(
-            async_texture_uploads(), complete && !resolved.is_empty() && resolved.len() + shows.len() == ops.len(),
-=======
         // First the marks, then the lists (`early_copies`).
         for s in &seen {
             s.hosted.begin_drain();
@@ -16512,7 +16409,6 @@ impl Host {
         let uploads = resolved.len() + early_ops;
         let private = early.iter().flat_map(|e| &e.holds).all(|(h, _)| h.private_upload()) && private_texture_batch(
             async_texture_uploads(), complete && uploads > 0 && uploads + shows.len() == ops.len(),
->>>>>>> v7/latest
             seen.iter().map(|s| &*s.hosted),
             resolved.iter().filter_map(|op| match *op {
                 ResolvedOp::Copy { from, .. } => Some(seen[from].state),
@@ -16678,14 +16574,12 @@ impl Host {
         if let Err(e) = sent {
             fail_hr(e.code(), format_args!("the mip handles' copies could not be sent ({e})"));
         }
-<<<<<<< HEAD
         if let Some(laps) = laps {
             laps.mark(hitch_detail::SendPart::MipsRecord);
-=======
+        }
         for e in early {
             keep_small(number, e.small, Vec::new());
             retire(e.holds);
->>>>>>> v7/latest
         }
         for s in &seen {
             s.hosted.drained();
@@ -24483,22 +24377,18 @@ impl Meter {
                         prep_refresh_ms = format_args!("{refresh:.2}"),
                         prep_send_ms = format_args!("{send:.2}"),
                         send_tiles_ms = format_args!("{tiles:.2}"),
-<<<<<<< HEAD
                         send_mips_ms = format_args!("{:.2}", upkeep + land + made + record + slots),
                         mips_upkeep_ms = format_args!("{upkeep:.2}"),
                         mips_land_ms = format_args!("{land:.2}"),
                         mips_textures_ms = format_args!("{made:.2}"),
                         mips_record_ms = format_args!("{record:.2}"),
                         mips_slots_ms = format_args!("{slots:.2}"),
-=======
-                        send_mips_ms = format_args!("{mips:.2}"),
                         mip_copies,
                         mip_mb = format_args!("{:.2}", mip_bytes as f64 / 1e6),
                         mips_held,
                         // First, finer, moved, coarser.
                         ?mip_changes,
                         ?mip_card_copies,
->>>>>>> v7/latest
                         send_textures_ms = format_args!("{textures:.2}"),
                         send_objects_ms = format_args!("{objects:.2}"),
                         send_pieces_ms = format_args!("{pieces:.2}"),
@@ -26370,11 +26260,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-<<<<<<< HEAD
         crate::residency::title_heap(&self.device, &heap);
-=======
-        crate::residency_priority::set_heap(&self.device, &heap, crate::residency_priority::Priority::Elevated);
->>>>>>> v7/latest
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -26432,11 +26318,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
-<<<<<<< HEAD
         crate::residency::title_heap(&self.device, &heap);
-=======
-        crate::residency_priority::set_heap(&self.device, &heap, crate::residency_priority::Priority::Elevated);
->>>>>>> v7/latest
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -28137,70 +28019,6 @@ mod relay_tests {
             layers: Vec::new(),
             sent_at: Default::default(),
         })
-    }
-
-    #[test]
-    fn indirect_budget_rejects_removed_fences_before_landing() {
-        for completed in [[u64::MAX, 5], [2, u64::MAX], [0, u64::MAX]] {
-            let mut line = Line::new();
-            let mut batch = Vec::new();
-            line.line = vec![
-                run(GRAPHICS, 2),
-                Late::Write(16, Written::Value(1), 4, 2),
-                run(COMPUTE, 5),
-                run(GRAPHICS, 2),
-            ];
-            assert_eq!(line.take_ready(completed, &mut batch), RelayBatch::Removed);
-            assert_eq!(line.line.len(), 4);
-            assert!(!line.settling && batch.is_empty() && line.in_hand.is_empty());
-        }
-    }
-
-    #[test]
-    fn relay_stops_at_the_first_unfinished_flight_across_queues() {
-        let mut line = Line::new();
-        let mut batch = Vec::new();
-        line.line = vec![
-            run(GRAPHICS, 5),
-            Late::Write(16, Written::Value(1), 4, 5),
-            run(COMPUTE, 9),
-            Late::Write(32, Written::Value(2), 8, 9),
-            run(GRAPHICS, 6),
-        ];
-        assert_eq!(line.take_ready([6, 8], &mut batch), RelayBatch::Ready);
-        assert!(matches!(&batch[..], [Late::Run(f), Late::Write(16, ..)] if f.fence == 5));
-        assert!(line.settling);
-        assert!(matches!(&line.in_hand[..], [(16, Written::Value(1), 4)]));
-
-        let kept = line.in_hand.as_ptr();
-        batch.clear();
-        line.in_hand.reuse();
-        line.settling = false;
-        assert_eq!(line.take_ready([6, 8], &mut batch), RelayBatch::Wait(COMPUTE, 9));
-        assert!(!line.settling && batch.is_empty() && line.in_hand.is_empty());
-        assert_eq!(line.line.len(), 3);
-
-        assert_eq!(line.take_ready([6, 9], &mut batch), RelayBatch::Ready);
-        assert!(matches!(
-            &batch[..],
-            [Late::Run(a), Late::Write(32, ..), Late::Run(b)] if a.queue == COMPUTE && b.queue == GRAPHICS
-        ));
-        assert_eq!(line.in_hand.as_ptr(), kept);
-        assert!(matches!(&line.in_hand[..], [(32, Written::Value(2), 8)]));
-        assert!(line.line.is_empty());
-    }
-
-    #[test]
-    fn relay_takes_trailing_writes_without_copying_the_whole_buffer() {
-        let mut line = Line::new();
-        line.line.push(Late::Write(64, Written::GpuTimestamp, 8, 0));
-        let mut batch = Vec::with_capacity(4);
-        let (queued, spare) = (line.line.as_ptr(), batch.as_ptr());
-        assert_eq!(line.take_ready([0, 0], &mut batch), RelayBatch::Ready);
-        assert_eq!(batch.as_ptr(), queued);
-        assert_eq!(line.line.as_ptr(), spare);
-        assert!(line.line.is_empty());
-        assert!(matches!(&line.in_hand[..], [(64, Written::GpuTimestamp, 8)]));
     }
 }
 
@@ -29953,18 +29771,13 @@ mod fed_prelude_tests {
         assert!(noted.read.is_empty());
         assert_eq!(noted.snapshots.len(), 5);
         assert_eq!(batch.destinations.len(), 2);
-<<<<<<< HEAD
         assert!(batch.destinations.spilled() && !batch.sources.spilled());
-        assert_eq!(batch.copies.len(), 5);
-        assert_eq!((batch.copies[4].slab_idx, batch.copies[4].dst_offset), (1, 0));
-=======
         // Each slab starts with one copy of zeros that ends with its last slot.
         let (zeros, slots): (Vec<&FedSnapshot>, Vec<&FedSnapshot>) = batch.copies.iter().partition(|c| c.copy_len == 0);
         assert_eq!(zeros.iter().map(|c| (c.slab_idx, c.dst_offset, c.pad_len)).collect::<Vec<_>>(), [(0, 0, 4 << 16), (1, 0, 1 << 16)]);
         assert_eq!(slots.len(), 5);
         assert!(slots.iter().all(|c| c.pad_len == 0));
         assert_eq!((slots[4].slab_idx, slots[4].dst_offset), (1, 0));
->>>>>>> v7/latest
         drop(batch);
         noted.snapshots.clear();
         assert!(list.take_fed_snapshots(&mut noted).is_none() && noted.snapshots.is_empty());
