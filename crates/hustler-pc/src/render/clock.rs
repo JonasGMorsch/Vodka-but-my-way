@@ -82,6 +82,10 @@ struct Whys {
     told: HashMap<u64, std::collections::VecDeque<(u64, u64)>>,
     /// Words that queues write, and which.
     wrote: HashMap<u64, usize>,
+    /// Ends of batches by the word that says so: its value, the frame, the queue, how many ended in the frame before.
+    ends: HashMap<u64, std::collections::VecDeque<(u64, u64, usize, u32)>>,
+    /// The last frame a batch ended in, and how many did.
+    ended: (u64, u32),
 }
 
 /// Not a word: what runs beside the graphics queue.
@@ -176,7 +180,8 @@ impl Counts {
 /// ` <queue><kind>=<ms>` for each kind that took a hundredth of a millisecond, and what its structures were made of ([`MADE`]); `K <kind> <name>` before a kind is there the
 /// first time. `W <frame> <ms> <kind before> <kind behind> <how far into the frame, ms> <list begun> <list handed over> <waits> <when>`: the graphics queue did nothing between two of
 /// its lists for a tenth of a millisecond and more; the times of the list behind are ms from the start of the pause (below zero: before it). Waits: what the queue was told to wait
-/// for before that list, by commas: `t<ms>` a word the processor wrote then, `q<n>` one of queue n's, `b` what runs beside it, `?` a word nobody was seen to write; `-` none. When: the start of the pause, microseconds since 1970. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
+/// for before that list, by commas: `t<ms>` a word the processor wrote then, `q<n>` one of queue n's, `b` what runs beside it, `?` a word nobody was seen to write; `-` none. When: the start of the pause, microseconds since 1970.
+/// `S <frame> <ms> <frame it waited for> <queue> <which end of a batch in that frame> <thread> <when>`: a thread of the engine's slept until the card was through with a batch. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
 /// frames: a long frame had half of the next one in it, and every pass seemed to take longer in it.)
 struct Frames {
     file: std::io::BufWriter<std::fs::File>,
@@ -401,6 +406,33 @@ impl Clock {
         if self.frames.is_some() {
             lock(&self.why.now).waits.push((address, value));
         }
+    }
+
+    /// A batch of queue `which` ends; `word` says `value` when the card is through.
+    pub(crate) fn batch_ends(&self, word: u64, value: u64, which: usize) {
+        if self.frames.is_none() {
+            return;
+        }
+        let frame = FRAME.load(Relaxed);
+        let mut w = lock(&self.why.now);
+        w.ended = if w.ended.0 == frame { (frame, w.ended.1 + 1) } else { (frame, 0) };
+        let nth = w.ended.1;
+        let ends = w.ends.entry(word).or_default();
+        ends.push_back((value, frame, which, nth));
+        if ends.len() > 64 {
+            ends.pop_front();
+        }
+    }
+
+    /// A thread of the engine's slept since `since` until `word` said `value`.
+    pub(crate) fn slept(&self, word: u64, value: u64, since: Instant) {
+        let Some(f) = &self.frames else { return };
+        let of = lock(&self.why.now).ends.get(&word).and_then(|e| e.iter().find(|e| e.0 >= value).copied());
+        let (_, frame, queue, nth) = of.unwrap_or((0, 0, 9, 0));
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+        let me: String = format!("{:?}", std::thread::current().id()).chars().filter(char::is_ascii_digit).collect();
+        let text = format!("S {} {:.3} {frame} {queue} {nth} {me} {when}\n", FRAME.load(Relaxed), since.elapsed().as_secs_f64() * 1000.0);
+        let _ = lock(f).file.write_all(text.as_bytes());
     }
 
     /// The processor wrote a word, or queue `by` will.

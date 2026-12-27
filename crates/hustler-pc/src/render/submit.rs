@@ -125,6 +125,9 @@ impl Word {
         SLEPT.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Card, since.elapsed());
         slow::span(since, "sleeps for the card", String::new);
+        if let Some(clock) = clock::running() {
+            clock.slept(self.address(), value, since);
+        }
         over(if late { 3 } else { 2 });
     }
 
@@ -464,6 +467,9 @@ impl Submission {
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
+        if let Some(clock) = clock::running() {
+            clock.batch_ends(word.address(), value, which);
+        }
         let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
         lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value, beside: g.beside[0] });
         self.counts.signals.fetch_add(1, Relaxed);
