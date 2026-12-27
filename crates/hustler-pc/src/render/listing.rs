@@ -50,6 +50,8 @@ pub(super) struct Listing {
     /// The queries, where their answers go, and how many were asked.
     queries: ID3D12QueryHeap,
     answers: ID3D12Resource,
+    /// The card's time before and behind each counted draw, which then has the card for itself (`LARP_PC_RENDER_SHEET_TIMES=1`), and its answers.
+    times: Option<(ID3D12QueryHeap, ID3D12Resource)>,
     asked: u32,
     /// What measures textures: the program, a heap for their views, what it writes and the copy the processor reads.
     program: (ID3D12RootSignature, ID3D12PipelineState),
@@ -232,6 +234,12 @@ pub(super) fn begin(device: &ID3D12Device, programs: &Programs) -> Result<(), St
     // SAFETY: a plain creation.
     unsafe { device.CreateQueryHeap(&desc, &mut queries) }.map_err(err("queries for a frame's list"))?;
     let queries = queries.ok_or("no queries for a frame's list")?;
+    let mut times: Option<ID3D12QueryHeap> = None;
+    if std::env::var("LARP_PC_RENDER_SHEET_TIMES").is_ok_and(|v| v.trim() == "1") {
+        let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2 * COUNTED, NodeMask: 0 };
+        // SAFETY: a plain creation.
+        unsafe { device.CreateQueryHeap(&desc, &mut times) }.map_err(err("times for a frame's list"))?;
+    }
     let desc = D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         NumDescriptors: MEASURED,
@@ -248,6 +256,7 @@ pub(super) fn begin(device: &ID3D12Device, programs: &Programs) -> Result<(), St
         used: 0,
         queries,
         answers: buffer(SAYS * u64::from(COUNTED), D3D12_HEAP_TYPE_READBACK)?,
+        times: times.map(|t| Ok::<_, String>((t, buffer(16 * u64::from(COUNTED), D3D12_HEAP_TYPE_READBACK)?))).transpose()?,
         asked: 0,
         program: (programs.signature.clone(), programs.range.clone()),
         views,
@@ -273,6 +282,25 @@ pub(super) fn end() -> Option<Listing> {
     NOW.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// The card is through with all before this and says when that was.
+///
+/// # Safety
+/// `list` is open; the query is asked once.
+unsafe fn alone(list: &ID3D12GraphicsCommandList7, times: &ID3D12QueryHeap, n: u32) {
+    let all = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    };
+    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all } };
+    // SAFETY: the caller's.
+    unsafe {
+        list.Barrier(&[group]);
+        list.EndQuery(times, D3D12_QUERY_TYPE_TIMESTAMP, n);
+    }
+}
+
 /// Has the card count what becomes of the draw that is recorded next; [`counted`] ends it.
 ///
 /// # Safety
@@ -283,7 +311,12 @@ pub(super) unsafe fn count(list: &ID3D12GraphicsCommandList7) -> Option<u32> {
     let n = l.asked;
     l.asked += 1;
     // SAFETY: the caller's list; each query is asked once.
-    unsafe { list.BeginQuery(&l.queries, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, n) };
+    unsafe {
+        if let Some((times, _)) = &l.times {
+            alone(list, times, 2 * n);
+        }
+        list.BeginQuery(&l.queries, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, n);
+    }
     Some(n)
 }
 
@@ -292,7 +325,12 @@ pub(super) unsafe fn count(list: &ID3D12GraphicsCommandList7) -> Option<u32> {
 pub(super) unsafe fn counted(list: &ID3D12GraphicsCommandList7, n: u32) {
     if let Some(l) = NOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         // SAFETY: the caller's.
-        unsafe { list.EndQuery(&l.queries, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, n) };
+        unsafe {
+            list.EndQuery(&l.queries, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, n);
+            if let Some((times, _)) = &l.times {
+                alone(list, times, 2 * n + 1);
+            }
+        }
     }
 }
 
@@ -413,6 +451,10 @@ impl Listing {
         if self.asked != 0 {
             // SAFETY: the caller's; both live until the card is through ([`Self::text`]).
             unsafe { list.ResolveQueryData(&self.queries, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, self.asked, &self.answers, 0) };
+            if let Some((times, answers)) = &self.times {
+                // SAFETY: as above.
+                unsafe { list.ResolveQueryData(times, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2 * self.asked, answers, 0) };
+            }
         }
         // SAFETY: as above.
         unsafe { list.CopyBufferRegion(&self.found[1], 0, &self.found[0], 0, RANGE * u64::from(MEASURED)) };
@@ -449,6 +491,17 @@ impl Listing {
                 std::slice::from_raw_parts(q.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>().cast_const(), COUNTED as usize),
                 std::slice::from_raw_parts(f.cast::<u8>().cast_const(), (RANGE * u64::from(MEASURED)) as usize),
             )
+        };
+        let times: Vec<[u64; 2]> = match &self.times {
+            None => Vec::new(),
+            // SAFETY: as above.
+            Some((_, answers)) => unsafe {
+                let mut t = std::ptr::null_mut();
+                answers.Map(0, None, Some(&mut t)).map_err(err("reading a frame's times"))?;
+                let all = std::slice::from_raw_parts(t.cast::<[u64; 2]>().cast_const(), self.asked as usize).to_vec();
+                answers.Unmap(0, None);
+                all
+            },
         };
         self.lines.sort_by_key(|l| (l.list, l.call));
         let mut left: Vec<(u64, u32, usize)> = self.left.iter().enumerate().map(|(n, (list, t))| (*list, t.id, n)).collect();
@@ -489,6 +542,9 @@ impl Listing {
                     " COUNTS vertices {} groups {} triangles {} clipped {} pixels {}",
                     s.VSInvocations, s.MSInvocations, s.CInvocations, s.CPrimitives, s.PSInvocations
                 ));
+                if let Some([from, to]) = times.get(n as usize) {
+                    text.push_str(&format!(" TICKS {}", to.saturating_sub(*from)));
+                }
             }
             text.push('\n');
         }
