@@ -36,6 +36,7 @@ fn wishes() -> Wishes {
         between: stands_at(Target::FrameGeneration).is_some_and(|v| v >= 1.0),
         by_intel: stands_at(Target::FrameGenerator) == Some(3.0),
         most: rate.and_then(stands_at).filter(|&v| v > 0.0).map(|v| v.round() as u32),
+        evenly: larp_gpu::frame::frame_pacing(),
         whole_screen: stands_at(Target::DisplayMode) != Some(0.0),
     }
 }

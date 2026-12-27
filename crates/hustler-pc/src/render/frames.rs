@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The engine's frames as the rest of the program counts them: which one it is at, how many a second the player wants at the most, whether the world
 //! is drawn yet, and how fast they are shown.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -10,8 +11,9 @@ use super::slow::Slow;
 
 /// Films, menus and the pictures while the game loads have a few hundred draws; the world has thousands.
 const WORLD: u64 = 1000;
-/// How often the log hears of the rate.
+/// How often the log hears of the rate, and of all that was played so far.
 const SAID: Duration = Duration::from_secs(5);
+const PLAYED: Duration = Duration::from_secs(60);
 
 /// Nought: as many as the engine likes.
 static MOST: AtomicU32 = AtomicU32::new(0);
@@ -25,6 +27,24 @@ pub fn limit(most: Option<u32>) {
 
 pub(super) fn most() -> Option<u32> {
     Some(MOST.load(Relaxed)).filter(|&n| n > 0)
+}
+
+/// Whether pictures are shown in even steps where the game cannot keep its rate ([`super::framepace`]).
+pub fn evenly(on: bool) {
+    super::framepace::set(on);
+}
+
+/// How many refreshes of the screen each picture waits for.
+static REFRESHES: AtomicU32 = AtomicU32::new(0);
+
+/// From the next picture on each waits for so many refreshes of the screen; 0: for none.
+pub fn wait_refreshes(refreshes: u32) {
+    // (Windows takes no more.)
+    REFRESHES.store(refreshes.min(4), Relaxed);
+}
+
+pub(super) fn refreshes() -> u32 {
+    REFRESHES.load(Relaxed)
 }
 
 /// The number of the frame the engine is at.
@@ -43,12 +63,15 @@ pub(super) fn begins(_: Duration) -> u64 {
     BEGUN.fetch_add(1, Relaxed) + 1
 }
 
-/// All draws since the start.
+/// All draws since the start, and whether the last frame had the world in it.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+static WITH_THE_WORLD: AtomicBool = AtomicBool::new(false);
 
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
-    if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD {
+    let world = draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD;
+    WITH_THE_WORLD.store(world, Relaxed);
+    if world {
         IN_THE_WORLD.store(true, Relaxed);
     }
 }
@@ -85,8 +108,9 @@ pub(super) fn usual() -> Duration {
 /// It shows another one.
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
+    static PLAY: Mutex<Play> = Mutex::new(Play::NONE);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
-    let (past, slow) = {
+    let (past, slow, took, usual) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
         let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
@@ -97,8 +121,13 @@ pub(super) fn shown() {
         rate.slow.frame(so_far(), took, usual);
         let past = rate.one(now, drawn);
         let slow = if past.is_some() { rate.slow.told() } else { Vec::new() };
-        (past, slow)
+        (past, slow, took, usual)
     };
+    if WITH_THE_WORLD.load(Relaxed)
+        && let Some(line) = PLAY.lock().unwrap_or_else(PoisonError::into_inner).one(took, usual)
+    {
+        tracing::info!("{line}");
+    }
     if let Some(past) = past {
         let memory = super::card::memory();
         tracing::info!("{past}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
@@ -159,21 +188,67 @@ impl Shown {
     }
 }
 
-/// How long the frames took that were shown behind number `from` ([`shown_so_far`]), in milliseconds, the oldest first.
-pub fn since(from: u64) -> Vec<f32> {
-    let mut times: Vec<_> = SHOWN.back().take(so_far().saturating_sub(from) as usize).map(ms).collect();
-    times.reverse();
-    times
-}
-
-/// How many the window has shown.
-pub fn shown_so_far() -> u64 {
-    so_far()
-}
-
 /// How long the frames of the last minute took, in milliseconds, the oldest first. (Of very many the last.)
 pub fn last_minute() -> Vec<f32> {
     SHOWN.last_minute()
+}
+
+/// All frames with the world in them since the start, by how long they took. (The slowest hundredth and thousandth are what play feels like; of some
+/// seconds alone they say nothing.)
+struct Play {
+    /// So many of each tenth of a millisecond, the last with all that took longer.
+    times: [u32; Play::TIMES],
+    frames: u32,
+    all: Duration,
+    longest: Duration,
+    /// More than twice the usual.
+    long: u32,
+    said: Duration,
+}
+
+impl Play {
+    const TIMES: usize = 1001;
+    const NONE: Play = Play { times: [0; Play::TIMES], frames: 0, all: Duration::ZERO, longest: Duration::ZERO, long: 0, said: Duration::ZERO };
+
+    /// Another one. What there is to say, once a minute.
+    fn one(&mut self, took: Duration, usual: Duration) -> Option<String> {
+        self.times[(took.as_micros() as usize / 100).min(Self::TIMES - 1)] += 1;
+        self.frames += 1;
+        self.all += took;
+        self.longest = self.longest.max(took);
+        self.long += u32::from(!usual.is_zero() && took > 2 * usual);
+        if self.all < self.said + PLAYED {
+            return None;
+        }
+        self.said = self.all;
+        Some(self.to_string())
+    }
+
+    /// So many of a thousand took no longer than this (milliseconds).
+    fn within(&self, thousandths: u64) -> f64 {
+        let enough = (u64::from(self.frames) * thousandths).div_ceil(1000);
+        let mut sum = 0;
+        let at = self.times.iter().position(|&n| {
+            sum += u64::from(n);
+            sum >= enough
+        });
+        at.map_or(0.0, |at| (at + 1) as f64 / 10.0)
+    }
+}
+
+impl std::fmt::Display for Play {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [half, hundredth, thousandth] = [500, 990, 999].map(|n| self.within(n)).map(|ms| format!("{ms:.1} ms ({:.0} fps)", 1000.0 / ms.max(0.1)));
+        write!(
+            f,
+            "played so far: {:.1} minutes, {} frames: half of them within {half}, the slowest hundredth beyond {hundredth}, the slowest thousandth beyond {thousandth}; \
+             {} took more than twice the usual, the longest {:.0} ms",
+            self.all.as_secs_f64() / 60.0,
+            self.frames,
+            self.long,
+            self.longest.as_secs_f64() * 1000.0
+        )
+    }
 }
 
 /// How fast frames come.
@@ -257,6 +332,23 @@ mod tests {
     }
 
     #[test]
+    fn all_that_was_played_is_said_once_a_minute() {
+        let mut play = Play::NONE;
+        let mut some = |n: u32, ms: f64| (0..n).filter_map(|_| play.one(Duration::from_secs_f64(ms / 1000.0), Duration::from_millis(16))).collect::<Vec<_>>();
+        // 960 of a thousand take 16 ms, 35 take 25, four 40 and one 150: 16.6 seconds of them.
+        let mut thousand = || [some(960, 16.02), some(35, 25.02), some(4, 40.02), some(1, 150.0)].concat();
+        assert_eq!([(); 3].map(|()| thousand().len()), [0; 3]);
+        let said = thousand();
+        assert_eq!(said.len(), 1, "{said:?}");
+        let want = "played so far: 1.0 minutes, 3650 frames: half of them within 16.1 ms (62 fps), the slowest hundredth beyond 25.1 ms (40 fps), \
+                    the slowest thousandth beyond 150.0 ms (7 fps); 15 took more than twice the usual, the longest 150 ms";
+        // (How many frames a minute has is in the numbers above.)
+        assert_eq!(said[0].split(" frames").nth(1).map(|t| t.split(';').next().unwrap()), Some(": half of them within 16.1 ms (62 fps), the slowest hundredth beyond 25.1 ms (40 fps), the slowest thousandth beyond 40.1 ms (25 fps)"), "{want}");
+        assert!([(); 3].map(|()| thousand().len()) == [0; 3] && thousand().len() == 1);
+        assert_eq!((play.within(1000), play.within(990), play.long), (100.1, 25.1, 8 * 5));
+    }
+
+    #[test]
     fn the_last_minute_is_kept_frame_by_frame() {
         let shown = Shown { all: AtomicU64::new(0), took: [const { AtomicU32::new(0) }; 1 << 14] };
         let one = |ms| shown.one(Duration::from_millis(ms));
@@ -294,6 +386,7 @@ mod tests {
 
     #[test]
     fn who_waits_for_the_next_wakes_when_it_is_shown_or_late() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
         let shown = so_far();
         let began = Instant::now();
         assert_eq!(next(shown, Duration::from_millis(30)), None);
@@ -307,6 +400,7 @@ mod tests {
 
     #[test]
     fn the_world_is_a_frame_of_many_draws() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
         for draws in [300, 900, 1899] {
             ends(draws);
             assert!(!world_drawn());
