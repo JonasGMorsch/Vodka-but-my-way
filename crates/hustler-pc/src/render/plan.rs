@@ -152,7 +152,19 @@ pub struct Plan {
     pub dwords: u32,
 }
 
+impl StagePlan {
+    #[inline]
+    pub fn reads_rays(&self) -> bool {
+        !self.structures.is_empty() || self.pool.is_some()
+    }
+}
+
 impl Plan {
+    /// Whether some stage of it sends rays, or reads what lies beside the structures.
+    pub fn reads_rays(&self) -> bool {
+        self.stages.iter().any(StagePlan::reads_rays)
+    }
+
     /// Whether its program knows of parts of a dispatch: it adds the first group's number to its own.
     pub fn in_parts(&self) -> bool {
         self.stages.iter().filter_map(|s| s.words.as_ref()).any(|w| w.from.iter().any(|&(_, from)| from == Source::FirstGroupX))

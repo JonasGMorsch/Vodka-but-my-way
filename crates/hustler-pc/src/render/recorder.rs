@@ -31,6 +31,7 @@ use super::kept::Kept;
 use super::clock;
 use super::crash;
 use super::created;
+use super::live::Live;
 use super::layouts::{self, Bound, Range, Tracker};
 use super::listing;
 use super::parts::{self, Parts};
@@ -248,6 +249,8 @@ counts! {
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
+    /// Lists that ended in front of their first rays ([`Recorder::first_rays`]).
+    parted,
 }
 
 impl Renderer {
@@ -476,11 +479,12 @@ impl Renderer {
             n(&self.pieces.most),
             n(&self.pieces.over),
         ) + &format!(
-            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy)",
+            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy); {} lists ended in front of their first rays",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
-            n(&c.handed)
+            n(&c.handed),
+            n(&c.parted)
         ) + "; " + &layouts::line()
     }
 }
@@ -1213,6 +1217,30 @@ impl Recorder {
         Some((buffer, at))
     }
 
+    /// The dispatch to come is the first of the open list that reads structures for rays, and there was work before it. The graphics queue waits for the builds
+    /// in front of the list with it ([`Open::rays`]): what came before goes in a list of its own, and is done while they are still built. (12/27, trace n15:
+    /// the queue stood still for 1.5 ms of each frame there, with 32 dispatches in front of the first ray.) Asked before the engine's barriers are taken:
+    /// they belong to the new list. `LARP_PC_RAYS_SPLIT=0` (live): one list.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn first_rays(&mut self) -> bool {
+        static SPLIT: Live = Live::new("LARP_PC_RAYS_SPLIT");
+        if self.compute_queue || !self.worked || self.open.as_ref().is_none_or(|o| o.rays || o.beside) || SPLIT.get() == Some(0) || !self.r.lists.beside() {
+            return false;
+        }
+        // SAFETY: the caller's: the engine's program, as `dispatch` reads it.
+        unsafe {
+            let program: usize = ctx!(self, at::PROGRAM);
+            if program == 0 || get::<u64>(program + 0x50) & 0x300_0000_0000_0000 == 0x200_0000_0000_0000 {
+                return false;
+            }
+            let r = self.shared();
+            let made = self.program_of(get::<usize>(program + 0x120)).and_then(|p| r.programs.ready(p, false));
+            made.is_some_and(|m| m.plan.reads_rays())
+        }
+    }
+
     /// Records a dispatch with the state in the context; `indirect`: the card reads the numbers of groups at a title address.
     ///
     /// # Safety
@@ -1220,6 +1248,10 @@ impl Recorder {
     pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3], indirect: Option<u64>) {
         // SAFETY: the caller's, all the way down.
         unsafe {
+            if self.first_rays() {
+                self.tally.parted += 1;
+                self.end();
+            }
             if !self.begin() {
                 return;
             }
@@ -2259,7 +2291,7 @@ impl Recorder {
         let r = self.shared();
         let nothing = r.nothing.va;
         let (_, constants, shader, unordered) = pipe.values();
-        if !stage.structures.is_empty() || stage.pool.is_some() {
+        if stage.reads_rays() {
             self.wants_rays();
         }
         // SAFETY: the caller's, all the way down.

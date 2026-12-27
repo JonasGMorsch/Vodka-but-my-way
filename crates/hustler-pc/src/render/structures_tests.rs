@@ -5,6 +5,7 @@ use super::super::super::records;
 use super::*;
 
 const TRACES: u64 = 0x7ace;
+const PLAIN: u64 = 0x7acf;
 /// A ray for each of eight places along x, two apart. For each: how far away it hit and what (a hundred numbers of instances, geometries and
 /// triangles), and the hit triangle's corners as they are kept in the pool.
 const RAYS: &str = "
@@ -68,7 +69,11 @@ impl Scene {
             ..Data::default()
         };
         let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::new("rays", &[(TRACES, 3, 0, data.written(), code)], &[object])?;
+        // (Beside it one without rays, which counts.)
+        let counts = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.InterlockedAdd(400, 1); }")?;
+        let plain = Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() };
+        let other = Object { programs: vec![(5, PLAIN)], parts: vec![] };
+        let mut d = Desk::new("rays", &[(TRACES, 3, 0, data.written(), code), (PLAIN, 3, 0, plain.written(), counts)], &[object, other])?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -337,5 +342,40 @@ fn rays_go_through_nothing_but_structures_of_instances() {
     let mut whys: Vec<_> = s.d.r.whys.lock().unwrap().drain().map(|(why, _)| why).collect();
     whys.sort();
     assert_eq!(whys, ["a structure for rays where one of triangles has come to lie", "a structure that takes more than its memory"]);
+    s.d.quiet();
+}
+
+/// The graphics queue waits for the structures in front of the list with the first rays: what came before them is in a list of its own.
+#[test]
+fn what_comes_before_the_first_rays_does_not_wait_for_them() {
+    let Some(mut s) = Scene::new() else { return };
+    let beside = s.d.r.lists.beside();
+    let own = s.packed(0);
+    let (a, a_at) = s.record(4, &[own], 0);
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[0]) };
+    s.top(&[(0.0, 2, a_at)]);
+    s.d.write(RESULTS, &[0u32; 104]);
+    s.d.rec.end();
+    let sent = |s: &Scene| s.d.ran.lock().unwrap().tokens.len();
+    let go = |s: &mut Scene, object: usize| {
+        put(s.program + 0x120, object);
+        s.d.raise(engine::DISPATCH_MASK);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { s.d.rec.dispatch([1, 1, 1], None) };
+    };
+    let first = sent(&s);
+    go(&mut s, 2);
+    go(&mut s, 2);
+    assert_eq!(sent(&s), first, "work without rays stays together");
+    go(&mut s, 1);
+    assert_eq!(sent(&s), first + usize::from(beside), "it goes ahead of the first rays, if they wait for another queue");
+    // What follows them is in the same list, with rays and without.
+    go(&mut s, 2);
+    go(&mut s, 1);
+    assert_eq!(sent(&s), first + usize::from(beside));
+    let got = s.d.results(104);
+    assert_eq!((sent(&s), got[100]), (first + usize::from(beside) + 1, 3));
+    assert_eq!(f32::from_bits(got[0]), 13.0);
     s.d.quiet();
 }

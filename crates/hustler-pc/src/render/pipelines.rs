@@ -1188,10 +1188,10 @@ fn element(i: &Input) -> D3D12_INPUT_ELEMENT_DESC {
 
 /// A pipeline state stream: one part after the other, each its type and then its value, each part at a multiple of eight bytes.
 #[derive(Default)]
-struct Stream(Vec<u64>);
+pub(super) struct Stream(pub(super) Vec<u64>);
 
 impl Stream {
-    fn add<T: Copy>(&mut self, kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, value: T) {
+    pub(super) fn add<T: Copy>(&mut self, kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, value: T) {
         #[repr(C, align(8))]
         struct Part<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
         const { assert!(align_of::<Part<T>>() == 8) }
