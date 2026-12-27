@@ -63,6 +63,8 @@ struct Why {
     /// To ask for the card's time and the processor's of one moment.
     queue: ID3D12CommandQueue,
     start: Instant,
+    /// The same moment for other files.
+    wall: std::time::SystemTime,
     /// The card's time at `start`.
     zero: AtomicU64,
     /// Of each list: when it was begun, and handed over.
@@ -88,7 +90,7 @@ pub(crate) const BESIDE_IT: u64 = 1;
 impl Why {
     fn new(queue: ID3D12CommandQueue) -> Why {
         let lists = (0..LISTS).map(|_| [const { AtomicU64::new(0) }; 2]).collect();
-        Why { queue, start: Instant::now(), zero: AtomicU64::new(0), lists, now: Mutex::default() }
+        Why { queue, start: Instant::now(), wall: std::time::SystemTime::now(), zero: AtomicU64::new(0), lists, now: Mutex::default() }
     }
 
     /// Both clocks are looked at anew: they drift.
@@ -120,7 +122,9 @@ impl Why {
             (_, Some(queue)) => format!("q{queue}"),
             _ => "?".into(),
         }).collect();
-        format!("{} {} {}", of(0), of(1), if waits.is_empty() { "-".into() } else { waits.join(",") })
+        let wall = self.wall.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as f64;
+        let when = wall + (since as f64 - self.zero.load(Relaxed) as f64) / rate * 1000.0;
+        format!("{} {} {} {when:.0}", of(0), of(1), if waits.is_empty() { "-".into() } else { waits.join(",") })
     }
 }
 
@@ -170,9 +174,9 @@ impl Counts {
 
 /// The file of single frames: `F <frame> <ms from the end of the last one to its own on the graphics queue> <graphics queue's ms> <compute queues' ms>`, then
 /// ` <queue><kind>=<ms>` for each kind that took a hundredth of a millisecond, and what its structures were made of ([`MADE`]); `K <kind> <name>` before a kind is there the
-/// first time. `W <frame> <ms> <kind before> <kind behind> <how far into the frame, ms> <list begun> <list handed over> <waits>`: the graphics queue did nothing between two of
+/// first time. `W <frame> <ms> <kind before> <kind behind> <how far into the frame, ms> <list begun> <list handed over> <waits> <when>`: the graphics queue did nothing between two of
 /// its lists for a tenth of a millisecond and more; the times of the list behind are ms from the start of the pause (below zero: before it). Waits: what the queue was told to wait
-/// for before that list, by commas: `t<ms>` a word the processor wrote then, `q<n>` one of queue n's, `b` what runs beside it, `?` a word nobody was seen to write; `-` none. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
+/// for before that list, by commas: `t<ms>` a word the processor wrote then, `q<n>` one of queue n's, `b` what runs beside it, `?` a word nobody was seen to write; `-` none. When: the start of the pause, microseconds since 1970. A list belongs to the frame it was begun in, whenever the card is through with it. (Until 12/27/2026 a line had what the card was done with between two ends of
 /// frames: a long frame had half of the next one in it, and every pass seemed to take longer in it.)
 struct Frames {
     file: std::io::BufWriter<std::fs::File>,

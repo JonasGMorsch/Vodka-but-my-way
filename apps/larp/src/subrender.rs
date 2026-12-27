@@ -6029,6 +6029,23 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
     (light, p11)
 }
 
+/// `LARP_SUBRENDER_TIMES_FILE=<file>`, a test: a line for each task a recording thread ran: when it began (microseconds since 1970), how long it took, the thread, the phase, its
+/// function, and which part of a phase that was cut (lighting, 11).
+fn task_ran(began: std::time::SystemTime, phase: u32, function: usize, light: u8, p11: u8) {
+    use std::io::Write as _;
+    static FILE: std::sync::LazyLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::LazyLock::new(|| {
+        let file = std::fs::File::create(std::env::var_os("LARP_SUBRENDER_TIMES_FILE")?).ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::with_capacity(1 << 16, file)))
+    });
+    let Some(file) = FILE.as_ref() else { return };
+    let at = began.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    let took = began.elapsed().unwrap_or_default().as_micros();
+    thread_local!(static ME: String = format!("{:?}", std::thread::current().id()).chars().filter(char::is_ascii_digit).collect());
+    ME.with(|me| {
+        let _ = writeln!(file.lock().unwrap_or_else(|e| e.into_inner()), "{at} {took} {me} {phase} {function:x} {light} {p11}");
+    });
+}
+
 /// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop.
 /// Critical lighting and RT BVH tasks can raise priority. With the verified
 /// wave hook armed, the worker keeps +1 until it signals wave completion.
@@ -6039,6 +6056,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;
+    let mut of = (0, 0);
+    let began = std::time::SystemTime::now();
     if task != 0 && base != 0 {
         // SAFETY: `task` is a live record in `[0x9c3be60..]`; `[task]` is the phase object.
         unsafe {
@@ -6047,6 +6066,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                 let pid = ((phase + 0x1C) as *const u32).read();
                 kind = classify_exec_phase(phase, fn_ptr.wrapping_sub(base), pid);
+                of = (pid, fn_ptr.wrapping_sub(base));
                 ema_slot = Some(match (kind.light, kind.p11) {
                     (1, _) => EMA_LIGHT_A,
                     (_, 1) => EMA_P11_A,
@@ -6120,6 +6140,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         let _recording = larp_gpu::list::enter_recording_task();
         exec(task, gctx, async_ctx)
     };
+    task_ran(began, of.0, of.1, kind.light, kind.p11);
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if track_ema
