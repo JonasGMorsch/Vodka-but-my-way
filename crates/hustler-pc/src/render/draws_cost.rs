@@ -222,7 +222,8 @@ fn what_a_draw_costs() {
         ];
         let mut least = vec![f64::MAX; ways.len()];
         // (`HUSTLER_DRAWS_NOT=<words>,…`: ways with these in their names are left out. The card did not come back from one, 12/27/2026.)
-        let not = std::env::var("HUSTLER_DRAWS_NOT").unwrap_or_default();
+        // (Unless it is said otherwise: amplification shaders and calls that set root arguments hang an RX 6800 for good.)
+        let not = std::env::var("HUSTLER_DRAWS_NOT").unwrap_or_else(|_| "AS reads,AS,roots +".into());
         let out = |name: &str| not.split(',').any(|n| !n.is_empty() && name.contains(n));
         for round in 0..8 {
             for (w, (name, way)) in ways.iter().enumerate().filter(|(_, (name, _))| !out(name)) {
