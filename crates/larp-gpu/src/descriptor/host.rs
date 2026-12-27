@@ -145,6 +145,14 @@ pub(crate) struct HostHeap {
     /// something reads it: a draw through a table, or [`HostHeap::buffer_slots`]
     /// for shaders that pick buffers from the whole heap.
     buffers: AtomicSlotSet,
+    /// View heaps: the title slots that held a buffer view when the title
+    /// freed them and that wait to go back to the title's pool
+    /// (`crate::slotfree`). Lists already recorded may still pick such a
+    /// slot by an index from before the free, so it keeps its host
+    /// descriptor, its stride and its place among the buffer slots until
+    /// it goes back ([`HostHeap::buffer_slot_freeing`],
+    /// [`HostHeap::buffer_slot_returning`]).
+    held: SlotHolds,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them (lock-free 2-level bitset).
     changed: AtomicChangeSet,
@@ -153,6 +161,42 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+/// Per-slot hold flags for one view heap, one bit per title slot: a slot
+/// that held a buffer view when the title freed it, kept back from the
+/// pool while recorded lists may still name it. Lock-free so makings and
+/// the draws' buffer-view pass can ask without taking heap locks.
+struct SlotHolds(Box<[std::sync::atomic::AtomicU64]>);
+
+impl SlotHolds {
+    fn for_slots(count: u32) -> Self {
+        let words = (count as usize).div_ceil(64);
+        SlotHolds((0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+    }
+
+    fn cell(&self, index: u32) -> Option<(&std::sync::atomic::AtomicU64, u64)> {
+        let word = self.0.get((index / 64) as usize)?;
+        Some((word, 1u64 << (index % 64)))
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        self.cell(index).is_some_and(|(word, bit)| word.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    fn mark(&self, index: u32) {
+        if let Some((word, bit)) = self.cell(index) {
+            word.fetch_or(bit, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Clears `index`'s flag, reporting whether it had been set.
+    fn clear(&self, index: u32) -> bool {
+        self.cell(index).is_some_and(|(word, bit)| {
+            word.load(std::sync::atomic::Ordering::Acquire) & bit != 0
+                && word.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel) & bit != 0
+        })
+    }
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -971,6 +1015,7 @@ impl HostHeap {
             strides,
             shifts,
             buffers: AtomicSlotSet::new(if sampler { 0 } else { count }),
+            held: SlotHolds::for_slots(if sampler { 0 } else { count }),
             changed: AtomicChangeSet::new(if sampler { 0 } else { count }),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
@@ -2190,7 +2235,7 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32, held: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if held {
+        if held || self.held.contains(index) {
             if self.mirrored_buffer(index) {
                 FREED_SLOTS[1].fetch_add(1, Relaxed);
             }
@@ -2201,6 +2246,35 @@ impl HostHeap {
         }
         if self.buffers.contains(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
+            self.changed.insert(index);
+        }
+    }
+
+    /// Whether title slot `index` held a buffer view when the title freed
+    /// it and still waits to go back to the title's pool.
+    pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
+        self.held.contains(index)
+    }
+
+    /// The title is about to free title slot `index` while `crate::slotfree`
+    /// holds freed slots back from the pool. If the slot holds a buffer view,
+    /// mark it held under the slot's making lock so its host descriptor,
+    /// stride and buffer membership stay until the slot goes back.
+    pub(crate) fn buffer_slot_freeing(&self, index: u32) {
+        if self.sampler || index >= self.count || !self.mirrored_buffer(index) {
+            return;
+        }
+        let _made = self.made.lock(index);
+        if self.mirrored_buffer(index) {
+            self.held.mark(index);
+        }
+    }
+
+    /// The slot is going back to the title's pool: its hold (if any) ends
+    /// and it joins the slots the next [`HostHeap::buffer_changes`] gives,
+    /// whose look finds no view there and makes it null.
+    pub(crate) fn buffer_slot_returning(&self, index: u32) {
+        if self.held.clear(index) {
             self.changed.insert(index);
         }
     }
@@ -2837,7 +2911,6 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        self.keep(index, None);
         self.set_shift(index, 0);
         self.set_slot_shape(index, 0);
         let Some(host) = host() else { return };
@@ -2863,6 +2936,8 @@ impl HostHeap {
         };
         self.publish_slot(index);
         crate::shows::wrote(self.cpu(index), None, "null");
+        // Last: a submission that starts before the view is written may read what it showed.
+        self.keep(index, None);
     }
 
     /// The shader-visible handle of slot `index`.
@@ -3049,7 +3124,7 @@ impl HostHeap {
         if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return (Mirrored::Resolved(view), entry, false);
         }
-        if self.radeon_descriptor_holds && view.is_none() && crate::slotfree::waits(handle) {
+        if view.is_none() && (self.held.contains(index) || (self.radeon_descriptor_holds && crate::slotfree::waits(handle))) {
             return (Mirrored::Held, None, false);
         }
         let Some(view) = view else {
@@ -7462,5 +7537,23 @@ mod tests {
         assert_eq!(one[RECORD..], [0; RECORD], "past the view's end");
         list.release();
         crate::shadow::unregister(1, base);
+    }
+
+    #[test]
+    fn a_slot_hold_marks_clears_and_reports_what_it_held() {
+        let holds = SlotHolds::for_slots(130);
+        // Nothing is held at first, including past a word boundary.
+        assert!(!holds.contains(0) && !holds.contains(64) && !holds.contains(129));
+        holds.mark(0);
+        holds.mark(64);
+        holds.mark(129);
+        assert!(holds.contains(0) && holds.contains(64) && holds.contains(129));
+        assert!(!holds.contains(1) && !holds.contains(63) && !holds.contains(65));
+        // Clearing reports the flag it removed, and only once.
+        assert!(holds.clear(64));
+        assert!(!holds.contains(64) && !holds.clear(64));
+        // Out-of-range slots are never held and marking them is a no-op.
+        holds.mark(1_000);
+        assert!(!holds.contains(1_000) && !holds.clear(1_000));
     }
 }
