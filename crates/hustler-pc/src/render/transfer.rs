@@ -800,7 +800,7 @@ impl Recorder {
             }
         }
         // (What reads it waits for the copy.)
-        self.tracker.memory();
+        if sides.iter().all(|(side, _)| matches!(side, Side::Ours(_))) { self.tracker.copied() } else { self.tracker.memory() }
         self.worked = true;
     }
 

@@ -9,7 +9,7 @@
 //!
 //! The renderer lays the card's memory behind the pool before it is needed ([`crate::render::memory_ahead`]), in large pieces and for good. So the
 //! card's chunks lie from the lowest address on, the processor's from the highest one down, and what a large chunk leaves of its power of two is
-//! others'. `LARP_PC_POOL_AHEAD_MB=<n>`: so much more than was ever in use ([`AHEAD`]); 0: nothing of that, the lowest room for either.
+//! others'. `LARP_PC_POOL_AHEAD_MB=<n>`: so much more than was ever in use; 0: nothing of that, the lowest room for either.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -25,11 +25,14 @@ const LARGE: u64 = 61_442;
 const ORDERS: usize = 21;
 /// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it.
 const KEPT: usize = 256 << 20;
-/// How much more than ever was in use has the card's memory behind it: what the engine takes in half a second when the camera begins to move is 400 MiB.
-const AHEAD: usize = 512 << 20;
+/// How much more than ever was in use has the card's memory behind it, by the card: 512 MiB on 16 GB. (What the engine takes in half a second when the
+/// camera begins to move is 400 MiB.)
+fn ahead_by_card() -> usize {
+    crate::render::by_card::What::Pool.here() as usize
+}
 
 fn ahead() -> usize {
-    std::env::var("LARP_PC_POOL_AHEAD_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(AHEAD, |mb| mb.min(8 << 10) << 20)
+    std::env::var("LARP_PC_POOL_AHEAD_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or_else(ahead_by_card, |mb| mb.min(8 << 10) << 20)
 }
 
 /// How often in a row a list may be refused before the thread that asks waits for something to come back, and how long it does. (It asks again at
@@ -306,7 +309,7 @@ struct Pool {
     /// Whether something is being read into these bytes.
     awaited: fn(usize, usize) -> bool,
     refused_in_a_row: u32,
-    /// How much is asked for ahead ([`AHEAD`]; 0: the two sides are not kept apart either).
+    /// How much is asked for ahead ([`ahead_by_card`]; 0: the two sides are not kept apart either).
     ahead: usize,
     /// Until where the card's chunks came, from where on the processor's lie, and until where memory was asked for ahead.
     card_to: usize,

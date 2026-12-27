@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 /// So many of a shape lie ready at the most.
 const EACH: usize = 4;
-/// And so many bytes of all shapes together; one with more than the second is never made ahead.
+/// And so many bytes of all shapes together, on a card of 16 GB ([`super::by_card`]); one with more than the second is never made ahead.
 const MOST: u64 = 160 << 20;
 const LARGEST: u64 = 24 << 20;
 /// A shape nobody wanted for so long is forgotten.
@@ -87,8 +87,9 @@ impl<K: std::hash::Hash + Eq + Clone, T> Ahead<K, T> {
         let there: u64 = all.values().map(|s| s.bytes * s.ready.len() as u64).sum();
         let mut wanted: Vec<_> = all.iter().filter(|(_, s)| s.wanted > 1 && !s.refused && s.ready.len() < each && s.bytes <= LARGEST).collect();
         wanted.sort_by_key(|(_, s)| (s.ready.len(), std::cmp::Reverse(s.last)));
+        let most = if cfg!(test) { MOST } else { super::by_card::What::Ready.here() };
         wanted.into_iter().find_map(|(key, shape)| {
-            let mut over = (there + shape.bytes).saturating_sub(MOST);
+            let mut over = (there + shape.bytes).saturating_sub(most);
             let mut others: Vec<_> = all.iter().filter(|(_, s)| !s.ready.is_empty() && s.last + EARLIER < shape.last).collect();
             others.sort_by_key(|(_, s)| s.last);
             let mut going = Vec::new();

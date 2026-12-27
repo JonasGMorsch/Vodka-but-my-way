@@ -33,6 +33,7 @@ use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 
 /// Whether the engine has a handle where it had an address.
 pub(crate) use super::handles::is_handle;
+use super::by_card::What;
 
 /// Frames after which no list reads a slot any more that belonged to a handle the engine gave up.
 const FRAMES: u64 = 6;
@@ -40,8 +41,6 @@ const FRAMES: u64 = 6;
 const RESERVE: u64 = 1 << 30;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
-/// The most they take: one part of so many of what Windows lets us have of the card's memory.
-const PART: u64 = 8;
 /// Seconds after which one nobody has shown again goes, whatever room there is.
 const LONG: u64 = 180;
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
@@ -68,7 +67,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// then. That one goes after three minutes, and that there is a most, is as in Sauce, which keeps half a gigabyte.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Keep {
-    /// The most bytes. None: a part of the card's memory ([`PART`]).
+    /// The most bytes. None: by the card's size ([`What::Kept`]).
     most: Option<u64>,
     /// For so long. None: until there is no room.
     long: Option<Duration>,
@@ -97,7 +96,7 @@ impl Keep {
         let Some((budget, used)) = card else { return self.most.unwrap_or(UNTOLD) };
         let others = used.saturating_sub(spare + kept);
         let room = budget.saturating_sub(RESERVE).saturating_sub(others);
-        room.min(self.most.unwrap_or(budget / PART))
+        room.min(self.most.unwrap_or_else(|| What::Kept.of(budget)))
     }
 }
 
@@ -1344,10 +1343,16 @@ impl Files {
             enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
         };
         if !ready() {
+            let _now = self.card.hurry(handle);
             self.wait(limit, ready);
         }
         let tex = self.books().get(handle)?.shown.clone()?;
         shown(&tex, words)
+    }
+
+    /// While somebody keeps this, nothing of the handle's is held for a later frame ([`Card::hurry`]).
+    pub(super) fn hurry(&self, handle: u64) -> super::files_card::Hurry<'_> {
+        self.card.hurry(handle)
     }
 
     /// Waits until something is so that textures which arrive make so. Whether it is.
@@ -1367,6 +1372,7 @@ impl Files {
     }
 
     pub(crate) fn frame(&self) {
+        self.card.begins();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut gone = Vec::new();
         {
@@ -1598,7 +1604,10 @@ impl Files {
 
     pub(super) fn level_image(&self, handle: u64, level: u32) -> Option<CpuImage> {
         self.counts.images.fetch_add(1, Relaxed);
-        self.wait(LOOK, || self.books().get(handle).is_none_or(|r| r.flying == 0));
+        {
+            let _now = self.card.hurry(handle);
+            self.wait(LOOK, || self.books().get(handle).is_none_or(|r| r.flying == 0));
+        }
         let (tex, layout) = {
             let mut books = self.books();
             // (One with an object may be another by now: the title draws and copies into those.)

@@ -502,6 +502,14 @@ impl Tracker {
         self.wait = self.wait.max(Wait::of_the_engine());
     }
 
+    /// A copy between textures of ours is done, and all of them are on their way back to what the engine said ([`Self::after_visit`]). That is a
+    /// barrier behind the copy for each of them, and nothing else was written: no wait for everything is needed beside it.
+    pub(crate) fn copied(&mut self) {
+        if Wait::of_the_engine() == Wait::Everything {
+            self.memory();
+        }
+    }
+
     /// What was written before is seen by what comes, whoever wrote it.
     pub(crate) fn memory(&mut self) {
         self.wait = Wait::Everything;

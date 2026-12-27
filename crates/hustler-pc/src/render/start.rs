@@ -165,6 +165,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let f = files.clone();
         thread("pc-heaps-files".into(), Box::new(move || f.work_ahead()))?;
     }
+    if let Some(path) = std::env::var_os("LARP_PC_RENDER_SHEET") {
+        thread("pc-asked".into(), Box::new(move || sheets_when_asked(&std::path::PathBuf::from(path))))?;
+    }
     {
         let t = textures.clone();
         thread("pc-targets".into(), Box::new(move || t.work_ahead()))?;
@@ -236,6 +239,25 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())
+}
+
+/// `LARP_PC_RENDER_SHEET=<path>`, for tests: whenever there is a file `<path>.ask`, it goes, and the next frame is written down as pictures of
+/// everything that is drawn into ([`super::contact_sheet`]): `<path>-1...`, `<path>-2...`.
+fn sheets_when_asked(path: &std::path::Path) {
+    let with = |more: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(more);
+        std::path::PathBuf::from(p)
+    };
+    let mut n = 0;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if std::fs::remove_file(with(".ask")).is_ok() {
+            n += 1;
+            tracing::info!("PC renderer: pictures of what the next frame draws into: {}-{n}", path.display());
+            super::contact_sheet(&with(&format!("-{n}")));
+        }
+    }
 }
 
 /// How high a thread of ours stands (0: as any other's), by the beginning of its name. The engine's workers stand above the usual, so that a thread of ours

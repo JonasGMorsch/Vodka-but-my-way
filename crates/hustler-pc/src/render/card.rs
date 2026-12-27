@@ -100,15 +100,14 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
-/// With less than this left nothing is made in advance any more that takes much (at 4K the pictures alone take a gigabyte more).
-const TIGHT: u64 = 1792 << 20;
+/// Little is left ([`super::by_card::What::Tight`]): nothing is made in advance any more that takes much. (At 4K the pictures alone take a gigabyte more.)
 static IS_TIGHT: AtomicBool = AtomicBool::new(false);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     let left = memory_used().map(|[used, room]| room.saturating_sub(used));
     IS_SHORT.store(left.is_some_and(|left| left < SHORT), Relaxed);
-    IS_TIGHT.store(left.is_some_and(|left| left < TIGHT), Relaxed);
+    IS_TIGHT.store(left.is_some_and(|left| left < super::by_card::What::Tight.here()), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.

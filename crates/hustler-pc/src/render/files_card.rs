@@ -88,6 +88,23 @@ fn at_once() -> u64 {
     static MOST: LazyLock<u64> = LazyLock::new(|| std::env::var("LARP_PC_FILES_AT_ONCE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(AT_ONCE, |m| m.max(1) << 20));
     *MOST
 }
+/// Bytes of rows the card gets in one frame for textures that are shown already and become finer: they keep the levels they have until then. When the
+/// camera begins to move hundreds come at once, and the copies took the card 5.5 ms a frame beside its drawing, where 1.4 are usual. If much waits
+/// it is a [`BEHIND`]th of that. (After Tequila's cap, GPL-3.0-or-later; there 48 MiB.) `LARP_PC_FINER_MIB=<n>`: another number; 0: all at once, as before.
+const FINER_A_FRAME: u64 = 16 << 20;
+const BEHIND: u64 = 24;
+/// More than any frame gets: nothing is held.
+const MANY: u64 = 4096 << 20;
+fn finer_a_frame() -> u64 {
+    static SET: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| match std::env::var("LARP_PC_FINER_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => u64::MAX / 4,
+        Some(n) => n.min(4096) << 20,
+        None => FINER_A_FRAME,
+    });
+    *SET
+}
+/// When no frame begins for so long, as while the game loads, the next is taken to have begun.
+const FRAME_MOST: Duration = Duration::from_millis(250);
 /// Where the card wants a level's rows to begin.
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
@@ -407,6 +424,8 @@ pub(super) struct Counts {
     /// Microseconds.
     making: AtomicU64,
     failed: AtomicU32,
+    /// Textures that waited for a later frame at the most at a time.
+    held: AtomicU64,
     alive: AtomicU64,
     alive_bytes: AtomicU64,
     lists: AtomicU64,
@@ -448,6 +467,10 @@ pub(super) struct Card {
     short: AtomicBool,
     room: Mutex<Room>,
     jobs: Mutex<VecDeque<Job>>,
+    /// How many frames began.
+    frames: AtomicU64,
+    /// Handles somebody waits for ([`Card::hurry`]).
+    hurried: Mutex<Vec<u64>>,
     /// Set when there is something to do; set when the card has come so far.
     woken: [Event; 2],
     adapter: Option<IDXGIAdapter3>,
@@ -488,6 +511,8 @@ impl Card {
                 short: AtomicBool::new(false),
                 room: Mutex::default(),
                 jobs: Mutex::default(),
+                frames: AtomicU64::new(0),
+                hurried: Mutex::default(),
                 woken: [Event::new()?, Event::new()?],
                 adapter,
                 failures: Mutex::default(),
@@ -790,23 +815,47 @@ impl Card {
             jobs.len() == 1
         };
         // (Behind others the worker finds it by itself: it stops looking only when it saw none, or when enough lists are on their way, and looks
-        // again when one of those is through.)
-        if !first {
+        // again when one of those is through. But some that wait for the next frame's bytes may be all that is there.)
+        if !first && finer_a_frame() > MANY {
             return;
         }
         // SAFETY: our event.
         let _ = unsafe { SetEvent(self.woken[0].0) };
     }
 
-    /// Jobs for one list.
-    fn next(&self) -> Vec<Job> {
+    /// Jobs for one list, those `pace` lets go.
+    fn next(&self, pace: &mut Pace) -> Vec<Job> {
         let mut jobs = lock(&self.jobs);
-        let (mut n, mut bytes) = (0, 0);
-        while n < jobs.len() && bytes < at_once() {
-            bytes += jobs[n].uploads.iter().map(|u| u.bytes).sum::<u64>();
-            n += 1;
+        if jobs.is_empty() {
+            return Vec::new();
         }
-        jobs.drain(..n).collect()
+        pace.turn(self.frames.load(Relaxed), Instant::now());
+        pace.hurried.clone_from(&lock(&self.hurried));
+        let bytes = |j: &Job| j.uploads.iter().map(|u| u.bytes).sum::<u64>();
+        let waiting = jobs.iter().filter(|j| j.kept.is_some()).map(bytes).sum::<u64>();
+        let goes = pace.picks(finer_a_frame().max(waiting / BEHIND), jobs.iter().map(|j| (j.handle, j.kept.is_some(), bytes(j))));
+        let (go, wait): (Vec<_>, Vec<_>) = jobs.drain(..).zip(goes).partition(|(_, goes)| *goes);
+        jobs.extend(wait.into_iter().map(|(j, _)| j));
+        self.counts.held.fetch_max(jobs.len() as u64, Relaxed);
+        go.into_iter().map(|(j, _)| j).collect()
+    }
+
+    /// A frame begins: it has bytes for finer levels again, and whatever waits for them goes.
+    pub(super) fn begins(&self) {
+        self.frames.fetch_add(1, Relaxed);
+        if !lock(&self.jobs).is_empty() {
+            // SAFETY: our event.
+            let _ = unsafe { SetEvent(self.woken[0].0) };
+        }
+    }
+
+    /// Somebody waits for what a handle is to show: until what this gives back goes, nothing of the handle's is held for a later frame, which may begin
+    /// only once the wait is over.
+    pub(super) fn hurry(&self, handle: u64) -> Hurry<'_> {
+        lock(&self.hurried).push(handle);
+        // SAFETY: our event.
+        let _ = unsafe { SetEvent(self.woken[0].0) };
+        Hurry(self, handle)
     }
 
     /// Sends a closed list, and says which value the fence has when it is done.
@@ -994,9 +1043,61 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
     }
 }
 
+/// See [`Card::hurry`].
+pub(super) struct Hurry<'a>(&'a Card, u64);
+
+impl Drop for Hurry<'_> {
+    fn drop(&mut self) {
+        let mut all = lock(&self.0.hurried);
+        if let Some(at) = all.iter().position(|&h| h == self.1) {
+            all.swap_remove(at);
+        }
+    }
+}
+
+/// How many of a frame's bytes for finer levels are spent ([`finer_a_frame`]).
+#[derive(Default)]
+struct Pace {
+    frame: u64,
+    since: Option<Instant>,
+    spent: u64,
+    /// Handles nothing is held of ([`Card::hurry`]).
+    hurried: Vec<u64>,
+}
+
+impl Pace {
+    /// Everything may be spent again once another frame began, or none did for a while.
+    fn turn(&mut self, frame: u64, now: Instant) {
+        if self.frame != frame || self.since.is_none_or(|t| now.duration_since(t) >= FRAME_MOST) {
+            (self.frame, self.since, self.spent) = (frame, Some(now), 0);
+        }
+    }
+
+    /// Which of the waiting jobs go in one list; of each its handle, whether it makes a texture finer that is shown already, and its bytes. One that
+    /// shows a texture for the first time always goes. Of the finer ones as many go as the frame has bytes for, and one at least; the others wait, and
+    /// with them what was asked for later for the same handles. What somebody waits for is not held ([`Card::hurry`]).
+    fn picks(&mut self, most: u64, jobs: impl Iterator<Item = (u64, bool, u64)>) -> Vec<bool> {
+        let (mut waiting, mut list) = (Vec::new(), 0);
+        jobs.map(|(handle, finer, bytes)| {
+            if list >= at_once() || waiting.contains(&handle) {
+                return false;
+            }
+            if finer && bytes > 0 && self.spent > 0 && self.spent + bytes > most && !self.hurried.contains(&handle) {
+                waiting.push(handle);
+                return false;
+            }
+            self.spent += if finer { bytes } else { 0 };
+            list += bytes;
+            true
+        })
+        .collect()
+    }
+}
+
 /// The thread that sends textures to the card and says when they are there.
 #[derive(Default)]
 pub(super) struct Worker {
+    pace: Pace,
     flights: VecDeque<Flight>,
     idle: Vec<Recorded>,
     tidied: Option<Instant>,
@@ -1009,7 +1110,7 @@ impl Worker {
         // SAFETY: a plain query.
         self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
         while self.flights.len() < flying() {
-            let jobs = card.next();
+            let jobs = card.next(&mut self.pace);
             if jobs.is_empty() {
                 break;
             }
@@ -1272,6 +1373,62 @@ mod tests {
                 self.give(place);
             }
         }
+    }
+
+    /// What a frame may spend, in these tests.
+    const MOST: u64 = 48 << 20;
+
+    /// The first levels of twenty 4096² textures in BC7: what the engine may ask for in one frame with its cap at 20.
+    #[test]
+    fn twenty_first_levels_leave_within_each_frames_bytes() {
+        let (now, mut pace, mut sent) = (Instant::now(), Pace::default(), Vec::new());
+        let mut waiting: Vec<(u64, bool, u64)> = (0..20).map(|n| (n, true, 16 << 20)).collect();
+        while !waiting.is_empty() {
+            pace.turn(sent.len() as u64 + 1, now);
+            let goes = pace.picks(MOST, waiting.iter().copied());
+            sent.push(goes.iter().filter(|&&g| g).count() * 16);
+            let mut goes = goes.into_iter();
+            waiting.retain(|_| goes.next() == Some(false));
+            // (A second list in the same frame brings none of them.)
+            assert!(!pace.picks(MOST, waiting.iter().copied()).contains(&true));
+        }
+        assert_eq!(sent, [48, 48, 48, 48, 48, 48, 32]);
+    }
+
+    #[test]
+    fn what_shows_a_texture_first_does_not_wait_and_each_handle_keeps_its_order() {
+        let mut pace = Pace::default();
+        pace.turn(1, Instant::now());
+        let jobs = [(1, true, 48 << 20), (3, true, 1 << 20), (4, false, 8 << 20), (3, false, 1 << 20), (5, true, 0)];
+        assert_eq!(pace.picks(MOST, jobs.into_iter()), [true, false, true, false, true]);
+    }
+
+    #[test]
+    fn a_frame_or_a_while_without_one_brings_new_bytes() {
+        let (now, mut pace) = (Instant::now(), Pace::default());
+        let mut goes = |frame, at| {
+            pace.turn(frame, at);
+            pace.picks(MOST, [(1, true, MOST)].into_iter()) == [true]
+        };
+        assert!(goes(1, now) && !goes(1, now + FRAME_MOST / 2));
+        assert!(goes(2, now + FRAME_MOST / 2) && !goes(2, now + FRAME_MOST));
+        assert!(goes(2, now + FRAME_MOST / 2 + FRAME_MOST));
+    }
+
+    #[test]
+    fn what_somebody_waits_for_is_not_held() {
+        let mut pace = Pace { spent: MOST, hurried: vec![2], ..Pace::default() };
+        let jobs = [(1, true, 16 << 20), (2, true, 16 << 20), (2, true, 1 << 20), (3, true, 1 << 20)];
+        assert_eq!(pace.picks(MOST, jobs.into_iter()), [false, true, true, false]);
+    }
+
+    #[test]
+    fn a_level_larger_than_a_frames_bytes_goes_first_or_waits() {
+        let (now, mut pace) = (Instant::now(), Pace::default());
+        pace.turn(1, now);
+        assert_eq!(pace.picks(MOST, [(1, true, 1 << 20), (2, true, 85 << 20)].into_iter()), [true, false]);
+        pace.turn(2, now);
+        assert_eq!(pace.picks(MOST, [(2, true, 85 << 20), (3, true, 1 << 20)].into_iter()), [true, false]);
     }
 
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {

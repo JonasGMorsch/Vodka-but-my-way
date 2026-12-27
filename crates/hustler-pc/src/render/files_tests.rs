@@ -240,10 +240,10 @@ fn textures_nobody_shows_have_a_part_of_the_card() {
     const GIB: u64 = 1 << 30;
     let usual = Keep::told(None, None);
     assert_eq!(usual, Keep { most: None, long: Some(Duration::from_secs(LONG)) });
-    // An eighth of what there is, though there is room for more ...
-    assert_eq!(usual.bytes(Some((16 * GIB, 10 * GIB)), GIB, 4 * GIB), 2 * GIB);
+    // By the card ([`What::Kept`]), though there is room for more ...
+    assert_eq!(usual.bytes(Some((16 * GIB, 10 * GIB)), GIB, 4 * GIB), 3 * GIB / 2);
     // ... and less where others have the rest: 12 of 16, and one stays free.
-    assert_eq!(usual.bytes(Some((16 * GIB, 15 * GIB)), GIB, 2 * GIB), 2 * GIB);
+    assert_eq!(usual.bytes(Some((16 * GIB, 15 * GIB)), GIB, 2 * GIB), 3 * GIB / 2);
     assert_eq!(usual.bytes(Some((16 * GIB, 16 * GIB)), 0, 2 * GIB), GIB);
     assert_eq!(usual.bytes(Some((8 * GIB, 9 * GIB)), 0, 0), 0);
     assert_eq!(usual.bytes(None, 0, 0), UNTOLD);
