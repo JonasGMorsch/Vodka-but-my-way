@@ -4555,7 +4555,6 @@ mod placed_view_tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn copy_streams_uneven_zero_and_null_sized_ranges_in_order() {
         let step = u64::from(increment(VIEWS_KIND).unwrap());
         let src: [[u8; 32]; 6] = std::array::from_fn(|i| [i as u8 + 1; 32]);
@@ -4603,7 +4602,9 @@ mod placed_view_tests {
         assert_eq!(dst2[0], [3; 32]);
         assert_eq!(dst2[1], [6; 32]);
         assert_eq!(dst2[2], [0; 32]);
-=======
+    }
+
+    #[test]
     fn view_mirror_round_trips_all_variants_and_rejects_stale_or_revoked() {
         let samples = [
             View::Constant(0x1234_5678_9ABC, 512),
@@ -4638,6 +4639,5 @@ mod placed_view_tests {
         assert_eq!(slot.read(samples.len() as u32), Some(None));
         assert_eq!(slot.is_live(0), Some(false));
         assert_eq!(slot.read(0), Some(None));
->>>>>>> v7/latest
     }
 }

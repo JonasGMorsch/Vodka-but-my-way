@@ -935,16 +935,10 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
-<<<<<<< HEAD
     /// The host list ([`HostList::id`]), bound title heaps (`self.heaps`), and
     /// view heap table GPU address that [`State::heap_buffers`] and
     /// [`State::view_shifts`] last resolved: matching `(list_id, self.heaps)`
     /// returns immediately without dereferencing the heap or locking the list.
-=======
-    /// The host list ([`HostList::id`]) and the view heap's table (its GPU
-    /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
-    /// asked the list about: a bind of the same takes no lock of the list's.
->>>>>>> v7/latest
     heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -8230,11 +8224,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-<<<<<<< HEAD
         *heap_tables = [(0, [0, 0], 0); 2];
-=======
-        *heap_tables = [(0, [0; 2], 0); 2];
->>>>>>> v7/latest
         dynamic.reuse();
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
@@ -10917,12 +10907,6 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
-<<<<<<< HEAD
-        let list_id = list.id();
-        let (cached_list, cached_heaps, cached_gpu) = self.heap_tables[1];
-        if cached_list == list_id && cached_heaps == self.heaps && cached_gpu != 0 {
-            return Some(cached_gpu);
-=======
         let id = list.id();
         if crate::renderopt::fast_heap_tables()
             && self.heap_tables[1].0 == id
@@ -10930,7 +10914,6 @@ impl State {
             && self.heap_tables[1].2 != 0
         {
             return Some(self.heap_tables[1].2);
->>>>>>> v7/latest
         }
         let heap = self
             .heaps
@@ -10940,15 +10923,11 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-<<<<<<< HEAD
-        self.heap_tables[1] = (list_id, self.heaps, gpu);
-=======
         let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
         self.heap_tables[1] = asked;
->>>>>>> v7/latest
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
@@ -10992,15 +10971,11 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-<<<<<<< HEAD
-        self.heap_tables[0] = (list_id, self.heaps, gpu);
-=======
         let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
->>>>>>> v7/latest
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
@@ -22133,11 +22108,7 @@ mod tests {
         s.host_pipeline = 0x1234;
         s.host_roots = [0x11, 0x22];
         s.host_heaps = [0x33, 0x44];
-<<<<<<< HEAD
         s.heap_tables = [(5, [0x33, 0x44], 6), (7, [0x33, 0x44], 8)];
-=======
-        s.heap_tables = [(5, [3, 4], 7), (8, [9, 10], 11)];
->>>>>>> v7/latest
         assert!(s.sent.update(false, 3, Arg::Table, 0xabc));
         s.dynamic.push((0x33, 100, 8));
         s.byte_views.insert((0x33, [1, 2, 3, 4], 0), 101);
@@ -22176,11 +22147,7 @@ mod tests {
         assert!(s.pending_replay && s.dirty_targets);
         // The host list's: untouched, so a bind sends only what differs.
         assert_eq!((s.host_pipeline, s.host_roots, s.host_heaps), (0x1234, [0x11, 0x22], [0x33, 0x44]));
-<<<<<<< HEAD
         assert_eq!((s.host_topology, s.heap_tables), (Some(4), [(5, [0x33, 0x44], 6), (7, [0x33, 0x44], 8)]));
-=======
-        assert_eq!((s.host_topology, s.heap_tables), (Some(4), [(5, [3, 4], 7), (8, [9, 10], 11)]));
->>>>>>> v7/latest
         assert!(!s.sent.update(false, 3, Arg::Table, 0xabc), "the same root argument is not sent again");
         assert!(s.sent.update(false, 3, Arg::Table, 0xdef), "another is");
         // Held for the list's commands, and found again by the recording.
@@ -24864,7 +24831,6 @@ mod promoted_stage_cache_tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn a_cut_asks_again_for_buffer_views_and_keeps_the_slots() {
         let mut state = State::default();
         let shown = HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 64, len: 256, write_shadow: true };
@@ -24889,7 +24855,9 @@ mod promoted_stage_cache_tests {
         state.set_heaps(&[]);
         assert_eq!(state.heaps, [0, 0]);
         assert_eq!(state.heap_tables, [(0, [0, 0], 0); 2]);
-=======
+    }
+
+    #[test]
     fn card_cbv_caches_reuse_within_epoch_and_invalidate_on_any_epoch_field() {
         let mut state = State::default();
         state.prepare_card_cbv_cache((10, 1), 3, 5, 7, 2);
@@ -24932,6 +24900,5 @@ mod promoted_stage_cache_tests {
         assert_eq!(state.card_cbv_key, (0, 0, 0, 0, 0, 0));
         assert!(state.card_cbv_gpu_cache.is_empty());
         assert!(state.card_const_raw_srv.is_empty());
->>>>>>> v7/latest
     }
 }

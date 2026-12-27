@@ -611,15 +611,12 @@ impl Front {
         self.handed_any = false;
         self.closed = false;
         self.submitted = false;
-<<<<<<< HEAD
         self.placed = false;
-=======
         self.chunks = 0;
         self.external = false;
         if let Some(set) = &mut self.set {
             set.clear();
         }
->>>>>>> v7/latest
         self.retain(pipeline);
         self.put([RESET, pipeline as u64]);
     }
@@ -3742,7 +3739,6 @@ pub(super) fn for_external(this: This) -> (This, Option<External>) {
     }
     let recording = {
         let mut front = locked_front(this);
-<<<<<<< HEAD
         // The call names memory as one written down does, and may be the only one.
         if !front.placed && !front.closed && front.recording.is_some() {
             front.take_place();
@@ -3758,9 +3754,7 @@ pub(super) fn for_external(this: This) -> (This, Option<External>) {
         if !front.closed {
             front.handed_any = true;
         }
-=======
         front.external = true;
->>>>>>> v7/latest
         if front.deferred_rr {
             RR_EARLY.fetch_add(1, Relaxed);
             front.release_rr();
@@ -4359,19 +4353,12 @@ impl Batch {
         // batch (including large recordings near the end of `lists`).
         if prioritize && lists.len() > 1 {
             for &l in lists {
-<<<<<<< HEAD
-                if is_front(l)
-                    && let Some(r) = &locked_front(l).recording
-                    && r.submit()
-                    && !r.done()
-                {
-=======
                 if !is_front(l) {
                     continue;
                 }
                 let front = locked_front(l);
-                for r in front.earlier.iter().chain(&front.recording).filter(|r| !r.done()) {
->>>>>>> v7/latest
+                // (`submit`: from here on nobody ends one of them for being idle, the ones in front of a cut list's last too.)
+                for r in front.earlier.iter().chain(&front.recording).filter(|r| r.submit() && !r.done()) {
                     priority.get_or_insert_with(Submission::begin);
                     r.required.store(true, Release);
                 }

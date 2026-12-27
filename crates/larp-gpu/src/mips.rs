@@ -2359,13 +2359,9 @@ impl<T> WorkQueue<T> {
                 return Err((Given::Full, job));
             }
         }
-<<<<<<< HEAD
         let marker = mark(&job);
         state.jobs.push_back((job, marker));
-=======
-        state.jobs.push_back((job, crate::list::DetileQueued::new()));
         let wake = state.sleepers > 0;
->>>>>>> v7/latest
         drop(state);
         if wake {
             self.ready.notify_one();
@@ -3308,25 +3304,19 @@ fn complete(
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-<<<<<<< HEAD
     let loaded = r.loaded.is_some();
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone(), loaded);
-    queued.ops.append(&mut ops);
-    queued.show(handle, hosted, loaded);
-=======
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone());
     let start = queued.ops.len();
     let copies = ops.iter().map(|op| if let Op::Copy { subresources, .. } = op { subresources.len() as u64 } else { 0 }).sum();
     let kind = r.shown.as_ref().map_or(0, |(old, ..)| (2 + first.cmp(old) as i8) as usize);
     CHANGES[kind].fetch_add(1, Relaxed);
     CHANGE_COPIES[kind].fetch_add(copies, Relaxed);
     queued.ops.append(&mut ops);
-    queued.show(handle, hosted, r.loaded.is_some());
+    queued.show(handle, hosted, loaded);
     if !optional_change(r.shown.as_ref(), first) {
         let end = queued.ops.len();
         queued.required.extend(start..end);
     }
->>>>>>> v7/latest
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;

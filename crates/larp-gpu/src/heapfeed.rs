@@ -2062,21 +2062,8 @@ fn flush_sharded_batch(
             let seq = if !block.has_overlap {
                 seqs[bi]
             } else {
-<<<<<<< HEAD
-                let (seq, bytes) = sequence.overlap_bytes(block, group, scratches, block_buf, |at, gap| {
-                    take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
-                });
-                dst.write_copy_of_slice(bytes);
-=======
                 let group = &mut writes[block.first..block.first + block.count];
-                if block_buf.len() < len {
-                    // Keep the high-water length across epochs without
-                    // growing geometrically past the retention cap.
-                    block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
-                    block_buf.resize(len, 0);
-                }
-                let scratch = &mut block_buf[..len];
-                let (seq, snapshot) = sequence.overlap_bytes(&block, group, scratches, scratch, |at, gap| {
+                let (seq, bytes) = sequence.overlap_bytes(&block, group, scratches, block_buf, |at, gap| {
                     take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
                 });
                 // SAFETY: `dst + rel` is this block's unique range in the
@@ -2084,8 +2071,7 @@ fn flush_sharded_batch(
                 let dst = unsafe {
                     std::slice::from_raw_parts_mut((cut.dst + rel) as *mut std::mem::MaybeUninit<u8>, len)
                 };
-                dst.write_copy_of_slice(snapshot.unwrap_or(scratch));
->>>>>>> v7/latest
+                dst.write_copy_of_slice(bytes);
                 seq
             };
             let room = len.next_multiple_of(16);
@@ -2587,19 +2573,11 @@ fn stage_pieces(
 
 /// Every shard's large-write queue and small-write scratch, taken for submission
 /// `number` with all shards held briefly and released immediately; large writes
-<<<<<<< HEAD
 /// are appended to `feed_queued` in shard order and small writes move to `sc`.
 /// Returns the generation taken, small-write bounds and whether the large
 /// copies need sorting after the feed unlocks.
 fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64, bool) {
-=======
-/// are merged into `feed_queued` in [`SEQ`] order, while small writes are moved
-/// into `sc` to be coalesced completely outside the shard locks.
-/// Returns `(generation, small_min_at, small_max_end)`, the generation being
-/// the one every copy taken was queued in.
-fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64) {
     let _prof = crate::prefprof::T::new(crate::prefprof::HEAP_TAKE_ALL);
->>>>>>> v7/latest
     let shards = shards();
     if sc.scratch_pool.len() < shards.len() {
         sc.scratch_pool.resize_with(shards.len(), Vec::new);
@@ -4414,12 +4392,8 @@ fn send_with(number: u64, retire_at: Option<u64>, send: impl FnOnce(&[CopyUp<&ID
     };
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-<<<<<<< HEAD
-    let (generation, small_min, small_max, needs_sort) = take_all(number, &mut queued, &mut sc);
-=======
     drop(takeq_prof);
-    let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
->>>>>>> v7/latest
+    let (generation, small_min, small_max, needs_sort) = take_all(number, &mut queued, &mut sc);
     direct::landed();
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty() || !sc.lost.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");

@@ -2439,19 +2439,6 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
-<<<<<<< HEAD
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                list.ResourceBarrier(&to_write);
-                let distortion = if feature.context.patched.car() {
-                    car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset)
-                } else {
-                    None
-                };
-=======
                 // FSR writes one generated frame per dispatch (fsrfg's
                 // OUTPUTS); any other generated textures are never written
                 // and stay in PICTURE_REST, so only this one is transitioned.
@@ -2459,7 +2446,11 @@ pub(crate) fn present(
                 debug_assert_eq!(crate::fsrfg::OUTPUTS, 1);
                 let output = &pictures.generated[0];
                 list.ResourceBarrier(&[transition(output, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
->>>>>>> v7/latest
+                let distortion = if feature.context.patched.car() {
+                    car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset)
+                } else {
+                    None
+                };
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,

@@ -823,8 +823,8 @@ fn make_big_scratch() {
                 }
                 let Some(resource) = buffer(BIG_STEP, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else { break };
                 let buffer = TransientBuffer { resource, _bytes: CountedBytes::new(&TRANSIENT, BIG_STEP) };
-                let left = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[TransientKind::BigScratch as usize]
-                    .put(BIG_STEP, buffer, 2 * BIG_STEP);
+                // (Asked again: a drain since then leaves the buffer out.)
+                let left = TRANSIENT_POOLS.put(TransientKind::BigScratch, BIG_STEP, buffer, || if trim_transients() < BIG_STEP { 0 } else { 2 * BIG_STEP });
                 if let Some(buffer) = left {
                     crate::host::release_later(vec![buffer], BIG_STEP);
                     break;
@@ -891,19 +891,14 @@ struct TransientBuffer {
     _bytes: CountedBytes,
 }
 
-<<<<<<< HEAD
 struct TransientPools<T> {
-    spares: Mutex<[TransientSpares<T>; 3]>,
+    spares: Mutex<[TransientSpares<T>; TRANSIENT_KINDS]>,
     drains: AtomicU64,
 }
-=======
-type TransientPools<T> = [TransientSpares<T>; TRANSIENT_KINDS];
-static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> = Mutex::new([const { TransientSpares::new() }; TRANSIENT_KINDS]);
->>>>>>> v7/latest
 
 impl<T> TransientPools<T> {
     const fn new() -> Self {
-        Self { spares: Mutex::new([const { TransientSpares::new() }; 3]), drains: AtomicU64::new(0) }
+        Self { spares: Mutex::new([const { TransientSpares::new() }; TRANSIENT_KINDS]), drains: AtomicU64::new(0) }
     }
 
     fn put(&self, kind: TransientKind, cap: u64, buffer: T, sample: impl FnOnce() -> u64) -> Option<T> {
@@ -929,16 +924,11 @@ fn drain_transients<T>(pools: &TransientPools<T>, limit: u64, mut release: impl 
         return;
     }
     let drained = {
-<<<<<<< HEAD
         let mut spares = pools.spares.lock().unwrap_or_else(|e| e.into_inner());
         // Even an empty pool may have a return in progress. Writers hold the lock.
         let next = pools.drains.load(Ordering::Relaxed).wrapping_add(1);
         pools.drains.store(next, Ordering::Release);
-        std::mem::replace(&mut *spares, [const { TransientSpares::new() }; 3])
-=======
-        let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *pools, [const { TransientSpares::new() }; TRANSIENT_KINDS])
->>>>>>> v7/latest
+        std::mem::replace(&mut *spares, [const { TransientSpares::new() }; TRANSIENT_KINDS])
     };
     // Each kind has its own capacity limit. Offer them separately so
     // a combined drain above the queue limit needn't all fall back.
@@ -1024,17 +1014,14 @@ impl Drop for TransientUav {
         let excess = if self.cap == 0 {
             Some(buffer)
         } else {
-<<<<<<< HEAD
-            TRANSIENT_POOLS.put(self.kind, self.cap, buffer, trim_transients)
-=======
-            let limit = match self.kind {
-                TransientKind::BigScratch if limit >= BIG_STEP => 2 * BIG_STEP,
-                TransientKind::BigScratch => 0,
-                _ => limit,
-            };
-            TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize]
-                .put(self.cap, buffer, limit)
->>>>>>> v7/latest
+            TRANSIENT_POOLS.put(self.kind, self.cap, buffer, || {
+                let limit = trim_transients();
+                match self.kind {
+                    TransientKind::BigScratch if limit >= BIG_STEP => 2 * BIG_STEP,
+                    TransientKind::BigScratch => 0,
+                    _ => limit,
+                }
+            })
         };
         if let Some(buffer) = excess {
             // One-shot buffers have no pool cap. Charge their actual
@@ -2761,10 +2748,7 @@ pub(crate) fn trim_live_tables() {
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
     static PENDING_SLAB_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
-<<<<<<< HEAD
         crate::host::retire_held(old, crate::host::retire);
-=======
-        crate::host::retire(old);
         PENDING_SLAB_TRIM.store(true, Ordering::Release);
     }
     if PENDING_SLAB_TRIM.load(Ordering::Acquire) {
@@ -2787,7 +2771,6 @@ pub(crate) fn trim_live_tables() {
             }
         }
         drop(evicted);
->>>>>>> v7/latest
     }
 }
 
@@ -4344,46 +4327,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
-<<<<<<< HEAD
             has_updates |= job.flags & PERFORM_UPDATE != 0;
             pending.push((job, i as usize));
-=======
-            // An update writes where its source stands and needs the source's bytes (D3D12: "the
-            // memory requirement for the output acceleration structure is the same as in the
-            // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            // In particular a Radeon compaction-flag mismatch promotes the
-            // refit to a full build. Place an oversized BLAS in a slab now,
-            // while it is safe to consult the title's allocation table.
-            let standing = if job.flags & PERFORM_UPDATE != 0 {
-                let m = map_read();
-                m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
-                    let flags = resolved_build_flags(
-                        job.flags, Some(s.update_source()), job.top, job.geom_sig, ready.rt_host,
-                    );
-                    (flags & PERFORM_UPDATE != 0).then_some(s.size)
-                })
-            } else {
-                None
-            };
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
-            };
-            let scratch_need = job.scratch_size(standing.is_some());
-            let full_tlas = job.top && ready.rt_host.full_tlas_builds;
-            let Ok(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need, full_tlas)
-            else { continue };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            job.placement = placement;
-            job.scratch = scratch;
-            if job.twin != 0 && job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
-                twins::built(job.twin, dest);
-            }
-            jobs.push(job);
->>>>>>> v7/latest
         }
     }
     // Look up standing sizes for all update jobs under a single `MAP` read lock
@@ -4433,6 +4378,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         };
         job.placement = placement;
         job.scratch = scratch;
+        if job.twin != 0 && job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+            twins::built(job.twin, job.dest);
+        }
         jobs.push(job);
     }
     record(list, jobs, false);
@@ -10611,13 +10559,8 @@ mod prebuilt_tests {
         f.used = f.target() - f.reserve() - 1;
         let limit = transient_limit(true, 0, Some(f));
         assert_eq!(limit, 16 << 20);
-<<<<<<< HEAD
         let pools = TransientPools::new();
         for pool in pools.spares.lock().unwrap().iter_mut() {
-=======
-        let pools = Mutex::new([const { TransientSpares::new() }; TRANSIENT_KINDS]);
-        for pool in pools.lock().unwrap().iter_mut() {
->>>>>>> v7/latest
             assert_eq!(pool.put(limit, (), limit), None);
         }
         drain_transients(&pools, limit, |_, _| panic!("released below pressure threshold"));
@@ -10633,13 +10576,8 @@ mod prebuilt_tests {
             assert_eq!(bytes, limit);
             batches += 1;
         });
-<<<<<<< HEAD
-        assert_eq!(batches, 3);
-        for pool in pools.spares.lock().unwrap().iter_mut() {
-=======
         assert_eq!(batches, TRANSIENT_KINDS);
-        for pool in pools.lock().unwrap().iter_mut() {
->>>>>>> v7/latest
+        for pool in pools.spares.lock().unwrap().iter_mut() {
             assert!(pool.buffers.is_empty());
             assert_eq!(pool.bytes, 0);
             assert_eq!(pool.put(64 << 10, (), near), Some(()));

@@ -49,13 +49,6 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-<<<<<<< HEAD
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        if !larp_core::switch::is_on(std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref()) {
-=======
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
@@ -68,7 +61,6 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         if !std::env::var("LARP_SUBMIT_AHEAD").map_or(!cfg!(test), |v| opted_value(&v)) {
->>>>>>> v7/latest
             return false;
         }
         if !crate::host::late() {

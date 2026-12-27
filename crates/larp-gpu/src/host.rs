@@ -2698,7 +2698,6 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
-<<<<<<< HEAD
 /// Tags can arrive out of order. Keep both groups in arrival order
 /// and move only the smaller group to a new allocation.
 fn take_finished(retired: &mut Vec<(u64, Retired)>, finished: u64) -> Vec<(u64, Retired)> {
@@ -2752,7 +2751,8 @@ pub(crate) fn retire_held<T: 'static>(object: T, retire: fn(T)) {
     } else {
         retire(object);
     }
-=======
+}
+
 /// [`retire`] tagged with a specific future submission number (for copies sent
 /// ahead of that submission, e.g. idle fed-heap feeds).
 pub(crate) fn retire_at<T: 'static>(number: u64, object: T) {
@@ -2767,7 +2767,6 @@ pub(crate) fn retire_at<T: 'static>(number: u64, object: T) {
     }
     RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
     drop_retired([Retired(Box::new(object))]);
->>>>>>> v7/latest
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -4604,7 +4603,6 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
     ))
 }
 
-<<<<<<< HEAD
 #[test]
 fn indirect_budget_rejects_removed_fences_before_landing() {
     let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
@@ -4651,8 +4649,6 @@ fn relay_stops_at_first_wait_and_reuses_the_empty_batch() {
     assert_eq!(burst.capacity(), before);
 }
 
-=======
->>>>>>> v7/latest
 #[cfg(test)]
 mod indirect_budget_tests {
     use super::CardBudget;
@@ -11951,22 +11947,18 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
-<<<<<<< HEAD
-    // Only the unordered-pair counters consume this flag. Held copies
-    // alone never ask for a queue wait. Keep Touch::held for send ordering.
-    if cfg!(feature = "diagnostics") {
-        s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
-    }
-=======
-    // The same set in both, as from frame to frame, answers at once.
-    let holds = |x: &Touch, y: &Touch| {
-        x.held.iter().any(|k| y.names(*k))
-            || x.held_sets.iter().any(|set| {
-                y.held_sets.iter().any(|s| std::sync::Arc::ptr_eq(s, set) && !s.is_empty()) || set.iter().any(|k| y.names(*k))
-            })
-    };
-    s.held = holds(a, b) || holds(b, a);
->>>>>>> v7/latest
+        // Only the unordered-pair counters consume this flag. Held copies
+        // alone never ask for a queue wait. Keep Touch::held for send ordering.
+        if cfg!(feature = "diagnostics") {
+            // The same set in both, as from frame to frame, answers at once.
+        let holds = |x: &Touch, y: &Touch| {
+            x.held.iter().any(|k| y.names(*k))
+                || x.held_sets.iter().any(|set| {
+                    y.held_sets.iter().any(|s| std::sync::Arc::ptr_eq(s, set) && !s.is_empty()) || set.iter().any(|k| y.names(*k))
+                })
+        };
+        s.held = holds(a, b) || holds(b, a);
+        }
     s
 }
 
@@ -22552,7 +22544,6 @@ impl HostList {
         first
     }
 
-<<<<<<< HEAD
     /// The list stands in the order of lists from where `live` began, if
     /// that is before its own place: the title wrote its calls down then,
     /// and they were made on this list later (`crate::list`'s `thin`).
@@ -22572,7 +22563,8 @@ impl HostList {
     /// let go with no lock held.
     pub(crate) fn take_live(&self) -> crate::descriptor::stage::Live {
         std::mem::take(&mut *self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()))
-=======
+    }
+
     /// Holds every copy of `set` until the list is reset, as [`Self::hold_copy`]
     /// does one, and notes the use of those of their buffer objects that a
     /// write lock is open on now, as a use of each copy does.
@@ -22589,7 +22581,6 @@ impl HostList {
         for object in set.objects.iter().filter(|o| o.lock_open()) {
             self.note_open_use(object);
         }
->>>>>>> v7/latest
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -26371,14 +26362,10 @@ impl Host {
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
-<<<<<<< HEAD
                 tracing::warn!(
                     size = heap_size,
                     "host buffers: no heap in the card's memory for an unordered-access buffer"
                 );
-=======
-                tracing::warn!(size = heap_size, "host buffers: no heap in the card's memory for an unordered-access buffer");
->>>>>>> v7/latest
                 return None;
             }
         };
@@ -29052,7 +29039,6 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn shared_holds_count_only_in_diagnostics_and_never_order_lists() {
         let mut a = Touch::default();
         let mut b = Touch::default();
@@ -29063,7 +29049,10 @@ mod lazy_touch_and_submit_tests {
         for shared in [meet(&a, &b), meet(&b, &a)] {
             assert!(!shared.order && !shared.ranges && !shared.textures);
             assert_eq!(shared.held, cfg!(feature = "diagnostics"));
-=======
+        }
+    }
+
+    #[test]
     fn copies_held_as_a_set_are_named_as_those_held_alone() {
         let set = |keys: &[usize]| std::sync::Arc::new(keys.iter().copied().collect::<FastSet<usize>>());
         let of = |alone: &[usize], sets: &[&std::sync::Arc<FastSet<usize>>]| Touch {
@@ -29081,9 +29070,8 @@ mod lazy_touch_and_submit_tests {
             (of(&[3], &[&one]), of(&[4], &[]), false),
             (of(&[], &[&none]), of(&[], &[&none]), false),
         ] {
-            assert_eq!(meet(&a, &b).held, held);
-            assert_eq!(meet(&b, &a).held, held);
->>>>>>> v7/latest
+            assert_eq!(meet(&a, &b).held, held && cfg!(feature = "diagnostics"));
+            assert_eq!(meet(&b, &a).held, held && cfg!(feature = "diagnostics"));
         }
     }
 

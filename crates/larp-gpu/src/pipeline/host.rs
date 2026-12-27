@@ -855,15 +855,12 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
-<<<<<<< HEAD
         let ended = if end_hit_records { ended_entries(&table_used) } else { Vec::new() };
-=======
         let sampler_used: Vec<_> = table_used
             .iter()
             .filter(|u| u.kind == larp_shader::ResourceType::Sampler)
             .copied()
             .collect();
->>>>>>> v7/latest
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -1884,20 +1881,12 @@ impl HostPipeline {
         };
         let reads = Lines::of(&built.stages, &view_uses);
         Some(HostPipeline {
-<<<<<<< HEAD
-            built, indirect, bindings, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
-=======
-            built, indirect, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs, reads,
->>>>>>> v7/latest
+            built, indirect, bindings, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs, reads,
         })
     }
 }
 
 impl HostPipeline {
-<<<<<<< HEAD
-    /// Select the first-bind guard together with its pipeline. A missing or
-    /// refused raw variant falls back to both stock values.
-=======
     /// Asks for all that a bind of it reads (`LARP_PLAN_AHEAD`, on).
     #[inline]
     pub(crate) fn ask_ahead(&self) {
@@ -1917,7 +1906,8 @@ impl HostPipeline {
     }
 
     /// The pipeline a dispatch under `token` runs: the raw form while the frame is raw.
->>>>>>> v7/latest
+    /// Select the first-bind guard together with its pipeline. A missing or
+    /// refused raw variant falls back to both stock values.
     #[inline]
     pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> (&ID3D12PipelineState, &FirstBind) {
         self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or((&self.pso, &self.first_bind))

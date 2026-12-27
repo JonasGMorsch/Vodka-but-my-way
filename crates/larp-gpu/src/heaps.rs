@@ -290,14 +290,10 @@ impl<H> Heap<H> {
         } else {
             self.free.insert(at, len);
             len
-<<<<<<< HEAD
         };
         // Only the newly joined piece can exceed the old bound.
         self.span_limit = self.span_limit.max(span);
         span
-=======
-        }
->>>>>>> v7/latest
     }
 
     fn empty(&self) -> bool {
@@ -891,13 +887,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Some((made, ahead))
     };
     let (piece, ahead) = take_or_grow(kind, one, len, available, make)?;
-<<<<<<< HEAD
-    if ahead && upload_growth_allowed() {
-        request_growth(device);
-=======
-    if ahead {
+    // (Asked again: room for more may have gone while the piece was made.)
+    if ahead && growth_allowed(kind) {
         if kind == Kind::Card { request_card_growth(device) } else { request_growth(device) }
->>>>>>> v7/latest
     }
     Some(piece)
 }
@@ -1037,40 +1029,8 @@ fn retire_on_return(limit: usize, returned: usize, mut others: impl Iterator<Ite
     }
 }
 
-<<<<<<< HEAD
 /// Joins a piece with its free neighbours. Returns the index of any
 /// surplus empty heap and the contiguous span before retirement.
-=======
-/// Joins a piece with the free pieces beside it. Returns the number of the
-/// heap that is now one empty heap too many, if there is one.
-fn return_piece_span<H>(
-    heaps: &mut [Option<Heap<H>>],
-    kind: Kind,
-    heap: usize,
-    at: u64,
-    len: u64,
-    (limit, retain): (usize, bool),
-    now: impl FnOnce() -> u64,
-) -> (Option<usize>, u64) {
-    let Some(Some(h)) = heaps.get_mut(heap) else { return (None, 0) };
-    let span = h.give_back(at, len);
-    if !h.empty() {
-        return (None, span);
-    }
-    h.empty_since = Some(now());
-    let mut others = heaps.iter().enumerate().filter_map(|(i, h)| {
-        (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
-    });
-    // As many stay as [`spares_kept`] says.
-    let retire = if keeps_more(kind, limit, retain) {
-        retire_on_return(limit, heap, others)
-    } else {
-        others.next().map(|_| heap)
-    };
-    (retire, span)
-}
-
->>>>>>> v7/latest
 fn return_piece<H>(
     heaps: &mut [Option<Heap<H>>],
     kind: Kind,
@@ -1079,7 +1039,6 @@ fn return_piece<H>(
     len: u64,
     (limit, retain): (usize, bool),
     now: impl FnOnce() -> u64,
-<<<<<<< HEAD
 ) -> (Option<usize>, u64) {
     let Some(Some(h)) = heaps.get_mut(heap) else { return (None, 0) };
     let span = h.give_back(at, len);
@@ -1091,16 +1050,12 @@ fn return_piece<H>(
         (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
     });
     // As many stay as [`spares_kept`] says.
-    let extra = if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
+    let extra = if keeps_more(kind, limit, retain) {
         retire_on_return(limit, heap, others)
     } else {
         others.next().map(|_| heap)
     };
     (extra, span)
-=======
-) -> Option<usize> {
-    return_piece_span(heaps, kind, heap, at, len, (limit, retain), now).0
->>>>>>> v7/latest
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
@@ -1117,7 +1072,7 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let defer = !kind.on_card() && low_ram() && reaper().is_some();
     let (released, span) = {
         let mut pool = pool(kind);
-        let (extra, span) = return_piece_span(&mut pool.heaps, kind, heap, at, len, (limit, retain), crate::host::now_ms);
+        let (extra, span) = return_piece(&mut pool.heaps, kind, heap, at, len, (limit, retain), crate::host::now_ms);
         let released = extra.and_then(|i| {
             if !defer {
                 return pool.heaps[i].take();
@@ -1127,13 +1082,9 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
             *slot = slot.take().and_then(|heap| defer_heap(kind, heap, relief));
             None
         });
-<<<<<<< HEAD
         // A full release queue leaves the returned heap available.
         let reusable = extra != Some(heap) || pool.heaps[heap].is_some();
         (released, if reusable { span } else { 0 })
-=======
-        (released, span)
->>>>>>> v7/latest
     };
     if kind == Kind::Upload && span != 0 {
         UPLOAD_GROWTH.returned(span);
@@ -1563,7 +1514,7 @@ mod tests {
                 Some(Heap { heap: (), size: 64, free: BTreeMap::new(), free_bytes: 0, empty_since: None })
             }).collect();
             for i in 0..heaps.len() {
-                if let Some(extra) = return_piece(&mut heaps, Kind::Card, i, 0, 64, (limit, retain), || i as u64) {
+                if let (Some(extra), _) = return_piece(&mut heaps, Kind::Card, i, 0, 64, (limit, retain), || i as u64) {
                     heaps[extra] = None;
                 }
             }
