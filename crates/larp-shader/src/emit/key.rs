@@ -47,6 +47,7 @@ pub const LATER_SWITCHES: &[&str] = &[
     "LARP_WAVE_OR_LOOP",
     "LARP_REMAKE_FAR",
     "LARP_ONE_ROW",
+    "LARP_FINITE_MIRROR",
 ];
 pub const EMULATION: &[&str] = &[
     "LARP_VIEW_LIMIT",

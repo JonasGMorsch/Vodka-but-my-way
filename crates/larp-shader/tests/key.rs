@@ -625,6 +625,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/lower.rs", "wave_or_loop", "SET", EnvCache("LARP_WAVE_OR_LOOP")),
     ("emit/lower.rs", "remake_far", "SET", EnvCache("LARP_REMAKE_FAR")),
     ("emit/lower.rs", "one_row", "SET", EnvCache("LARP_ONE_ROW")),
+    ("emit/lower.rs", "finite_mirror", "ON", EnvCache("LARP_FINITE_MIRROR")),
     ("emit/bitcode/opt.rs", "cse_local_mode", "MODE", EnvCache("LARP_CSE_LOCAL")),
     (
         "emit/by_hash.rs",

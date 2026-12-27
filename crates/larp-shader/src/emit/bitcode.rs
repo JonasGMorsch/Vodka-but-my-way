@@ -1086,6 +1086,32 @@ impl Module {
         }
     }
 
+    /// The part of `v` that is `saturate(1 - max(..))`, what the largest of some values leaves of
+    /// 1: `v` itself, or where a lane guard makes a register the pick of a new value and its old
+    /// one, the new one, with the guard and the old one.
+    pub(crate) fn rest_of_max(&self, v: V) -> Option<(V, Option<(V, V)>)> {
+        let written = |v: V| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Select(guard, new, old) => (new, Some((guard, old))),
+                _ => (v, None),
+            },
+            _ => (v, None),
+        };
+        // The operands of `v` where it is operation `code` of the call `name`.
+        let call = |v: V, name: &str, code: i64| -> Option<&[V]> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            let (&op, rest) = args.split_first()?;
+            (self.funcs[*f as usize].name == name && self.int_value(op) == Some(code)).then_some(rest)
+        };
+        let (rest, guard) = written(v);
+        // 7 = Saturate, 35 = FMax
+        let &[V::Inst(whole)] = call(rest, "dx.op.unary.f32", 7)? else { return None };
+        let Op::Bin(Bin::Sub, one, max) = self.insts[whole as usize].op else { return None };
+        let max = call(written(max).0, "dx.op.binary.f32", 35);
+        (self.float_k(one) == Some(1.0) && max.is_some()).then_some((rest, guard))
+    }
+
     /// Protect both the strict dataflow cone and local operations that can
     /// produce or consume non-finite values from `fast` and `FMad` contraction.
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
@@ -3266,6 +3292,39 @@ mod tests {
             super::super::validator::Validator::default_path().as_deref(),
         ) {
             v.validate(&mut container).expect("dxil.dll validation failed for fdiv arcp");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_the_largest_value_is_known_by_its_form() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        let f32t = s.t.f32;
+        let ptr = s.m.global("in", f32t, 3);
+        let (x, y) = (s.m.load(e, ptr), s.m.load(e, ptr));
+        let binary = |s: &mut Shader, code, a, b| s.op(e, "binary.f32", Attr::ReadNone, f32t, code, &[a, b]);
+        let unary = |s: &mut Shader, code, a| s.op(e, "unary.f32", Attr::ReadNone, f32t, code, &[a]);
+        let (one, two) = (s.m.f32(1.0f32.to_bits()), s.m.f32(2.0f32.to_bits()));
+        let guard = s.m.cmp(e, super::pred::OLT, x, two);
+        let max = binary(&mut s, 35, x, y);
+        let guarded = s.m.select(e, guard, max, y);
+        for m in [max, guarded] {
+            let rest = s.m.bin(e, Bin::Sub, one, m);
+            assert_eq!(s.m.rest_of_max(rest), None, "it may be below 0");
+            let rest = unary(&mut s, 7, rest);
+            assert_eq!(s.m.rest_of_max(rest), Some((rest, None)));
+            let new = s.m.select(e, guard, rest, y);
+            assert_eq!(s.m.rest_of_max(new), Some((rest, Some((guard, y)))));
+            let old = s.m.select(e, guard, y, rest);
+            assert_eq!(s.m.rest_of_max(old), None);
+        }
+        // Another difference, another minuend, the other way round, a minimum.
+        let min = binary(&mut s, 36, x, y);
+        for (a, b) in [(one, x), (two, max), (max, one), (one, min)] {
+            let rest = s.m.bin(e, Bin::Sub, a, b);
+            let rest = unary(&mut s, 7, rest);
+            assert_eq!(s.m.rest_of_max(rest), None);
         }
     }
 }
