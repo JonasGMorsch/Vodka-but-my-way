@@ -33,6 +33,8 @@ pub(crate) struct Program {
     pub(super) parts: u32,
     /// Where it stands in the list of those.
     pub(super) whose: u32,
+    /// Its draws may change places with those of others that have the same number here; none: with nobody's ([`super::sorted::rule`]).
+    pub(super) rule: Option<u64>,
 }
 
 /// The words the engine described an object with.
@@ -151,7 +153,8 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let (parts, whose) = (parts::of(of.compute, crate::settings::output().map(|(w, h)| [w, h])), parts::whose(of.compute));
-                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, parts, whose }))
+                let rule = of.graphics.as_ref().and_then(super::sorted::rule);
+                Some(Arc::new(Program { rule, of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, parts, whose }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

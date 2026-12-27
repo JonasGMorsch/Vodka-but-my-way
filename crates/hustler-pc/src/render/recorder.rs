@@ -35,6 +35,7 @@ use super::created;
 use super::live::Live;
 use super::layouts::{self, Bound, Range, Tracker};
 use super::listing;
+use super::sorted;
 use super::parts::{self, Parts};
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
@@ -575,6 +576,8 @@ impl Table {
 /// What one kind of root arguments is set to in the list.
 /// Which of a recorder's sets is for the row of a joined draw.
 const ROW: usize = 2;
+/// And which for one that is held back ([`sorted`]).
+const HELD: usize = 3;
 
 struct Set {
     signature: usize,
@@ -624,8 +627,8 @@ impl Set {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
     Constants,
     Shader,
     Unordered,
@@ -670,7 +673,7 @@ pub(crate) struct Recorder {
     tally: Tally,
     /// Graphics, compute.
     /// What is set for draws and for dispatches; and what would be, for the mesh program of a draw that joins others ([`Self::join`]).
-    sets: [Set; 3],
+    sets: [Set; 4],
     /// Which of them the arguments of a draw go to: the first, or the last, which nobody tells the list of.
     into: usize,
     /// The words of the last stage that went there.
@@ -685,6 +688,8 @@ pub(crate) struct Recorder {
     seen: Option<*const [(u8, u32)]>,
     told: [Option<(u64, bool, usize, usize, u64)>; 4],
     stretch_open: Flag<bool>,
+    /// Joined draws the list is not told of yet.
+    held: sorted::Held,
     /// The buffers whose raw views it knows ([`runs::Windows`]).
     windows: Vec<[u64; 3]>,
     /// What was made of a view for one draw, by the 32 bytes of its record: right as long as the list is recorded.
@@ -697,6 +702,8 @@ pub(crate) struct Recorder {
     targets: Targets,
     /// The targets bound in the list are the context's (views and depth's sampled byte).
     targets_of: Option<([usize; 9], u32)>,
+    /// Those the list has: the heaps' round, their slots and how many are colours. (The engine says that they changed with nearly every change of a pipeline.)
+    targets_set: Option<(u32, [usize; 9], u32)>,
     bound: Vec<Bound>,
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
@@ -782,6 +789,7 @@ impl Recorder {
             seen: None,
             told: [None; 4],
             stretch_open: Flag::new(false),
+            held: sorted::Held::default(),
             windows: Vec::new(),
             known: Map::default(),
             tables: Default::default(),
@@ -790,6 +798,7 @@ impl Recorder {
             vertices: Vec::new(),
             state: 0,
             targets_of: None,
+            targets_set: None,
             bound: Vec::new(),
             object: 0,
             program: None,
@@ -824,6 +833,7 @@ impl Recorder {
     #[inline]
     pub(super) fn mark(&mut self, kind: u64, name: impl Fn() -> String) {
         self.crumb(&name);
+        self.let_go();
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
@@ -871,10 +881,17 @@ impl Recorder {
     /// (Without a count of its references: to raise and lower that took 170 ns a draw, a seventh of all that a draw costs here. Lists live as long as the
     /// queues do, [`super::submit::Submission`], and nobody keeps this one.)
     #[inline]
-    fn list(&self) -> std::mem::ManuallyDrop<ID3D12GraphicsCommandList7> {
+    fn list(&mut self) -> std::mem::ManuallyDrop<ID3D12GraphicsCommandList7> {
         // (Whoever wants it puts something in it. A draw knows better: [`Self::draw`].)
+        self.let_go();
         self.end_run(1);
         self.stretch_open.set(false);
+        self.bare()
+    }
+
+    /// The list, for who sees to it themself what the draws before mean for theirs.
+    #[inline]
+    fn bare(&self) -> std::mem::ManuallyDrop<ID3D12GraphicsCommandList7> {
         let list = &self.open.as_ref().expect("a list is open").list;
         // SAFETY: an interface pointer as it is; it is never released, and the list is there for as long as it is open.
         std::mem::ManuallyDrop::new(unsafe { ID3D12GraphicsCommandList7::from_raw(list.as_raw()) })
@@ -940,6 +957,7 @@ impl Recorder {
         self.vertices.clear();
         self.state = 0;
         self.targets_of = None;
+        self.targets_set = None;
         self.runs.clear();
         self.beside.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -970,6 +988,7 @@ impl Recorder {
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
         self.loose = false;
+        self.let_go();
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
@@ -1153,10 +1172,7 @@ impl Recorder {
             self.put(at::WORKED, 1u8);
             self.barriers();
             let r = self.shared();
-            let open = (self.run_open.get(), self.stretch_open.get());
-            let list = self.list();
-            self.run_open.set(open.0);
-            self.stretch_open.set(open.1);
+            let list = self.bare();
             let Some(made) = self.graphics_program(bits) else {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (no pipeline)", None, None, None);
@@ -1186,6 +1202,7 @@ impl Recorder {
                 self.tally.draws += 1;
                 return;
             }
+            self.let_go();
             self.end_run(2);
             if !self.arguments(&list, Pipe::Graphics, made, quad) {
                 r.counts.left_out.fetch_add(1, Relaxed);
@@ -1705,10 +1722,16 @@ impl Recorder {
                     Some(t.at)
                 }
             };
-            // SAFETY: descriptors of our own heaps, read during the call.
-            unsafe {
+            let mut slots = [0; 9];
+            handles.iter().zip(&mut slots).for_each(|(h, s)| *s = h.ptr);
+            slots[8] = depth.map_or(0, |h| h.ptr);
+            let set = Some((self.targets.round, slots, colours));
+            if self.targets_set != set {
+                self.targets_set = set;
+                self.let_go();
                 self.end_run(3);
-                list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
+                // SAFETY: descriptors of our own heaps, read during the call.
+                unsafe { list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref)) };
             }
             self.targets_of = Some((views, colours));
         }
@@ -1724,6 +1747,7 @@ impl Recorder {
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
             if self.fixed.viewport != Some(viewport) {
                 self.fixed.viewport = Some(viewport);
+                self.let_go();
                 self.end_run(4);
                 let [x, y, w, h, from, to] = viewport.map(f32::from_bits);
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]);
@@ -1732,6 +1756,7 @@ impl Recorder {
             let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
             if self.fixed.scissor != Some(scissor) {
                 self.fixed.scissor = Some(scissor);
+                self.let_go();
                 self.end_run(4);
                 let [left, top, right, bottom] = scissor;
                 list.RSSetScissorRects(&[RECT { left, top, right, bottom }]);
@@ -1739,18 +1764,21 @@ impl Recorder {
             let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
             if self.fixed.blend != Some(blend) {
                 self.fixed.blend = Some(blend);
+                self.let_go();
                 self.end_run(4);
                 list.OMSetBlendFactor(Some(&blend.map(f32::from_bits)));
             }
             let stencil: u32 = ctx!(self, at::STENCIL);
             if self.fixed.stencil != Some(stencil) {
                 self.fixed.stencil = Some(stencil);
+                self.let_go();
                 self.end_run(4);
                 list.OMSetStencilRef(stencil & 0xff);
             }
             let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
                 self.fixed.bounds = Some(bounds);
+                self.let_go();
                 self.end_run(4);
                 list.OMSetDepthBounds(f32::from_bits(bounds[0]), f32::from_bits(bounds[1]));
             }
@@ -1934,17 +1962,17 @@ impl Recorder {
                     }
                 }
             }
-            let (Some(state), Some(signature)) = (twin.state(), twin.signature.as_ref()) else { return false };
-            if self.sets[0].signature != signature.as_raw() as usize {
-                self.sets[0].anew(signature.as_raw() as usize);
-                self.end_run(5);
-                list.SetGraphicsRootSignature(signature);
-            }
-            if let Some(param) = twin.plan.system
-                && !self.sets[0].system
-            {
-                self.sets[0].system = true;
-                self.set(list, 0, param, Kind::Views, r.views.card(SYSTEM).ptr);
+            let (Some(_), Some(signature)) = (twin.state(), twin.signature.as_ref()) else { return false };
+            // (Where it may change places with its neighbours it is held back with them, and only what it takes is worked out here.)
+            let rule = self.may_wait(&twin.plan);
+            if rule.is_some() {
+                if self.sets[HELD].signature != signature.as_raw() as usize {
+                    self.sets[HELD].anew(signature.as_raw() as usize);
+                }
+                self.into = HELD;
+            } else {
+                self.let_go();
+                self.signed(list, twin, signature);
             }
             for stage in &twin.plan.stages[1..] {
                 // (With the usual plan, as the mesh program above: a table has words for one plan at a time, and others for each draw would end the run.)
@@ -1952,12 +1980,114 @@ impl Recorder {
                 self.stage(list, Pipe::Graphics, 0, &roots, &made.plan, stage, quad);
                 self.seen = None;
             }
-            // (What both programs read is known now, and so what has to be waited for.)
-            if self.tracker.emit(list) {
+            self.into = 0;
+            // (What both programs read is known now, and so what has to be waited for: by this draw, not by those held back before it.)
+            if self.tracker.waits() {
+                self.let_go();
+                self.tracker.emit(list);
                 self.end_run(6);
                 self.stretch_open.set(false);
             }
-            if !self.stretch_open.get() || self.at_run.full() && !(self.run_open.get() && self.at_run.fits(Arc::as_ptr(twin) as usize)) {
+            let (at, to) = self.room(u64::from(rows.row), 16);
+            to.copy_from_nonoverlapping(row.as_ptr(), rows.row as usize / 4);
+            let draw = sorted::Draw::new(Arc::as_ptr(twin), rows.row, at, groups);
+            if let Some(rule) = rule {
+                if self.held.is_done(rule) {
+                    self.let_go();
+                }
+                let set = &self.sets[HELD];
+                let words = |param| set.blocks.iter().position(|b| b.0 == param).map(|n| &set.words[n][..set.blocks[n].1 as usize]);
+                self.held.take(rule, draw, &twin.plan.stages[1..], |param| set.values[param as usize], words);
+                return true;
+            }
+            self.draw_joined(list, &draw);
+        }
+        true
+    }
+
+    /// Whether a draw with this plan may wait for others and change places with them: its rule.
+    #[inline]
+    fn may_wait(&self, plan: &Plan) -> Option<u64> {
+        if sorted::most() == 0 {
+            return None;
+        }
+        let rule = self.program.as_ref().and_then(|(_, p)| p.rule)?;
+        sorted::only_reads(plan).then_some(rule)
+    }
+
+    /// Tells the list of the draws held back, those of one pipeline together. Whatever else goes into the list, and whatever changes what they are drawn
+    /// with beside their pipelines and arguments, has this done first.
+    #[inline]
+    fn let_go(&mut self) {
+        if !self.held.is_empty() {
+            self.let_all_go();
+        }
+    }
+
+    fn let_all_go(&mut self) {
+        let mut held = std::mem::take(&mut self.held);
+        let list = self.bare();
+        let now = self.state;
+        // SAFETY: twins live as long as the pipelines do.
+        held.sort(|twin| unsafe { (*twin).state() }.is_some_and(|s| s.as_raw() as usize == now));
+        for &n in &held.order {
+            let d = &held.draws[n as usize & 0xff];
+            // SAFETY: twins live as long as the pipelines do; the list is the one that was open when the draw came ([`Self::end`]); arguments for the twin's own
+            // root signature, worked out for it.
+            unsafe {
+                let twin = &*d.twin;
+                let Some(signature) = twin.signature.as_ref() else { continue };
+                self.signed(&list, twin, signature);
+                for &(param, kind, value) in &held.arguments[d.arguments.0 as usize..d.arguments.1 as usize] {
+                    self.set(&list, 0, param, kind, value);
+                }
+                let words = &held.words[d.words.0 as usize..d.words.1 as usize];
+                if !words.is_empty() && !self.sets[0].has(d.words_at, words) {
+                    self.end_run(10);
+                    list.SetGraphicsRoot32BitConstants(d.words_at, words.len() as u32, words.as_ptr().cast(), 0);
+                }
+                self.draw_joined(&list, d);
+            }
+        }
+        let c = &self.shared().joined.counts;
+        c.held.fetch_add(held.draws.len() as u64, Relaxed);
+        c.let_go.fetch_add(1, Relaxed);
+        held.clear();
+        self.held = held;
+    }
+
+    /// The root signature of a joined draw, and what a frame has once.
+    ///
+    /// # Safety
+    /// A list of ours, and the twin's own signature.
+    unsafe fn signed(&mut self, list: &ID3D12GraphicsCommandList7, twin: &Made, signature: &ID3D12RootSignature) {
+        if self.sets[0].signature != signature.as_raw() as usize {
+            self.sets[0].anew(signature.as_raw() as usize);
+            self.end_run(5);
+            // SAFETY: the caller's.
+            unsafe { list.SetGraphicsRootSignature(signature) };
+        }
+        if let Some(param) = twin.plan.system
+            && !self.sets[0].system
+        {
+            self.sets[0].system = true;
+            let value = self.shared().views.card(SYSTEM).ptr;
+            self.set(list, 0, param, Kind::Views, value);
+        }
+    }
+
+    /// A draw whose arguments are set goes into the run that is open, or begins one.
+    ///
+    /// # Safety
+    /// See [`Self::draw`]; its row is written, and what it reads was waited for.
+    unsafe fn draw_joined(&mut self, list: &ID3D12GraphicsCommandList7, d: &sorted::Draw) {
+        let r = self.shared();
+        // SAFETY: the caller's; twins live as long as the pipelines do.
+        unsafe {
+            let twin = &*d.twin;
+            let whose = d.twin as usize;
+            let (Some(state), Some(param)) = (twin.state(), twin.plan.stages[0].run) else { return };
+            if !self.stretch_open.get() || self.at_run.full() && !(self.run_open.get() && self.at_run.fits(whose)) {
                 let (at, to) = self.room(runs::LIST, 16);
                 self.at_run.begins(to);
                 let room = self.at_run.room.as_ref().map_or(0, |room| room.va);
@@ -1974,11 +2104,10 @@ impl Recorder {
                 self.end_run(8);
                 twin.set(list);
             }
-            let (whose, bytes) = (Arc::as_ptr(twin) as usize, u64::from(rows.row));
             if !(self.run_open.get() && self.at_run.fits(whose)) {
                 let head = self.room(runs::HEAD, 16);
-                let at = self.at_run.run(whose, rows.row, head);
-                let (Some(room), Some(param)) = (self.at_run.room.as_ref(), twin.plan.stages[0].run) else { return false };
+                let at = self.at_run.run(whose, d.row, head);
+                let Some(room) = self.at_run.room.as_ref() else { return };
                 list.SetGraphicsRootShaderResourceView(param, room.va + at + runs::SUMS);
                 list.ExecuteIndirect(&r.signatures[3], 1, &room.buffer, at, None, 0);
                 r.joined.counts.runs.fetch_add(1, Relaxed);
@@ -1986,12 +2115,9 @@ impl Recorder {
                 self.tally.indirect += 1;
                 self.run_open.set(true);
             }
-            let (at, to) = self.room(bytes, 16);
-            to.copy_from_nonoverlapping(row.as_ptr(), rows.row as usize / 4);
-            self.at_run.draw(at, groups);
+            self.at_run.draw(d.at, d.groups);
             r.joined.counts.draws.fetch_add(1, Relaxed);
         }
-        true
     }
 
     /// Sets a pipeline, its root signature and everything its plan names. `false`: it cannot run.
@@ -2053,7 +2179,7 @@ impl Recorder {
             return;
         }
         *was = value;
-        if to == ROW {
+        if to >= ROW {
             return;
         }
         self.end_run(9);
@@ -2721,7 +2847,7 @@ impl Recorder {
             let words = &words[..(w.count as usize).min(64)];
             match w.at {
                 WordsAt::Constants { param } => {
-                    if self.sets[to].has(param, words) {
+                    if self.sets[to].has(param, words) || to == HELD {
                         return;
                     }
                     self.end_run(10);

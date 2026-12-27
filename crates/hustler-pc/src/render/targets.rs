@@ -112,6 +112,8 @@ pub(crate) struct Targets {
     depth: Small,
     /// By the handle of the engine's view.
     known: [Map<u64, Target>; 2],
+    /// How often a heap began anew: until then a slot shows what it showed.
+    pub(crate) round: u32,
 }
 
 impl Targets {
@@ -121,6 +123,7 @@ impl Targets {
             colour: Small::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, COLOURS)?,
             depth: Small::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, DEPTHS)?,
             known: Default::default(),
+            round: 0,
         })
     }
 
@@ -129,6 +132,7 @@ impl Targets {
         for (heap, known) in [&mut self.colour, &mut self.depth].into_iter().zip(&mut self.known) {
             if heap.next + 8 > heap.count {
                 heap.next = 0;
+                self.round += 1;
                 known.clear();
             }
         }

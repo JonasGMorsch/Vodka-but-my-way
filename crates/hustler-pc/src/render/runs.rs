@@ -207,6 +207,9 @@ pub(super) struct Counts {
     pub(super) nowhere: AtomicU64,
     /// What ended the runs ([`ENDS`]).
     pub(super) ends: [AtomicU64; ENDS.len()],
+    /// Draws that were held back, and how often they were let go ([`super::sorted`]).
+    pub(super) held: AtomicU64,
+    pub(super) let_go: AtomicU64,
 }
 
 /// What ends a run, for the log.
@@ -276,12 +279,14 @@ impl Runs {
         let c = &self.counts;
         let ends: Vec<String> = ENDS.iter().zip(&c.ends).map(|(what, k)| format!("{what} {}", n(k))).collect();
         format!(
-            "{} mesh draws in {} calls, added up in {} stretches ({} draws whose joined pipeline was not made yet, {} that read from where we cannot say); runs ended by: {}",
+            "{} mesh draws in {} calls, added up in {} stretches ({} draws whose joined pipeline was not made yet, {} that read from where we cannot say; {} held back, let go {} times); runs ended by: {}",
             n(&c.draws),
             n(&c.runs),
             n(&c.stretches),
             n(&c.unmade),
             n(&c.nowhere),
+            n(&c.held),
+            n(&c.let_go),
             ends.join(", ")
         )
     }
@@ -328,6 +333,7 @@ pub(super) struct At {
 }
 
 /// Where the card finds a draw's number of groups.
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Groups {
     Said(u32),
     /// In a buffer with this raw view, so many bytes on.

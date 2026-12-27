@@ -88,6 +88,7 @@ pub(crate) mod resources;
 mod sampler_places;
 mod samplers;
 mod sizes;
+mod sorted;
 mod showing;
 pub(crate) mod slow;
 pub(crate) mod space;
