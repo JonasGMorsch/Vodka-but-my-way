@@ -198,6 +198,35 @@ fn what_needs_nothing_of_the_graphics_queue_does_not_wait_for_it() {
     b.quiet();
 }
 
+/// It does wait for what the processor has not written yet, by the words the graphics queue waits for.
+#[test]
+fn what_needs_nothing_of_the_graphics_queue_waits_for_the_processor() {
+    let Some(b) = Bench::new() else { return };
+    let done = Arc::new(Word::default());
+    let word = Box::new(AtomicU64::new(0));
+    let address = word.as_ptr() as u64;
+    let beside = &b.s.cards[BESIDE];
+    // SAFETY: a plain question.
+    let through = || unsafe { beside.done.GetCompletedValue() };
+    for round in 1..=3u64 {
+        b.put(&[round as u32, 0]);
+        // (Seen to be written by the processor, as the engine's is from its first frame on.)
+        b.s.told(address, round - 1);
+        let Order::Run(o) = b.copy(true, 0, 1) else { unreachable!() };
+        b.s.go(0, vec![Order::Wait { address, value: round }, Order::Run(Open { beside: true, early: true, ..o })]);
+        b.s.signal(0, &done, round);
+        std::thread::sleep(Duration::from_millis(10));
+        b.s.land();
+        assert_eq!((through(), done.now()), (round - 1, round - 1), "it is not there yet");
+        word.store(round, Release);
+        b.s.told(address, round);
+        b.until("the list", || done.now() == round);
+        assert_eq!(b.has(2), [round as u32; 2]);
+    }
+    assert_eq!(lock(&b.s.cards[0].going).words, [(address, 3)]);
+    b.quiet();
+}
+
 #[test]
 fn queues_wait_for_each_others_words_whichever_comes_first() {
     let Some(b) = Bench::new() else { return };

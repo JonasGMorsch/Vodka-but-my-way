@@ -167,6 +167,8 @@ struct Going {
     signalled: u64,
     /// Of the graphics queue: the signal behind the last list beside it, and that of the last it waited for.
     beside: [u64; 2],
+    /// The words it waited for so far, each with the last value: what the engine had the card wait for before it reads what the processor writes.
+    words: Vec<(u64, u64)>,
     /// How many batches ended since the last list beside it was given, none of them with rays.
     ended: u32,
 }
@@ -306,6 +308,10 @@ impl Submission {
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
                     self.signals.wait(&card.queue, address, value);
+                    match g.words.iter_mut().find(|w| w.0 == address) {
+                        Some(w) => w.1 = value,
+                        None => g.words.push((address, value)),
+                    }
                 }
                 Order::Write { address, value } => {
                     self.flush(which, &mut g);
@@ -321,7 +327,8 @@ impl Submission {
         }
     }
 
-    /// The list runs on the queue beside the engine's, as soon as queue `which` is through with all it was given so far (an [`Open::early`] one: at once).
+    /// The list runs on the queue beside the engine's, as soon as queue `which` is through with all it was given so far. (An [`Open::early`] one: as soon as
+    /// the words are written which that queue was told to wait for.)
     fn aside(&self, which: usize, g: &mut Going, open: Open) {
         if !open.early {
             self.flush(which, g);
@@ -340,7 +347,11 @@ impl Submission {
         super::listing::ran(open.name, BESIDE);
         labels::went("run", BESIDE, open.name, 0);
         let mut other = lock(&card.going);
-        if !open.early {
+        if open.early {
+            // (Lists go to the card before the processor is through with what they read: the engine has the queue wait for a word once a frame. Without this
+            // structures were built of triangles that were not there yet, 12/27, session q13: rays took up to ten times as long.)
+            g.words.iter().for_each(|&(address, value)| self.signals.wait(&card.queue, address, value));
+        } else {
             let n = self.given.1.fetch_add(1, Relaxed) + 1;
             // SAFETY: fences that live as long as `self`. (If one fails the device is gone, and the next call says it.)
             unsafe {
