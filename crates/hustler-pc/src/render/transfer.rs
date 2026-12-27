@@ -385,7 +385,7 @@ impl Recorder {
             (to, from, len) = (to + run, from + run, len - run);
         }
         // (What reads them waits for the copy.)
-        self.tracker.memory();
+        self.tracker.copies();
         Ok(())
     }
 
@@ -554,7 +554,7 @@ impl Recorder {
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
             }
-            self.tracker.memory();
+            self.tracker.copies();
             Ok(())
         }
     }
@@ -800,7 +800,7 @@ impl Recorder {
             }
         }
         // (What reads it waits for the copy.)
-        if sides.iter().all(|(side, _)| matches!(side, Side::Ours(_))) { self.tracker.copied() } else { self.tracker.memory() }
+        if sides.iter().all(|(side, _)| matches!(side, Side::Ours(_))) { self.tracker.copied() } else { self.tracker.copies() }
         self.worked = true;
     }
 

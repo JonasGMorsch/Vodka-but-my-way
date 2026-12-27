@@ -162,19 +162,34 @@ fn what_barriers_cost() {
             D3D12_BARRIER_ACCESS(SRV.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0),
             HOME,
         );
+        const NOW: Way = (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0),
+            D3D12_BARRIER_LAYOUT_GENERIC_READ,
+        );
         let ways: Vec<(&str, Box<dyn Fn(&ID3D12GraphicsCommandList7)>)> = vec![
             ("nothing between", Box::new(nothing)),
-            ("everything for everything (ours today)", Box::new(|l| all(l, (ALL, ANY, HOME), (ALL, ANY, HOME), None, true))),
+            ("everything for everything (ours at the start)", Box::new(|l| all(l, (ALL, ANY, HOME), (ALL, ANY, HOME), None, true))),
             ("compute writes for compute", Box::new(move |l| all(l, (CS, UAV, HOME), (CS, both, HOME), None, true))),
             ("compute writes for compute, all it reads", Box::new(move |l| all(l, (CS, UAV, HOME), (CS, most, HOME), None, true))),
             ("compute writes for all shading and indirect", Box::new(move |l| all(l, (CS, UAV, HOME), (shading, most, HOME), None, true))),
             ("all shading's writes for all shading and indirect", Box::new(move |l| all(l, (D3D12_BARRIER_SYNC_ALL_SHADING, UAV, HOME), (shading, most, HOME), None, true))),
             ("all shading's writes for everything", Box::new(move |l| all(l, (D3D12_BARRIER_SYNC_ALL_SHADING, UAV, HOME), (ALL, ANY, HOME), None, true))),
+            ("NEW copies for everything", Box::new(move |l| all(l, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, HOME), (ALL, ANY, HOME), None, true))),
+            ("NEW copies and all programs' writes for everything", Box::new(move |l| {
+                let sync = D3D12_BARRIER_SYNC(clears.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_COPY.0);
+                let access = D3D12_BARRIER_ACCESS(UAV.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0);
+                all(l, (sync, access, HOME), (ALL, ANY, HOME), None, true);
+            })),
+            ("programs' writes for everything (the engine's own waits today)", Box::new(move |l| {
+                let sync = D3D12_BARRIER_SYNC(clears.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0);
+                all(l, (sync, D3D12_BARRIER_ACCESS(UAV.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0), HOME), (ALL, ANY, HOME), None, true);
+            })),
             ("a legacy barrier for writes", Box::new(|l| {
                 let b = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
                 l.ResourceBarrier(&[b]);
             })),
-            ("a texture written and home again (ours today, two)", Box::new({
+            ("a texture written and home again (ours at the start, two)", Box::new({
                 let w = written.clone();
                 move |l| {
                     all(l, (ALL, ANY, HOME), (ALL, ANY, WRITTEN), Some(&w), true);
@@ -235,7 +250,7 @@ fn what_barriers_cost() {
                     all(l, (CS, UAV, WRITTEN), (s, a, r), Some(&w), false);
                 }
             })),
-            ("a target and home again (ours today, two)", Box::new({
+            ("a target and home again (ours at the start, two)", Box::new({
                 let t = target.clone();
                 move |l| {
                     all(l, (ALL, ANY, HOME), (ALL, ANY, D3D12_BARRIER_LAYOUT_RENDER_TARGET), Some(&t), true);
@@ -288,7 +303,7 @@ fn what_barriers_cost() {
                     some(l, (clears, UAV, WRITTEN), readers, &w, false);
                 }
             })),
-            ("six targets, ours today (two)", Box::new({
+            ("six targets, ours at the start (two)", Box::new({
                 let t = six.clone();
                 move |l| {
                     some(l, ANYONE, (ALL, ANY, D3D12_BARRIER_LAYOUT_RENDER_TARGET), &t, true);
@@ -323,7 +338,156 @@ fn what_barriers_cost() {
                     some(l, zs, ANYONE, &t, false);
                 }
             })),
-            ("depth and home again (ours today, two)", Box::new({
+            ("NOW written, home: shading and copies; writers: shading and clears", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0), UAV, WRITTEN));
+                move |l| {
+                    
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: shading and copies; writers: shading and clears; with the engine's wait before", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0), UAV, WRITTEN));
+                move |l| {
+                    all(l, (D3D12_BARRIER_SYNC(clears.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0), D3D12_BARRIER_ACCESS(UAV.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0), HOME), (ALL, ANY, HOME), None, true);
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: shading and copies; writers: shading", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: shading and copies; writers: shading; with the engine's wait before", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    all(l, (D3D12_BARRIER_SYNC(clears.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0), D3D12_BARRIER_ACCESS(UAV.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0), HOME), (ALL, ANY, HOME), None, true);
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: everything; writers: shading", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: everything; writers: shading; with the engine's wait before", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    all(l, (D3D12_BARRIER_SYNC(clears.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0), D3D12_BARRIER_ACCESS(UAV.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0), HOME), (ALL, ANY, HOME), None, true);
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: shading and copies; writers: compute", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: shading and copies; writers: compute; with the engine's wait before", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    all(l, (D3D12_BARRIER_SYNC(clears.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0), D3D12_BARRIER_ACCESS(UAV.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0), HOME), (ALL, ANY, HOME), None, true);
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: shading; writers: shading", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0), SRV, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: shading; writers: shading; with the engine's wait before", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0), SRV, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    all(l, (D3D12_BARRIER_SYNC(clears.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0), D3D12_BARRIER_ACCESS(UAV.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0), HOME), (ALL, ANY, HOME), None, true);
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: compute and copies; writers: compute", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW written, home: compute and copies; writers: compute; with the engine's wait before", Box::new({
+                let t = [written.clone()];
+                let (h, w): (Way, Way) = ((D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0), NOW.1, NOW.2), (D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0), UAV, WRITTEN));
+                move |l| {
+                    all(l, (D3D12_BARRIER_SYNC(clears.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0), D3D12_BARRIER_ACCESS(UAV.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0), HOME), (ALL, ANY, HOME), None, true);
+                    some(l, h, w, &t, false);
+                    some(l, w, h, &t, false);
+                }
+            })),
+            ("NOW a target and home again, as the renderer does it (two)", Box::new({
+                let t = [target.clone()];
+                move |l| {
+                    some(l, NOW, RT, &t, false);
+                    some(l, RT, NOW, &t, false);
+                }
+            })),
+            ("NOW a target, home for pixels alone", Box::new({
+                let t = [target.clone()];
+                let ps: Way = (D3D12_BARRIER_SYNC_PIXEL_SHADING, SRV, D3D12_BARRIER_LAYOUT_GENERIC_READ);
+                move |l| {
+                    some(l, ps, RT, &t, false);
+                    some(l, RT, ps, &t, false);
+                }
+            })),
+            ("NOW depth and home again, as the renderer does it (two)", Box::new({
+                let t = [depth.clone()];
+                move |l| {
+                    some(l, NOW, zs, &t, false);
+                    some(l, zs, NOW, &t, false);
+                }
+            })),
+            ("NOW depth and the direct queue's reading (two)", Box::new({
+                let t = [depth.clone()];
+                let r: Way = (
+                    D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
+                    D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 | SRV.0),
+                    D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+                );
+                move |l| {
+                    some(l, r, zs, &t, false);
+                    some(l, zs, r, &t, false);
+                }
+            })),
+            ("NOW written and home again, as the renderer does it (two)", Box::new({
+                let t = [written.clone()];
+                move |l| {
+                    some(l, NOW, (clears, UAV, WRITTEN), &t, false);
+                    some(l, (clears, UAV, WRITTEN), NOW, &t, false);
+                }
+            })),
+            ("depth and home again (ours at the start, two)", Box::new({
                 let t = depth.clone();
                 move |l| {
                     all(l, (ALL, ANY, HOME), (ALL, ANY, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE), Some(&t), true);
@@ -338,6 +502,14 @@ fn what_barriers_cost() {
             } else if name.contains("direct queue") {
                 (&written, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE)
             } else if name.contains("general read") {
+                (&written, D3D12_BARRIER_LAYOUT_GENERIC_READ)
+            } else if name.starts_with("NOW a target") {
+                (&target, D3D12_BARRIER_LAYOUT_GENERIC_READ)
+            } else if name.starts_with("NOW depth and the direct") {
+                (&depth, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ)
+            } else if name.starts_with("NOW depth") {
+                (&depth, D3D12_BARRIER_LAYOUT_GENERIC_READ)
+            } else if name.starts_with("NOW written") {
                 (&written, D3D12_BARRIER_LAYOUT_GENERIC_READ)
             } else if name.starts_with("a target and read") {
                 (&target, READ)

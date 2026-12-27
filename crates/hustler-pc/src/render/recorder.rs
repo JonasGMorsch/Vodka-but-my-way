@@ -1057,7 +1057,7 @@ impl Recorder {
         // What a copy or shaders wrote, without a change of our layout to wait for it.
         match before {
             WRITTEN => self.tracker.programs(),
-            8 | 10 => self.tracker.memory(),
+            8 | 10 => self.tracker.flushed(),
             _ => {}
         }
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
@@ -1364,6 +1364,7 @@ impl Recorder {
             self.ctx,
             self.program.as_ref().map_or_else(|| "?".to_owned(), |(_, p)| p.names()),
         );
+        what.push_str(&std::mem::take(&mut self.tracker.last));
         if pipe == Pipe::Graphics {
             let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
             what.push_str(&format!(" TO [{}]", to.join(" ")));

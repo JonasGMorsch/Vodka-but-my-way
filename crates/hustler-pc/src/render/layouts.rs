@@ -246,7 +246,18 @@ impl Pending {
 
 /// One texture barrier.
 fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
-    let ((before, wrote), (after, does)) = (from.uses(), to.uses());
+    let ((mut before, wrote), (mut after, does)) = (from.uses(), to.uses());
+    // Between programs that write a texture and those that read it, said as exactly that (we have no clears of unordered views). `LARP_PC_HOME_SHADING=0`:
+    // everybody at home, as it was; 2: with clears named beside shading. What each takes: `what_waits_cost`.
+    static SHADING: Live = Live::new("LARP_PC_HOME_SHADING");
+    if matches!((from, to), (Layout::Home, Layout::Written) | (Layout::Written, Layout::Home)) && reads() && SHADING.get() != Some(0) {
+        let of = |l| match l {
+            Layout::Home => D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+            _ if SHADING.get() == Some(2) => D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
+            _ => D3D12_BARRIER_SYNC_ALL_SHADING,
+        };
+        (before, after) = (of(from), of(to));
+    }
     D3D12_TEXTURE_BARRIER {
         SyncBefore: before,
         SyncAfter: after,
@@ -284,17 +295,35 @@ pub(super) unsafe fn after_the_draws(list: &ID3D12GraphicsCommandList7) {
 enum Wait {
     #[default]
     Nothing,
+    /// What copies wrote. Behind a small dispatch 0.7 us where everything takes 3.9 (`what_barriers_cost`).
+    Copies,
     /// What programs wrote: all the engine means when it says so itself. (What is written otherwise is written by commands of ours, copies and
     /// structures for rays, and each of those asks for [`Wait::Everything`] itself. A target is written back when it changes its layout.) Everything
     /// for everything has the card write back its colours and its depth too: 3.9 us in place of 1.9 behind a small dispatch, 9.4 in place of 8.3
     /// behind a large one (`what_waits_cost`), and there are up to a thousand of them in a frame.
     Programs,
+    /// What programs and what copies wrote.
+    Both,
     Everything,
 }
 
 impl Wait {
     fn api(self) -> D3D12_GLOBAL_BARRIER {
         match self {
+            Wait::Copies => D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            },
+            Wait::Both => {
+                let (programs, copies) = (Wait::Programs.api(), Wait::Copies.api());
+                D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(programs.SyncBefore.0 | copies.SyncBefore.0),
+                    AccessBefore: D3D12_BARRIER_ACCESS(programs.AccessBefore.0 | copies.AccessBefore.0),
+                    ..programs
+                }
+            }
             Wait::Programs => D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0),
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -309,6 +338,20 @@ impl Wait {
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             },
         }
+    }
+
+    /// This one and that one.
+    fn and(self, other: Wait) -> Wait {
+        match (self, other) {
+            (Wait::Copies, Wait::Programs) | (Wait::Programs, Wait::Copies) => Wait::Both,
+            (a, b) => a.max(b),
+        }
+    }
+
+    /// `LARP_PC_WAIT_COPIES=0`: everything for everything behind copies, as before.
+    fn of_copies(self) -> Wait {
+        static SET: Live = Live::new("LARP_PC_WAIT_COPIES");
+        if SET.get() == Some(0) { Wait::Everything } else { self }
     }
 
     /// `LARP_PC_WAIT_PROGRAMS=0`: everything for everything each time, as before.
@@ -408,9 +451,9 @@ pub(crate) struct Counts {
     pub(crate) handed: u64,
 }
 
-/// Since the start, over all recorders: calls by what they wait for beside layouts (nothing, programs, everything), without and with layouts that change;
+/// Since the start, over all recorders: calls by what they wait for beside layouts ([`Wait`]), without and with layouts that change;
 /// and changes by the layouts before and after. (A thousand calls in a frame: one place for all of them costs nothing that shows.)
-static CALLS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+static CALLS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
 static KINDS: [[AtomicU64; 7]; 7] = [const { [const { AtomicU64::new(0) }; 7] }; 7];
 
 fn count(wait: Wait, of: &[Change]) {
@@ -429,8 +472,8 @@ pub(crate) fn line() -> String {
     kinds.sort_by(|a, b| b.cmp(a));
     let kinds: Vec<String> = kinds.into_iter().map(|(n, what)| format!("{n} {what}")).collect();
     format!(
-        "waits: for programs {} alone and {} with layouts, for everything {} and {}, for layouts only {}; {}",
-        calls[1][0], calls[1][1], calls[2][0], calls[2][1], calls[0][1], kinds.join(", ")
+        "waits: for programs {} alone and {} with layouts, for everything {} and {}, for layouts only {}, for copies {} and {}, for both {} and {}; {}",
+        calls[2][0], calls[2][1], calls[4][0], calls[4][1], calls[0][1], calls[1][0], calls[1][1], calls[3][0], calls[3][1], kinds.join(", ")
     )
 }
 
@@ -444,6 +487,8 @@ pub(crate) struct Tracker {
     pending: Pending,
     /// What of all that was written before must be seen by what comes.
     wait: Wait,
+    /// What was put in front of the call that comes, for the list of a frame.
+    pub(crate) last: String,
     pub(crate) counts: Counts,
 }
 
@@ -508,7 +553,7 @@ impl Tracker {
 
     /// What programs wrote before is seen by what comes: the engine says so.
     pub(crate) fn programs(&mut self) {
-        self.wait = self.wait.max(Wait::of_the_engine());
+        self.wait = self.wait.and(Wait::of_the_engine());
     }
 
     /// A copy between textures of ours is done, and all of them are on their way back to what the engine said ([`Self::after_visit`]). That is a
@@ -517,6 +562,17 @@ impl Tracker {
         if Wait::of_the_engine() == Wait::Everything {
             self.memory();
         }
+    }
+
+    /// What copies wrote before is seen by what comes.
+    pub(crate) fn copies(&mut self) {
+        self.wait = self.wait.and(Wait::Copies.of_copies());
+    }
+
+    /// What programs and copies wrote before is seen by what comes: all the engine means when it has its caches flushed. (Whoever writes otherwise, for
+    /// structures or answers to queries, asks for [`Self::memory`] itself.)
+    pub(crate) fn flushed(&mut self) {
+        self.wait = self.wait.and(Wait::Both.of_copies());
     }
 
     /// What was written before is seen by what comes, whoever wrote it.
@@ -625,7 +681,10 @@ impl Tracker {
         let written = self.written();
         self.bound.clear();
         self.settled = false;
-        self.wait = Wait::Everything;
+        // (The next list waits for everything before its first call, [`Self::enter`]: twice is no better, and there are 70 lists in a frame. What goes home
+        // is waited for by its own barrier. `LARP_PC_WAIT_ENDS=1`: as it was.)
+        static ENDS: Live = Live::new("LARP_PC_WAIT_ENDS");
+        self.wait = if ENDS.get() == Some(1) { Wait::Everything } else { Wait::Nothing };
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
             Self::turn(&mut self.pending, &mut self.wait, state, whole, |_| Layout::Home);
@@ -693,6 +752,10 @@ impl Tracker {
             let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
             let wait = if hands != 0 { Wait::Everything } else if n == 0 { self.wait } else { Wait::Nothing };
             count(wait, of);
+            if super::listing::on() {
+                let layouts: Vec<String> = of.iter().map(|c| format!("{:?}>{:?}", c.from, c.to)).collect();
+                self.last.push_str(&format!(" WAIT {wait:?} [{}]", layouts.join(" ")));
+            }
             self.counts.emitted += u64::from(put(list, wait, &before));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
@@ -796,6 +859,117 @@ mod tests {
         let said: Vec<u32> = gpu.read_buffer(&b, 16, 8).chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
         assert_eq!(said, [0, 64 * groups], "old numbers read, and how many looked");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The same for copies, and for textures that programs write and read in turn: whoever comes next finds what was written, and nobody writes over what is
+    /// still being read. (A driver that does not wait shows here, not in the times: the numbers without any wait say that this test would see it.)
+    #[test]
+    fn what_copies_and_programs_wrote_is_there_with_the_light_waits() {
+        let Some(gpu) = Gpu::get() else { return };
+        let Some([writer, reader]) = writer_and_reader(&gpu) else { return };
+        let of = |bytes| crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let old = |b: &ID3D12Resource| u32::from_le_bytes(gpu.read_buffer(b, 16, 4).try_into().unwrap());
+        let copies = |wait: Wait| {
+            let (a, b, c) = (of(4 << 16), of(256), of(4 << 16));
+            for round in 0..8u32 {
+                // SAFETY: an open list, buffers that outlive it.
+                gpu.run(|l| unsafe {
+                    for n in (1..=40).map(|n| n + round * 40) {
+                        let run = |of: &(ID3D12RootSignature, ID3D12PipelineState), from: &ID3D12Resource, more: u32| {
+                            l.SetComputeRootSignature(&of.0);
+                            l.SetPipelineState(&of.1);
+                            l.SetComputeRootUnorderedAccessView(0, from.GetGPUVirtualAddress());
+                            l.SetComputeRootUnorderedAccessView(1, b.GetGPUVirtualAddress());
+                            l.SetComputeRoot32BitConstants(2, 2, [n, more].as_ptr().cast(), 0);
+                            l.Dispatch(1024, 1, 1);
+                        };
+                        run(&writer, &a, 100);
+                        put(l, Wait::Programs, &[]);
+                        l.CopyBufferRegion(&c, 0, &a, 0, 4 << 16);
+                        put(l, wait, &[]);
+                        run(&reader, &c, 0);
+                        put(l, Wait::Both, &[]);
+                    }
+                });
+            }
+            old(&b)
+        };
+        assert_eq!([Wait::Copies, Wait::Both].map(copies), [0, 0], "old numbers read behind copies");
+
+        let head = "#define S \"DescriptorTable(UAV(u0)), UAV(u1), RootConstants(num32BitConstants=2, b0), DescriptorTable(SRV(t0, flags = DATA_VOLATILE))\"\nRWTexture2D<uint> to : register(u0); Texture2D<uint> from : register(t0); RWByteAddressBuffer b : register(u1); cbuffer c : register(b0) { uint n; uint more; };";
+        let make = |body: &str| {
+            let source = format!("{head} [RootSignature(S)] [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {{ uint v = p.x; [loop] for (uint k = 0; k < more; k++) v = v * 1664525 + 1013904223; {body} }}");
+            let code = crate::render::pipelines::tests::compiled("cs_6_6", &source)?;
+            // SAFETY: plain creations from code that lives for the calls.
+            unsafe {
+                let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &code).expect("a signature in the program");
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let pso = gpu.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc).expect("a pipeline");
+                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+                Some((root, pso))
+            }
+        };
+        let (Some(writes), Some(reads)) = (make("to[p] = v == 1 && more > 99999 ? 0 : n;"), make("uint was; if (from[1023 - p] != (v == 1 && more > 99999 ? 0 : n)) b.InterlockedAdd(16, 1, was);")) else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let tex = textures.make(Shape { dimension: 3, width: 1024, height: 1024, depth: 1, mips: 1, format: 42, samples: 1, flags: UNORDERED }).expect("a texture");
+        let raw = windows::core::Interface::as_raw(&tex.resource) as usize;
+        // (`slow`: how long the writer and the reader take before they come to the texture.)
+        let trap = |from, to| {
+            let mut b = barrier(raw, from, to, None);
+            let side = if from == Layout::Written { &mut b.SyncBefore } else { &mut b.SyncAfter };
+            *side = D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0);
+            b
+        };
+        let ours = |from, to| barrier(raw, from, to, None);
+        type Way<'a> = Option<&'a dyn Fn(Layout, Layout) -> D3D12_TEXTURE_BARRIER>;
+        let turns = |way: Way, slow: [u32; 2]| {
+            let b = of(256);
+            // SAFETY: plain creations; an open list, and everything in it outlives it.
+            unsafe {
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+                let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&desc).expect("a heap");
+                let (mut at, step) = (heap.GetCPUDescriptorHandleForHeapStart(), gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+                gpu.device.CreateUnorderedAccessView(&tex.resource, None, None, at);
+                at.ptr += step as usize;
+                gpu.device.CreateShaderResourceView(&tex.resource, None, at);
+                for round in 0..8u32 {
+                    gpu.run(|l| {
+                        l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                        for n in (1..=40).map(|n| n + round * 40) {
+                            let run = |of: &(ID3D12RootSignature, ID3D12PipelineState), which: u32, more: u32| {
+                                l.SetComputeRootSignature(&of.0);
+                                l.SetPipelineState(&of.1);
+                                let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(which * step) };
+                                l.SetComputeRootDescriptorTable(3 * which, table);
+                                l.SetComputeRootUnorderedAccessView(1, b.GetGPUVirtualAddress());
+                                l.SetComputeRoot32BitConstants(2, 2, [n, more].as_ptr().cast(), 0);
+                                l.Dispatch(128, 128, 1);
+                            };
+                            if let Some(way) = way {
+                                put(l, Wait::Nothing, &[way(Layout::Home, Layout::Written)]);
+                            }
+                            run(&writes, 0, slow[0]);
+                            if let Some(way) = way {
+                                put(l, Wait::Nothing, &[way(Layout::Written, Layout::Home)]);
+                            }
+                            run(&reads, 1, slow[1]);
+                        }
+                        // (The next list's first call waits for all of this one.)
+                        put(l, Wait::Everything, &[]);
+                    });
+                }
+            }
+            old(&b)
+        };
+        assert_eq!([turns(Some(&ours), [400, 0]), turns(Some(&ours), [0, 400])], [0, 0], "old texels read, and new ones too early");
+        let said = gpu.complaints();
+        println!("without a wait: {} old numbers behind copies, {} old texels, {} new ones too early", copies(Wait::Nothing), turns(None, [400, 0]), turns(None, [0, 400]));
+        println!("with clears named beside shading: {} and {}", turns(Some(&trap), [400, 0]), turns(Some(&trap), [0, 400]));
+        assert_eq!(said, Vec::<String>::new());
     }
 
     /// Times for people: the kinds of wait behind dispatches that take long and that do not, alone and with a texture that changes its layout.
