@@ -645,7 +645,23 @@ pub(crate) struct Files {
 fn sum(bytes: &[u8]) -> u64 {
     const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
     let mix = |s: u64, w: &[u8]| (s ^ u64::from_le_bytes(w.try_into().expect("eight"))).wrapping_mul(ODD).rotate_left(29);
+    // (By the processor's own encryption steps where it can: 187 textures the title writes itself are looked at, and it took 6 ms of a frame word by word.
+    // The marks hold for 256 bytes each. 12/27.)
     let mut s = [bytes.len() as u64, 1, 2, 3];
+    let mut bytes = bytes;
+    if let Some(marks) = super::MARKS.get() {
+        let mut of = [0u64; 256];
+        while bytes.len() >= super::cached::MARKED {
+            let n = (bytes.len() / super::cached::MARKED).min(of.len());
+            if !marks(bytes.as_ptr(), &mut of[..n]) {
+                break;
+            }
+            for (i, m) in of[..n].iter().enumerate() {
+                s[i % 4] = mix(s[i % 4], &m.to_le_bytes());
+            }
+            bytes = &bytes[n * super::cached::MARKED..];
+        }
+    }
     let mut rows = bytes.chunks_exact(32);
     for row in &mut rows {
         for (s, w) in s.iter_mut().zip(row.chunks_exact(8)) {

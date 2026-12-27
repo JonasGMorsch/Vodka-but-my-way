@@ -74,8 +74,9 @@ struct Known {
     all: AtomicBool,
     /// Of each block: a job is at it. (Two of them may be under way. The one that read first must not send last.)
     held: Box<[AtomicBool]>,
-    /// How far [`Cached::overwritten`] has come.
+    /// How far [`Cached::overwritten`] has come, and what it found the last time: where, and what should have been there.
     looked: AtomicUsize,
+    odd: Mutex<Vec<(usize, u64)>>,
 }
 
 /// `LARP_PC_KNOWN_FRAMES=0`: with a writable view of the whole block nothing in it is known.
@@ -185,6 +186,7 @@ impl Cached {
             all: AtomicBool::new(false),
             held: std::iter::repeat_with(|| AtomicBool::new(false)).take(self.len.div_ceil(BLOCK)).collect(),
             looked: AtomicUsize::new(0),
+            odd: Mutex::default(),
         });
     }
 
@@ -350,28 +352,37 @@ impl Cached {
     }
 
     /// Stretches (from the beginning of this, bytes) of the card's copy that are not what was last sent there: the card wrote to them. Looks at the next
-    /// `bytes` of those that are known, and at all of them in time. For tests: the processor reads that memory slowly. (Not while a job copies.)
+    /// `bytes` of those that are known, and at all of them in time. What it finds it says the next time, if it is so still: a mark is written down a moment
+    /// before the bytes go, and a job may be at it just then. For tests: the processor reads that memory slowly.
     pub(crate) fn overwritten(&self, bytes: usize) -> Vec<(usize, usize)> {
         let Some(k) = &self.known else { return Vec::new() };
         let (mut at, mut left, mut all) = (k.looked.load(Relaxed), bytes / MARKED, Vec::<(usize, usize)>::new());
+        let is = |i: usize, sent: u64| {
+            let mut now = [0];
+            !(k.marks)((self.card + i * MARKED) as *const u8, &mut now) || now[0] == sent
+        };
+        let mut odd = k.odd.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, sent) in std::mem::take(&mut *odd) {
+            if k.sent[i].load(Acquire) == sent && !is(i, sent) && k.sent[i].load(Acquire) == sent {
+                match all.last_mut() {
+                    Some((from, n)) if *from + *n == i * MARKED => *n += MARKED,
+                    _ => all.push((i * MARKED, MARKED)),
+                }
+            }
+        }
         for _ in 0..k.sent.len() {
             if left == 0 {
                 break;
             }
-            let (i, mut now) = (at % k.sent.len(), [0]);
+            let i = at % k.sent.len();
             at = i + 1;
             let sent = k.sent[i].load(Acquire);
             if sent == 0 || (i + 1) * MARKED > self.len {
                 continue;
             }
             left -= 1;
-            let same = !(k.marks)((self.card + i * MARKED) as *const u8, &mut now) || now[0] == sent;
-            // (Somebody may have sent something meanwhile.)
-            if !same && k.sent[i].load(Acquire) == sent {
-                match all.last_mut() {
-                    Some((from, n)) if *from + *n == i * MARKED => *n += MARKED,
-                    _ => all.push((i * MARKED, MARKED)),
-                }
+            if !is(i, sent) {
+                odd.push((i, sent));
             }
         }
         k.looked.store(at, Relaxed);
@@ -739,6 +750,7 @@ mod tests {
         assert_eq!(sent(0, LEN), MARKED);
         assert_eq!(c.overwritten(LEN), vec![]);
         [10 * MARKED + 3, 11 * MARKED, 40 * MARKED].into_iter().for_each(|i| unsafe { ((to + i) as *mut u8).write_volatile(!((to + i) as *const u8).read_volatile()) });
+        assert_eq!(c.overwritten(LEN), vec![], "it looks again before it says so");
         assert_eq!(c.overwritten(LEN), vec![(10 * MARKED, 2 * MARKED), (40 * MARKED, MARKED)]);
     }
 
@@ -813,7 +825,7 @@ mod tests {
             // SAFETY: as above; nobody writes now.
             let all = |at: usize| unsafe { std::slice::from_raw_parts(at as *const u8, LEN) };
             assert!(all(from) == all(to), "round {round}");
-            assert_eq!(c.overwritten(LEN), vec![], "round {round}");
+            assert_eq!((c.overwritten(LEN), c.overwritten(LEN)), (vec![], vec![]), "round {round}");
         }
     }
 }
