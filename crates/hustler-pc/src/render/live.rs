@@ -21,6 +21,9 @@ pub struct Live {
 /// Those somebody has asked for.
 static ALL: Mutex<Vec<&'static Live>> = Mutex::new(Vec::new());
 
+/// What the file said last: for those nobody had asked for by then. (12/27/2026: without it the first lap of a session was always as the environment says.)
+static SAID: Mutex<String> = Mutex::new(String::new());
+
 fn number(text: &str) -> Option<u64> {
     text.trim().parse().ok().filter(|&n| n < UNSAID)
 }
@@ -44,7 +47,9 @@ impl Live {
     fn first(&'static self) -> u64 {
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
         if self.now.load(Relaxed) == UNREAD {
-            self.now.store(self.said(), Relaxed);
+            let said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+            let to = lines(&said).rev().find(|(name, _)| *name == self.name).map_or_else(|| self.said(), |(_, n)| n);
+            self.now.store(to, Relaxed);
             all.push(self);
         }
         self.now.load(Relaxed)
@@ -55,10 +60,15 @@ impl Live {
     }
 }
 
+fn lines(text: &str) -> impl DoubleEndedIterator<Item = (&str, u64)> {
+    text.lines().filter_map(|l| l.split_once('=')).filter_map(|(name, n)| Some((name.trim(), number(n)?)))
+}
+
 /// Sets all switches by the lines of a file; what changed, for the log.
 fn set(text: &str) -> Vec<String> {
-    let lines: Vec<(&str, u64)> = text.lines().filter_map(|l| l.split_once('=')).filter_map(|(name, n)| Some((name.trim(), number(n)?))).collect();
+    let lines: Vec<(&str, u64)> = lines(text).collect();
     let all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+    text.clone_into(&mut SAID.lock().unwrap_or_else(PoisonError::into_inner));
     all.iter()
         .filter_map(|l| {
             let to = lines.iter().rev().find(|(name, _)| *name == l.name).map_or_else(|| l.said(), |(_, n)| *n);
@@ -85,6 +95,15 @@ pub(super) fn watch(file: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_asked_for_late_is_as_the_file_said_before() {
+        static LATE: Live = Live::new("LARP_PC_TEST_LIVE_LATE");
+        set("LARP_PC_TEST_LIVE_LATE=0");
+        assert_eq!(LATE.get(), Some(0));
+        set("");
+        assert_eq!(LATE.get(), None);
+    }
 
     #[test]
     fn a_switch_follows_the_file_and_falls_back() {
