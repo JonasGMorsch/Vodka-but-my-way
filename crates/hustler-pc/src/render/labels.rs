@@ -58,6 +58,10 @@ pub(super) fn went(what: &'static str, which: usize, address: u64, value: u64) {
 }
 
 fn keep(e: Event) {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        std::thread::spawn(standstill);
+    });
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     if all.len() == KEPT {
         all.pop_front();
@@ -93,4 +97,27 @@ pub(super) unsafe fn text(base: usize) -> String {
         text.push_str(&format!("{at} f{} {:x} {} {:#x} {:#x} there {there}\n", e.frame, e.ctx, e.what, e.address, e.value));
     }
     text
+}
+
+/// Writes them down when nothing more happens for three seconds: a queue then waits for a word that nobody writes. (`LARP_PC_RENDER_LABELS_FILE`, once.)
+fn standstill() {
+    let Ok(file) = std::env::var("LARP_PC_RENDER_LABELS_FILE") else { return };
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(first), Some(last)) = (all.front(), all.back()) else { continue };
+        if last.at.elapsed().as_secs() < 3 || all.len() < 5000 {
+            continue;
+        }
+        let first = first.at;
+        let text: String = all
+            .iter()
+            .map(|e| {
+                let there = e.there.map_or("-".into(), |t| format!("{t:#x}"));
+                format!("{} f{} {:x} {} {:#x} {:#x} there {there} now {:x?}\n", (e.at - first).as_micros(), e.frame, e.ctx, e.what, e.address, e.value, word(e.address))
+            })
+            .collect();
+        tracing::warn!("PC renderer: nothing goes to the card any more; who waits for whom is in {file}: {:?}", std::fs::write(&file, text));
+        return;
+    }
 }

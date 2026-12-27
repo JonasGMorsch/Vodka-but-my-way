@@ -17,6 +17,11 @@ pub fn reserve_low() {
     }
 }
 
+/// How many commands the calling thread sent to the engine's async compute since the last call.
+pub fn sent_async() -> u32 {
+    crate::render::hooks::sent_async()
+}
+
 /// Whether the direct renderer draws in this run.
 pub fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

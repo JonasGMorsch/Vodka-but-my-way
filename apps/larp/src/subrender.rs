@@ -52,7 +52,8 @@
 //! Async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! two each are eleven). With `LARP_SUBRENDER_ASYNC=3` it
+//! stays on and the tasks that use such a context are lent one (`lent`).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -6138,7 +6139,27 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         // The scope in which `waits` skips the task's `Sleep(0)`.
         let _task = SKIP_YIELD_ARMED.load(Ordering::Relaxed).then(larp_hle::modules::waits::RecordingTask::enter);
         let _recording = larp_gpu::list::enter_recording_task();
-        exec(task, gctx, async_ctx)
+        let key = crate::lent::key(of.0, kind.light, kind.p11);
+        if crate::lent::on() {
+            // SAFETY: a task the title has just handed to this thread. (Its order is read now: the title takes the task back as it ends.)
+            let order = unsafe { crate::lent::order_of(task) };
+            let lent = crate::lent::takes(key, order);
+            crate::lent::begins();
+            let res = exec(task, gctx, lent);
+            crate::lent::ends(key);
+            crate::lent::gives();
+            if lent == 0 {
+                crate::lent::reports_nothing(order);
+            }
+            res
+        } else if crate::lent::watches() {
+            crate::lent::begins();
+            let res = exec(task, gctx, async_ctx);
+            crate::lent::ends(key);
+            res
+        } else {
+            exec(task, gctx, async_ctx)
+        }
     };
     task_ran(began, of.0, of.1, kind.light, kind.p11);
 
@@ -6817,6 +6838,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        if crate::lent::watches() {
+            // SAFETY: the table is for this exact image, and no title code runs yet.
+            let done = unsafe { crate::lent::watch(base) };
+            tracing::info!(?done, "recording threads: what has to do with async compute is looked at");
+        }
         // `LARP_SUBRENDER_NO_ASYNC=1`, a test: the title's five threads without its async compute, to tell what each of the two is worth.
         if std::env::var("LARP_SUBRENDER_NO_ASYNC").is_ok_and(|v| v.trim() == "1") {
             let mut new = s.async_compute.old.to_vec();
@@ -6866,7 +6892,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(replayed) => {
             install_lpt_scheduler(blake3_hex, s, base, threads);
             tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
@@ -6977,7 +7003,23 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    let with_async = match crate::lent::wanted(threads) {
+        0 => false,
+        // SAFETY: as above.
+        contexts => match unsafe { crate::lent::install(base, contexts) } {
+            Ok(()) => {
+                tracing::info!("recording threads: async compute stays on, {contexts} contexts are lent to the tasks that use one (LARP_SUBRENDER_ASYNC)");
+                true
+            }
+            Err(e) => {
+                tracing::warn!("recording threads: async contexts are not lent, async compute off: {e}");
+                false
+            }
+        },
+    };
+    if !with_async {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

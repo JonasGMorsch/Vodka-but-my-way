@@ -142,8 +142,20 @@ impl State {
     }
 }
 
+thread_local! {
+    /// What this thread sent to the engine's async compute since it was asked ([`sent_async`]).
+    static ASYNC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn sent_async() -> u32 {
+    ASYNC.replace(0)
+}
+
 /// Runs `f` with the recorder of a context, on the thread that has it. `compute`: a compute queue's.
 fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recorder)) {
+    if compute {
+        ASYNC.set(ASYNC.get() + 1);
+    }
     let Some(s) = STATE.get() else { return };
     let Some(c) = s.context(ctx) else { return };
     if c.busy.replace(true) {
@@ -331,6 +343,8 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
     if labels::on() {
         noted(p, first, second, third);
     }
+    // (Every segment ends, one that nothing was sent in too.)
+    let sent = ASYNC.get();
     with(first.wrapping_sub(p.back), p.compute, p.name, |r| {
         // (2 and 4: the engine's list is closed for another one in the same segment, to sort its work by what it is for, or gets a word written that says
         // how far the card came. Nobody waits for either, and an end of ours costs a barrier for everything, twice. From Darner 9fb71388,
@@ -347,6 +361,7 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
         }
     });
     if p.goes == Goes::Ends {
+        ASYNC.set(sent);
         let ctx = first.wrapping_sub(p.back);
         listening("a segment's end", |s| {
             if let Some(c) = s.context(ctx) {

@@ -57,7 +57,7 @@ pub mod frames;
 pub(crate) mod handles;
 mod census;
 mod helpers;
-mod hooks;
+pub(crate) mod hooks;
 pub(crate) mod kept;
 pub(crate) mod labels;
 mod layouts;
