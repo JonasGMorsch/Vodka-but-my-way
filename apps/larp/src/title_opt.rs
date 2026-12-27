@@ -31,6 +31,7 @@ fn recomp_owns(_rva: usize) -> bool {
     false
 }
 
+mod borrowed;
 mod filters;
 mod job_log;
 mod job_order;

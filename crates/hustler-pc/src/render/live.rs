@@ -13,7 +13,7 @@ const UNREAD: u64 = u64::MAX;
 const UNSAID: u64 = u64::MAX - 1;
 
 /// One switch, a number.
-pub(crate) struct Live {
+pub struct Live {
     name: &'static str,
     now: AtomicU64,
 }
@@ -26,13 +26,13 @@ fn number(text: &str) -> Option<u64> {
 }
 
 impl Live {
-    pub(crate) const fn new(name: &'static str) -> Live {
+    pub const fn new(name: &'static str) -> Live {
         Live { name, now: AtomicU64::new(UNREAD) }
     }
 
     /// What it is set to; none: nothing, or no number.
     #[inline]
-    pub(crate) fn get(&'static self) -> Option<u64> {
+    pub fn get(&'static self) -> Option<u64> {
         let n = match self.now.load(Relaxed) {
             UNREAD => self.first(),
             n => n,
