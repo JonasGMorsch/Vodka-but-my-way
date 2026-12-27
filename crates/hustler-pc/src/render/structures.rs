@@ -119,12 +119,11 @@ impl Recorder {
     pub(crate) unsafe fn make_small(&mut self, from: &[u64], to: &[u64]) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if from.is_empty() || !self.shared().rays.on() || !self.begin() {
+            if from.is_empty() || !self.shared().rays.on() || !self.begin_beside() {
                 return;
             }
-            self.barriers();
             let r = self.shared();
-            let list = self.list();
+            let mut list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
             self.tracker.emit(&list);
@@ -137,6 +136,11 @@ impl Recorder {
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
                     self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    // (That may have ended the list.)
+                    if !self.begin_beside() {
+                        return;
+                    }
+                    list = self.list();
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -148,6 +152,49 @@ impl Recorder {
             write(&list, words.into_iter());
             self.tracker.memory();
             self.worked = true;
+            self.other = false;
+        }
+    }
+
+    /// Begins a list for work on structures alone: on the queue beside the engine's, if there is one, with everything before it in one that ends here. That
+    /// queue goes on when the graphics queue is through with what it had until now; the graphics queue draws on, and waits for it in front of the first list
+    /// with rays in it. (On an RX 6800 the builds take 2 ms of a frame, between skinning and the shadow maps, some twenty lists before the first ray.) Whoever
+    /// calls it sets [`Self::other`] back.
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    unsafe fn begin_beside(&mut self) -> bool {
+        // SAFETY: the caller's.
+        unsafe {
+            if self.compute_queue || !self.shared().lists.beside() {
+                let begun = self.begin();
+                if begun {
+                    self.barriers();
+                    self.wants_rays();
+                }
+                return begun;
+            }
+            if self.open.as_ref().is_none_or(|o| !o.beside) {
+                self.other = false;
+                if !self.begin() {
+                    return false;
+                }
+                // (What went before is waited for by the signal behind it, whether this list has anything in it or not.)
+                self.barriers();
+                self.end();
+            }
+            self.other = true;
+            let begun = self.begin();
+            self.other = begun;
+            begun
+        }
+    }
+
+    /// The list that is open reads structures or what lies beside them.
+    #[inline]
+    pub(super) fn wants_rays(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.rays = true;
         }
     }
 
@@ -204,10 +251,9 @@ impl Recorder {
     unsafe fn structures(&mut self, jobs: &[Job]) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if jobs.is_empty() || !self.shared().rays.on() || !self.begin() {
+            if jobs.is_empty() || !self.shared().rays.on() || !self.begin_beside() {
                 return;
             }
-            self.barriers();
             let r = self.shared();
             let mut batch = Batch::default();
             for job in jobs {
@@ -226,6 +272,7 @@ impl Recorder {
                 }
             }
             self.finish(&mut batch);
+            self.other = false;
             if listing::rays() {
                 for job in jobs.iter().filter(|j| j.of.kind == TOP) {
                     let mut instances = vec![0u8; 64 * job.of.count as usize];
@@ -253,6 +300,7 @@ impl Recorder {
                 return;
             }
             self.barriers();
+            self.wants_rays();
             let (list, r) = (self.list(), self.shared());
             self.tracker.memory();
             self.tracker.emit(&list);

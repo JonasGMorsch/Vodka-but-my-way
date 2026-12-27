@@ -48,6 +48,10 @@ struct AtOnce {
 }
 
 impl Lists for AtOnce {
+    /// (`HUSTLER_TEST_BESIDE=1`: the tests build structures on a compute queue.)
+    fn beside(&self) -> bool {
+        std::env::var("HUSTLER_TEST_BESIDE").is_ok_and(|v| v == "1")
+    }
     fn open(&self, compute: bool) -> Result<Open, String> {
         let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain creations.
@@ -56,13 +60,20 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, rays: false })
         }
     }
     fn send(&self, open: Open, token: usize) {
         let allocator = self.open.lock().unwrap().remove(&open.number);
         listing::ran(open.name, 0);
-        self.gpu.execute(&open.list);
+        if open.beside {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+            // SAFETY: a plain creation.
+            let queue: ID3D12CommandQueue = unsafe { self.gpu.device.CreateCommandQueue(&desc) }.unwrap();
+            self.gpu.execute_on(&queue, &open.list);
+        } else {
+            self.gpu.execute(&open.list);
+        }
         drop(allocator);
         self.ran.lock().unwrap().tokens.push(token);
     }

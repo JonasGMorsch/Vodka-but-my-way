@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use super::engine;
 use super::labels;
 use super::screen::{Plane, Screen};
-use super::submit::{Order, QUEUES, Submission, Word, lock};
+use super::submit::{ENGINES, Order, Submission, Word, lock};
 use crate::title::get;
 
 pub(super) type Method = *const ();
@@ -441,7 +441,7 @@ impl Objects {
             // (The console's pages of memory are moved with one for copies: nothing here has such pages.)
             _ => return None,
         };
-        (which < QUEUES).then(|| given(Queue { head: Head::new(&QUEUE_TABLE), which, submission: self.submission.clone(), screen: self.screen.clone() }))
+        (which < ENGINES).then(|| given(Queue { head: Head::new(&QUEUE_TABLE), which, submission: self.submission.clone(), screen: self.screen.clone() }))
     }
 
     /// The memory of lists.

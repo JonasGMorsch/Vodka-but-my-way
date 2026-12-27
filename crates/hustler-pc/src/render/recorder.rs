@@ -70,6 +70,10 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<String>,
+    /// It is for the queue beside the engine's, on which structures for rays are built while the graphics queue draws ([`Lists::beside`]).
+    pub(crate) beside: bool,
+    /// Something in it wants what was built there: it waits for that.
+    pub(crate) rays: bool,
 }
 
 /// What the engine says of textures' states and of memory.
@@ -132,6 +136,10 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
 pub(crate) trait Lists: Send + Sync {
     /// `compute`: for the context of a compute queue.
     fn open(&self, compute: bool) -> Result<Open, String>;
+    /// Whether lists of a graphics context's that only build structures go to a queue of their own ([`Open::beside`]). `open(true)` makes one.
+    fn beside(&self) -> bool {
+        false
+    }
     /// The list is closed and runs in front of the engine's list `token`.
     fn send(&self, open: Open, token: usize);
     /// Nothing in it is worth running.
@@ -579,6 +587,8 @@ pub(crate) struct Recorder {
     /// The engine's block of the context's queue.
     block: usize,
     compute_queue: bool,
+    /// What is recorded now is for the queue beside the engine's ([`Open::beside`]).
+    other: bool,
     /// The engine's list `open` was begun for is closed, but its segment goes on: so does ours, which runs in front of the next one.
     loose: bool,
     open: Option<Open>,
@@ -668,6 +678,7 @@ impl Recorder {
             ctx,
             block: ctx + if compute_queue { engine::COMPUTE_BLOCK } else { engine::GRAPHICS_BLOCK },
             compute_queue,
+            other: false,
             loose: false,
             open: None,
             token: 0,
@@ -772,6 +783,9 @@ impl Recorder {
     pub(crate) unsafe fn begin(&mut self) -> bool {
         let r = self.shared();
         let list = self.block + block::LIST;
+        if self.open.as_ref().is_some_and(|o| o.beside != self.other) {
+            self.end();
+        }
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
         // SAFETY: the caller's; the engine's own functions for a block of a context of its.
         unsafe {
@@ -796,8 +810,9 @@ impl Recorder {
             r.why("no list of the engine's to run ours in front of");
             return false;
         }
-        match r.lists.open(self.compute_queue) {
+        match r.lists.open(self.compute_queue || self.other) {
             Ok(mut open) => {
+                open.beside = self.other;
                 self.number = listing::number();
                 open.name = self.number;
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
@@ -2121,6 +2136,9 @@ impl Recorder {
         let r = self.shared();
         let nothing = r.nothing.va;
         let (_, constants, shader, unordered) = pipe.values();
+        if !stage.structures.is_empty() || stage.pool.is_some() {
+            self.wants_rays();
+        }
         // SAFETY: the caller's, all the way down.
         unsafe {
             let mut shifts = 0u32;

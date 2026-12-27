@@ -103,6 +103,41 @@ fn lists_the_card_is_through_with_are_begun_anew_ahead() {
 }
 
 #[test]
+fn what_runs_beside_the_graphics_queue_waits_for_it_and_only_who_wants_it_waits_back() {
+    let Some(b) = Bench::new() else { return };
+    let of = |order: Order, beside: bool, rays: bool| match order {
+        Order::Run(o) => Order::Run(Open { beside, rays, ..o }),
+        _ => unreachable!(),
+    };
+    let done = Arc::new(Word::default());
+    for round in 1..=50u32 {
+        b.put(&[round, 0, 0, 0, 0]);
+        // 0 -> 1, beside that 1 -> 2 and 2 -> 3, and 3 -> 4 with rays.
+        let list = vec![
+            b.copy(false, 0, 1),
+            of(b.copy(true, 1, 2), true, false),
+            of(b.copy(true, 2, 3), true, false),
+            of(b.copy(false, 3, 4), false, true),
+        ];
+        b.s.go(0, list);
+        b.s.signal(0, &done, round.into());
+        b.until("the batch", || done.now() == u64::from(round));
+        assert_eq!(b.has(5), [round; 5]);
+    }
+    let waited = lock(&b.s.cards[0].going).beside;
+    assert_eq!(waited, [100, 100], "two lists beside in each round, all waited for");
+    // Nobody wants what the last one made: the batch's end waits for it.
+    b.put(&[77, 0]);
+    b.s.go(0, vec![of(b.copy(true, 0, 1), true, false)]);
+    assert_eq!(lock(&b.s.cards[0].going).beside, [101, 100]);
+    b.s.signal(0, &done, 51);
+    b.until("the last batch", || done.now() == 51);
+    assert_eq!(b.has(2), [77; 2]);
+    b.until("all pairs back", || lock(&b.s.pairs).iter().all(|p| !p.begun));
+    b.quiet();
+}
+
+#[test]
 fn queues_wait_for_each_others_words_whichever_comes_first() {
     let Some(b) = Bench::new() else { return };
     let words = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -253,7 +288,7 @@ fn lists_are_used_again_when_their_batch_is_through() {
     let c = &b.s.counts;
     assert_eq!([&c.wrong, &c.stale, &c.nowhere].map(|c| c.load(Relaxed)), [1, 1, 1]);
     assert_eq!(b.s.free.each_ref().map(|f| lock(f).len()), [3, 1]);
-    assert!(b.s.line().contains("12+0+0+0+0 run in 4+0+0+0+0 calls"), "{}", b.s.line());
+    assert!(b.s.line().contains("12+0+0+0+0+0 run in 4+0+0+0+0+0 calls"), "{}", b.s.line());
     b.quiet();
 }
 

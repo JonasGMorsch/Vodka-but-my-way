@@ -69,12 +69,17 @@ impl Gpu {
 
     /// Runs a closed list and waits for it.
     pub(crate) fn execute(&self, l: &ID3D12GraphicsCommandList7) {
+        self.execute_on(&self.queue, l);
+    }
+
+    /// The same on another queue, for lists of its kind.
+    pub(crate) fn execute_on(&self, queue: &ID3D12CommandQueue, l: &ID3D12GraphicsCommandList7) {
         // SAFETY: the caller's list; nothing goes before it has run.
-        super::mapper::tests::before(&self.device, &self.queue);
+        super::mapper::tests::before(&self.device, queue);
         unsafe {
-            self.queue.ExecuteCommandLists(&[Some(l.cast().expect("a list"))]);
+            queue.ExecuteCommandLists(&[Some(l.cast().expect("a list"))]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
-            self.queue.Signal(&fence, 1).expect("signal");
+            queue.Signal(&fence, 1).expect("signal");
             fence.SetEventOnCompletion(1, Default::default()).expect("wait");
             self.device.GetDeviceRemovedReason().expect("the device is there");
         }

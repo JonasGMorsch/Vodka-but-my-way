@@ -103,7 +103,7 @@ fn the_engine_finds_its_way_through_the_tables() {
         assert_eq!(get::<u64>(call!(fence, 0x60) as usize), 9);
     }
     assert_eq!(word.load(Relaxed), 5);
-    assert!(s.line().contains("2+0+0+0+0 run in 2+0+0+0+0 calls"), "{}", s.line());
+    assert!(s.line().contains("2+0+0+0+0+0 run in 2+0+0+0+0+0 calls"), "{}", s.line());
 
     // One that begins anew has nothing of what was in it, and the last one to let go of it frees it with the rest.
     s.send(ours(false), list);

@@ -28,6 +28,7 @@ use windows::core::Interface;
 use super::clock;
 use super::files::word;
 use super::labels;
+use super::live::Live;
 use super::mapper::Mapper;
 use super::objects;
 use super::recorder::{Lists, Open};
@@ -35,7 +36,10 @@ use super::slow::{self, On};
 use crate::d3d::err;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
-pub(crate) const QUEUES: usize = 5;
+pub(crate) const ENGINES: usize = 5;
+/// With the one beside them ([`Submission::aside`]), which the engine knows nothing of: a queue of its that waits holds up nothing of ours.
+const QUEUES: usize = ENGINES + 1;
+const BESIDE: usize = ENGINES;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
 
@@ -161,6 +165,8 @@ struct Going {
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
+    /// Of the graphics queue: the signal behind the last list beside it, and that of the last it waited for.
+    beside: [u64; 2],
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -220,6 +226,9 @@ pub(crate) struct Submission {
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
     signals: Signals,
+    /// How far the graphics queue is that lists beside it may go on, with the last number; and a word nobody looks at.
+    given: (ID3D12Fence, AtomicU64),
+    nobody: Arc<Word>,
     pub(crate) counts: Counts,
 }
 
@@ -237,7 +246,10 @@ impl Submission {
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
         Ok(Submission {
-            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
+            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, compute()?],
+            // SAFETY: a plain creation.
+            given: (unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for lists beside"))?, AtomicU64::new(0)),
+            nobody: Arc::default(),
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
             pairs: Mutex::default(),
@@ -260,7 +272,11 @@ impl Submission {
         let mut g = lock(&card.going);
         for order in orders {
             match order {
+                Order::Run(open) if open.beside && card.kind == 0 => self.aside(which, &mut g, open),
                 Order::Run(open) => {
+                    if open.rays {
+                        self.caught_up(which, &mut g);
+                    }
                     let kind = {
                         let pair = &mut lock(&self.pairs)[open.number];
                         pair.sent = true;
@@ -285,11 +301,55 @@ impl Submission {
                 }
                 Order::Write { address, value } => {
                     self.flush(which, &mut g);
+                    // (A queue of the engine's that waits for this may send rays.)
+                    if (1..ENGINES).any(|q| self.counts.ran[q].load(Relaxed) != 0) {
+                        self.caught_up(which, &mut g);
+                    }
                     labels::went("writes", which, address, value);
                     self.signals.write(&card.queue, address, value);
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
             }
+        }
+    }
+
+    /// The list runs on the queue beside the engine's, as soon as queue `which` is through with all it was given so far.
+    fn aside(&self, which: usize, g: &mut Going, open: Open) {
+        self.flush(which, g);
+        let kind = {
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = true;
+            pair.kind
+        };
+        let card = &self.cards[BESIDE];
+        let Ok(list) = open.list.cast::<ID3D12CommandList>() else { return self.lost(open, &self.counts.wrong) };
+        if kind != card.kind {
+            return self.lost(open, &self.counts.wrong);
+        }
+        super::between::sent(&open.list);
+        super::listing::ran(open.name, BESIDE);
+        labels::went("run", BESIDE, open.name, 0);
+        let mut other = lock(&card.going);
+        let n = self.given.1.fetch_add(1, Relaxed) + 1;
+        // SAFETY: fences that live as long as `self`. (If one fails the device is gone, and the next call says it.)
+        unsafe {
+            let _ = self.cards[which].queue.Signal(&self.given.0, n);
+            let _ = card.queue.Wait(&self.given.0, n);
+        }
+        other.group.push(Some(list));
+        other.ran.push((open.number, open.marks));
+        self.counts.ran[BESIDE].fetch_add(1, Relaxed);
+        g.beside[0] = self.behind(BESIDE, &mut other, &self.nobody, 0);
+    }
+
+    /// Queue `which` goes on when all that was sent beside it is done.
+    fn caught_up(&self, which: usize, g: &mut Going) {
+        let [last, seen] = g.beside;
+        if last > seen {
+            self.flush(which, g);
+            g.beside[1] = last;
+            // SAFETY: as in `aside`.
+            let _ = unsafe { self.cards[which].queue.Wait(&self.cards[BESIDE].done, last) };
         }
     }
 
@@ -333,9 +393,16 @@ impl Submission {
 
     /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
     pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
+        let mut g = lock(&self.cards[which].going);
+        // (What a frame used is given back some frames after its end: nothing of it runs on beside that.)
+        self.caught_up(which, &mut g);
+        self.behind(which, &mut g, word, value);
+    }
+
+    /// Sends out what queue `which` was given, and a signal behind it: its number. `word` says `value` then.
+    fn behind(&self, which: usize, g: &mut Going, word: &Arc<Word>, value: u64) -> u64 {
         let card = &self.cards[which];
-        let mut g = lock(&card.going);
-        self.flush(which, &mut g);
+        self.flush(which, g);
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
@@ -344,6 +411,7 @@ impl Submission {
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
+        n
     }
 
     /// The engine's processor wrote a word that a queue may wait for.
@@ -500,7 +568,7 @@ impl Submission {
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
         format!(
-            "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
+            "lists: {} run in {} calls, on the graphics queue, the four compute queues and the one beside them; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind; {}; the engine's threads waited for a queue {} times \
@@ -530,7 +598,14 @@ impl Submission {
     }
 }
 
+/// `LARP_PC_RAYS_BESIDE=0`: structures for rays are built on the graphics queue, as they were.
+static RAYS_BESIDE: Live = Live::new("LARP_PC_RAYS_BESIDE");
+
 impl Lists for Submission {
+    fn beside(&self) -> bool {
+        RAYS_BESIDE.get() != Some(0)
+    }
+
     fn through(&self, when: Instant) -> bool {
         Submission::through(self, when)
     }
@@ -554,7 +629,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, rays: false });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -565,7 +640,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, rays: false })
     }
 
     fn send(&self, open: Open, token: usize) {
