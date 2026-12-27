@@ -37,7 +37,8 @@ static PICTURE: AtomicU64 = AtomicU64::new(0);
 static BEFORE: Mutex<Option<RECT>> = Mutex::new(None);
 
 const ORDINARY: u32 = WS_OVERLAPPEDWINDOW;
-const BARE: u32 = WS_POPUP;
+/// (With the two that let the taskbar and Win+D make it small and bring it back: none of them shows without a title.)
+const BARE: u32 = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
 
 pub(super) fn imports() -> Vec<Ours> {
     in_real_pixels();
@@ -309,11 +310,21 @@ extern "system" fn create(
     window
 }
 
+/// Above all other windows, once, without the keys. Windows refuses [`SetForegroundWindow`] to a program that was not started by hand just now, or while
+/// somebody types elsewhere: the game then began behind everything else and was not to be seen.
+fn on_top(window: HWND) {
+    for place in [HWND_TOPMOST, HWND_NOTOPMOST] {
+        // SAFETY: the game's window.
+        unsafe { SetWindowPos(window, place, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
+    }
+}
+
 /// (It is shown, and comes to the front, however the engine wishes to show it.)
 extern "system" fn show(window: HWND, _how: i32) -> i32 {
     // SAFETY: the engine's window.
     unsafe {
         let was = ShowWindow(window, SW_SHOW);
+        on_top(window);
         SetForegroundWindow(window);
         crate::panels::waiting::over();
         was
@@ -466,6 +477,38 @@ mod tests {
         let all = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1;
         assert!(on_a_screen(&rect(all.left + 10, all.top + 10, all.left + 700, all.top + 500)));
         assert!(!on_a_screen(&rect(-30_000, -30_000, -29_000, -29_500)));
+    }
+
+    #[test]
+    fn a_bare_window_comes_up_on_top_and_back_from_the_taskbar() {
+        // SAFETY: a small window of our own, on this thread, gone at the end.
+        unsafe {
+            let make = |x| CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, c"STATIC".as_ptr().cast(), c"".as_ptr().cast(), BARE, x, 0, 8, 8, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let (game, other) = (make(0), make(0));
+            assert!(!game.is_null() && !other.is_null());
+            let above = |a: HWND, b: HWND| {
+                let mut at = GetWindow(b, GW_HWNDPREV);
+                while !at.is_null() && at != a {
+                    at = GetWindow(at, GW_HWNDPREV);
+                }
+                at == a
+            };
+            ShowWindow(game, SW_SHOWNA);
+            ShowWindow(other, SW_SHOWNA);
+            on_top(other);
+            assert!(above(other, game));
+            on_top(game);
+            assert!(above(game, other));
+            // (Not in front of everything for good.)
+            assert_eq!(GetWindowLongPtrA(game, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
+            // What the taskbar asks for.
+            DefWindowProcA(game, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+            assert_ne!(IsIconic(game), 0);
+            DefWindowProcA(game, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            assert_eq!(IsIconic(game), 0);
+            DestroyWindow(game);
+            DestroyWindow(other);
+        }
     }
 
     #[test]
