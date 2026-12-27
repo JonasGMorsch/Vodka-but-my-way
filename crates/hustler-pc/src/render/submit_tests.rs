@@ -137,6 +137,34 @@ fn what_runs_beside_the_graphics_queue_waits_for_it_and_only_who_wants_it_waits_
     b.quiet();
 }
 
+/// The end of a batch does not hold the graphics queue up for what is built beside it; but nobody is told that the batch is through before that is.
+#[test]
+fn a_batch_ends_when_what_ran_beside_it_is_through_and_the_queue_goes_on() {
+    let Some(b) = Bench::new() else { return };
+    let (first, second) = (Arc::new(Word::default()), Arc::new(Word::default()));
+    b.put(&[7, 0, 8, 0]);
+    // SAFETY: a fence of the test's, which the queue beside waits for in front of everything.
+    let gate: ID3D12Fence = unsafe {
+        let gate: ID3D12Fence = b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        b.s.cards[BESIDE].queue.Wait(&gate, 1).unwrap();
+        gate
+    };
+    let Order::Run(o) = b.copy(true, 0, 1) else { unreachable!() };
+    b.s.go(0, vec![Order::Run(Open { beside: true, ..o })]);
+    b.s.signal(0, &first, 1);
+    b.s.go(0, vec![b.copy(false, 2, 3)]);
+    b.s.signal(0, &second, 1);
+    b.until("the graphics queue goes on", || b.has(4)[3] == 8);
+    b.s.land();
+    assert_eq!((b.has(2), first.now(), second.now()), (vec![7, 0], 0, 0), "nothing is through");
+    // SAFETY: as above.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("both batches", || (first.now(), second.now()) == (1, 1));
+    assert_eq!(b.has(4), [7, 7, 8, 8]);
+    b.until("all pairs back", || lock(&b.s.pairs).iter().all(|p| !p.begun));
+    b.quiet();
+}
+
 #[test]
 fn queues_wait_for_each_others_words_whichever_comes_first() {
     let Some(b) = Bench::new() else { return };

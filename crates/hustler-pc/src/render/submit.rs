@@ -167,7 +167,13 @@ struct Going {
     signalled: u64,
     /// Of the graphics queue: the signal behind the last list beside it, and that of the last it waited for.
     beside: [u64; 2],
+    /// How many batches ended since the last list beside it was given, none of them with rays.
+    ended: u32,
 }
+
+/// So many batches may end while structures are still built beside them, at the most. (A frame has nine; there are rays in the third or fourth. In a frame without any,
+/// the next one's work must not come to what the builds still read.)
+const BATCHES: u32 = 8;
 
 /// What happens when a queue has come to signal `n`.
 struct Landing {
@@ -177,6 +183,8 @@ struct Landing {
     notes: Vec<(u64, u32)>,
     word: Arc<Word>,
     value: u64,
+    /// What ran beside it has to be through as well: how far that queue is then (0: nothing did).
+    beside: u64,
 }
 
 /// One of the card's queues.
@@ -340,6 +348,7 @@ impl Submission {
         other.ran.push((open.number, open.marks));
         self.counts.ran[BESIDE].fetch_add(1, Relaxed);
         g.beside[0] = self.behind(BESIDE, &mut other, &self.nobody, 0);
+        g.ended = 0;
     }
 
     /// Queue `which` goes on when all that was sent beside it is done.
@@ -394,8 +403,12 @@ impl Submission {
     /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
     pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
         let mut g = lock(&self.cards[which].going);
-        // (What a frame used is given back some frames after its end: nothing of it runs on beside that.)
-        self.caught_up(which, &mut g);
+        // (What a frame used is given back some frames after its end: nothing of it runs on beside that. The engine is told only when both are through; the queue
+        // itself goes on. It stood still here until 12/27/2026, 1.3 ms of every frame, with shadow maps and more to draw before the first ray.)
+        g.ended += 1;
+        if AHEAD.get() == Some(0) || g.ended > BATCHES {
+            self.caught_up(which, &mut g);
+        }
         self.behind(which, &mut g, word, value);
     }
 
@@ -407,7 +420,7 @@ impl Submission {
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
         let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value, beside: g.beside[0] });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
@@ -426,11 +439,12 @@ impl Submission {
         let done = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
+        let through: [u64; QUEUES] = done;
         for (which, (card, &done)) in self.cards.iter().zip(&done).enumerate() {
             loop {
                 let l = {
                     let mut landing = lock(&card.landing);
-                    if landing.front().is_none_or(|l| l.n > done) {
+                    if landing.front().is_none_or(|l| l.n > done || l.beside > through[BESIDE]) {
                         break;
                     }
                     landing.pop_front().expect("just seen")
@@ -600,6 +614,8 @@ impl Submission {
 
 /// `LARP_PC_RAYS_BESIDE=0`: structures for rays are built on the graphics queue, as they were.
 static RAYS_BESIDE: Live = Live::new("LARP_PC_RAYS_BESIDE");
+/// `LARP_PC_RAYS_AHEAD=0`: the graphics queue waits for them at the end of the batch already, not only in front of its first rays.
+static AHEAD: Live = Live::new("LARP_PC_RAYS_AHEAD");
 
 impl Lists for Submission {
     fn beside(&self) -> bool {
