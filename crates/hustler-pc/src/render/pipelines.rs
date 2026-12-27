@@ -1066,6 +1066,18 @@ impl Programs {
 
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
     fn code(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
+        let (first, pixel) = self.codes(pack)?;
+        // (The same two with what they hand each other packed, if somebody has written that down.)
+        if let Some(Taken::Of(p)) = &pixel
+            && let Some([first, pixel]) = super::packed::asked().and_then(|f| f.get(&first, p))
+        {
+            return Ok((first, Some(Taken::Of(pixel))));
+        }
+        Ok((first, pixel))
+    }
+
+    /// As they are in the pack.
+    fn codes(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
         self.fitting(pack).map(|(_, first, pixel)| (first, pixel))
     }
 
@@ -2503,6 +2515,40 @@ pub(crate) mod tests {
             println!("{n:6} {why} (e.g. {first})");
         }
         complaints(&device).iter().take(6).for_each(|c| println!("said: {c}"));
+    }
+
+    /// Writes down the codes of each pair of a mesh program and a pixel program, usual and for many draws in one call, for `pack_values.py`: `HUSTLER_PAIRS_OUT` (a folder:
+    /// each code by its container's sum, and `pairs.txt`), the rest as above.
+    #[test]
+    #[ignore = "a tool: needs a pack, a list of the game's pipelines and the joined forms"]
+    fn the_pairs_are_written_down() {
+        let named = |name: &str| std::path::PathBuf::from(std::env::var(name).unwrap());
+        let device = chosen_device(false);
+        let pack = Arc::new(Pack::open(&named("HUSTLER_TWINS_PACK")).unwrap());
+        let (pipelines, out) = (Pipelines::new(&device, pack.clone(), 0).unwrap(), named("HUSTLER_PAIRS_OUT"));
+        std::fs::create_dir_all(&out).unwrap();
+        let (mut seen, mut lines) = (std::collections::BTreeSet::new(), Vec::new());
+        for p in created::pipelines(&named("HUSTLER_TWINS_LIST")).unwrap().iter().filter(|p| p.mesh.is_some() && p.pixel.is_some()) {
+            if !seen.insert((p.mesh, p.pixel)) {
+                continue;
+            }
+            let of = &pipelines.shared;
+            let Ok((plan, recipe)) = of.recipe(p, false) else { continue };
+            let twin = of.recipe_of_twin(&recipe, &plan).map(|t| t.1);
+            for (kind, recipe) in [("usual", Some(&recipe)), ("run", twin.as_ref())] {
+                let Some(Ok((first, Some(Taken::Of(pixel))))) = recipe.map(|r| r.programs.codes(&pack)) else { continue };
+                let name = |code: &[u8]| code[4..20].iter().map(|b| format!("{b:02x}")).collect::<String>();
+                for code in [&first[..], &pixel[..]] {
+                    let path = out.join(format!("{}.dxil", name(code)));
+                    if !path.exists() {
+                        std::fs::write(path, code).unwrap();
+                    }
+                }
+                lines.push(format!("{:016x} {:016x} {kind} {} {}\n", p.mesh.unwrap(), p.pixel.unwrap(), name(&first), name(&pixel)));
+            }
+        }
+        std::fs::write(out.join("pairs.txt"), lines.concat()).unwrap();
+        println!("{} pairs", lines.len());
     }
 
     /// The pairs that do not fit as they are, given to D3D12 all the same: it takes none of them. So our own look at the values refuses

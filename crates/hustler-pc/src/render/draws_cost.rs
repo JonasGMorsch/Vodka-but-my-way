@@ -13,7 +13,7 @@ const EACH: u32 = 2000;
 const ROOTS: u32 = 20;
 const PIPELINES: usize = 8;
 
-fn signature(device: &ID3D12Device) -> ID3D12RootSignature {
+pub(super) fn signature(device: &ID3D12Device) -> ID3D12RootSignature {
     let all: Vec<_> = (0..=ROOTS)
         .map(|n| D3D12_ROOT_PARAMETER {
             ParameterType: if n == ROOTS { D3D12_ROOT_PARAMETER_TYPE_SRV } else { D3D12_ROOT_PARAMETER_TYPE_CBV },

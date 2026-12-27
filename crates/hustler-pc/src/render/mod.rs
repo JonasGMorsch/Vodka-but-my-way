@@ -101,6 +101,7 @@ pub(crate) mod by_card;
 mod tokens;
 pub mod translated;
 mod trial;
+mod packed;
 mod runs;
 mod turns;
 pub(crate) mod views;
@@ -110,6 +111,8 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 #[cfg(test)]
 mod draws_cost;
+#[cfg(test)]
+mod triangles_cost;
 
 pub(crate) use files::Landing;
 pub use prepare::{compile_everything, only_compiles};
