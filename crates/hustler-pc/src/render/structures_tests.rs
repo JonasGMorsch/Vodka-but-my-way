@@ -317,6 +317,30 @@ fn rays_hit_what_the_engine_described() {
     s.d.quiet();
 }
 
+/// The engine writes over a list of instances right behind the build that reads it: the build has it as it was, however late the queue beside comes to it.
+#[test]
+fn instances_are_built_as_they_were_when_the_engine_asked() {
+    let Some(mut s) = Scene::new() else { return };
+    s.d.r.rays.wait(false);
+    s.d.ran.lock().unwrap().late = Some(Vec::new());
+    let own = s.packed(0);
+    let (a, a_at) = s.record(4, &[own], 0);
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[0]) };
+    // (Far away, for whoever reads it later.)
+    let moved = [1.0f32, 0.0, 0.0, 500.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits);
+    s.d.write(HIGH + 0x7000, &moved);
+    s.top(&[(0.0, 1, a_at)]);
+    // SAFETY: the context is one of the test's, and this is its thread.
+    unsafe {
+        assert!(s.d.rec.begin());
+        s.d.rec.copy_bytes(INSTANCES, HIGH + 0x7000, 48).unwrap();
+    }
+    assert_eq!(s.hits()[0].what / 10000, 1);
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
 /// A table that names an address where one of triangles lies by now, and one of more instances than its memory has room for: rays hit nothing, and the card
 /// comes back.
 #[test]

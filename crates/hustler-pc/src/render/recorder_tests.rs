@@ -38,6 +38,9 @@ struct Ran {
     /// The engine's list each ran in front of.
     tokens: Vec<usize>,
     wasted: usize,
+    /// Structures are built on a queue beside the graphics queue whatever `HUSTLER_TEST_BESIDE` says, and as late as can be: what goes there waits here until a list
+    /// with rays in it comes.
+    late: Option<Vec<Open>>,
 }
 
 struct AtOnce {
@@ -50,7 +53,7 @@ struct AtOnce {
 impl Lists for AtOnce {
     /// (`HUSTLER_TEST_BESIDE=1`: the tests build structures on a compute queue.)
     fn beside(&self) -> bool {
-        std::env::var("HUSTLER_TEST_BESIDE").is_ok_and(|v| v == "1")
+        self.ran.lock().unwrap().late.is_some() || std::env::var("HUSTLER_TEST_BESIDE").is_ok_and(|v| v == "1")
     }
     fn open(&self, compute: bool) -> Result<Open, String> {
         let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
@@ -64,6 +67,32 @@ impl Lists for AtOnce {
         }
     }
     fn send(&self, open: Open, token: usize) {
+        let first = {
+            let late = &mut self.ran.lock().unwrap().late;
+            if let Some(late) = late
+                && open.beside
+            {
+                return late.push(open);
+            }
+            if open.rays { late.as_mut().map(std::mem::take) } else { None }
+        };
+        first.into_iter().flatten().chain([open]).for_each(|open| self.run(open, token));
+    }
+    fn waste(&self, open: Open) {
+        self.open.lock().unwrap().remove(&open.number);
+        self.ran.lock().unwrap().wasted += 1;
+    }
+    fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]> {
+        let open = self.open.lock().unwrap();
+        if open.is_empty() { Ok(f()) } else { Err([open.len(), 0]) }
+    }
+    fn through(&self, when: Instant) -> bool {
+        self.open.lock().unwrap().values().all(|(_, since)| *since > when)
+    }
+}
+
+impl AtOnce {
+    fn run(&self, open: Open, token: usize) {
         let allocator = self.open.lock().unwrap().remove(&open.number);
         listing::ran(open.name, 0);
         if open.beside {
@@ -76,17 +105,6 @@ impl Lists for AtOnce {
         }
         drop(allocator);
         self.ran.lock().unwrap().tokens.push(token);
-    }
-    fn waste(&self, open: Open) {
-        self.open.lock().unwrap().remove(&open.number);
-        self.ran.lock().unwrap().wasted += 1;
-    }
-    fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]> {
-        let open = self.open.lock().unwrap();
-        if open.is_empty() { Ok(f()) } else { Err([open.len(), 0]) }
-    }
-    fn through(&self, when: Instant) -> bool {
-        self.open.lock().unwrap().values().all(|(_, since)| *since > when)
     }
 }
 

@@ -18,6 +18,22 @@ pub(super) struct Bench {
     used: u64,
 }
 
+/// The lists of instances of structures that are built beside the graphics queue, as they were when the engine asked for them. It writes over them right behind
+/// the build (969c1cef8b783b39, `CS_InstanceRotationFixup`, puts a packed rotation in place of each instance's), which the build does not wait for: 12/27/2026, a
+/// written-down frame. What is here is written on the graphics queue in its turn, and read on the other.
+pub(super) struct Kept {
+    buffer: ID3D12Resource,
+    va: u64,
+    used: u64,
+    /// Of the call that goes on: where the engine has each, and where it is here.
+    these: Vec<(u64, u64)>,
+}
+
+impl Kept {
+    /// (A frame has 5,200 instances of 64 bytes; the queues are never two frames apart, for the graphics queue waits in front of its rays.)
+    const BYTES: u64 = 8 << 20;
+}
+
 /// A structure the engine wants built.
 struct Job {
     of: Inputs,
@@ -119,7 +135,7 @@ impl Recorder {
     pub(crate) unsafe fn make_small(&mut self, from: &[u64], to: &[u64]) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if from.is_empty() || !self.shared().rays.on() || !self.begin_beside() {
+            if from.is_empty() || !self.shared().rays.on() || !self.begin_beside(&[]) {
                 return;
             }
             let r = self.shared();
@@ -137,7 +153,7 @@ impl Recorder {
                     r.why("a structure to be made smaller that was not built for it");
                     self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
                     // (That may have ended the list.)
-                    if !self.begin_beside() {
+                    if !self.begin_beside(&[]) {
                         return;
                     }
                     list = self.list();
@@ -158,12 +174,12 @@ impl Recorder {
 
     /// Begins a list for work on structures alone: on the queue beside the engine's, if there is one, with everything before it in one that ends here. That
     /// queue goes on when the graphics queue is through with what it had until now; the graphics queue draws on, and waits for it in front of the first list
-    /// with rays in it. (On an RX 6800 the builds take 2 ms of a frame, between skinning and the shadow maps, some twenty lists before the first ray.) Whoever
+    /// with rays in it. The instances `jobs` are made of are kept as they are now ([`Kept`]). (On an RX 6800 the builds take 2 ms of a frame, between skinning and the shadow maps, some twenty lists before the first ray.) Whoever
     /// calls it sets [`Self::other`] back.
     ///
     /// # Safety
     /// As [`Recorder::begin`].
-    unsafe fn begin_beside(&mut self) -> bool {
+    unsafe fn begin_beside(&mut self, jobs: &[Job]) -> bool {
         // SAFETY: the caller's.
         unsafe {
             if self.compute_queue || !self.shared().lists.beside() {
@@ -174,13 +190,22 @@ impl Recorder {
                 }
                 return begun;
             }
-            if self.open.as_ref().is_none_or(|o| !o.beside) {
+            if let Some(kept) = &mut self.kept {
+                kept.these.clear();
+            }
+            let instances = |j: &&Job| j.of.kind == TOP && j.of.count != 0;
+            if self.open.as_ref().is_none_or(|o| !o.beside) || jobs.iter().any(|j| instances(&j)) {
                 self.other = false;
                 if !self.begin() {
                     return false;
                 }
                 // (What went before is waited for by the signal behind it, whether this list has anything in it or not.)
                 self.barriers();
+                for job in jobs.iter().filter(instances) {
+                    if let Err(why) = self.keep(job.of.at, 64 * u64::from(job.of.count)) {
+                        self.r.why(&why);
+                    }
+                }
                 self.end();
             }
             self.other = true;
@@ -188,6 +213,41 @@ impl Recorder {
             self.other = begun;
             begun
         }
+    }
+
+    /// Has the graphics queue copy a list of instances to where the queue beside it finds it ([`Kept`]).
+    unsafe fn keep(&mut self, engines: u64, bytes: u64) -> Result<(), String> {
+        let r = self.shared();
+        if self.on_card(engines, bytes) == 0 {
+            return Ok(());
+        }
+        if self.kept.is_none() {
+            let buffer = rays::own_buffer(&r.device, Kept::BYTES)?;
+            // SAFETY: a plain question.
+            let va = unsafe { buffer.GetGPUVirtualAddress() };
+            self.kept = Some(Kept { buffer, va, used: 0, these: Vec::new() });
+        }
+        let list = self.list();
+        self.tracker.emit(&list);
+        let kept = self.kept.as_mut().expect("just made");
+        if bytes > Kept::BYTES {
+            return Err("more instances than there is room to keep".into());
+        }
+        let at = if kept.used + bytes > Kept::BYTES { 0 } else { kept.used };
+        kept.used = (at + bytes).next_multiple_of(256);
+        kept.these.push((engines, kept.va + at));
+        let (mut from, mut to, mut left) = (r.space.title_address(engines), at, bytes);
+        while left != 0 {
+            let (buffer, place) = r.space.place_of_any(from).ok_or("instances outside the title's space")?;
+            let run = r.space.run(from, left);
+            // SAFETY: the caller's list; runs inside live buffers.
+            unsafe { list.CopyBufferRegion(&kept.buffer, to, buffer, place, run) };
+            (from, to, left) = (from + run, to + run, left - run);
+        }
+        self.worked = true;
+        // (Whoever writes there next on this queue waits for the copy.)
+        self.tracker.copies();
+        Ok(())
     }
 
     /// The list that is open reads structures or what lies beside them.
@@ -251,7 +311,7 @@ impl Recorder {
     unsafe fn structures(&mut self, jobs: &[Job]) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if jobs.is_empty() || !self.shared().rays.on() || !self.begin_beside() {
+            if jobs.is_empty() || !self.shared().rays.on() || !self.begin_beside(jobs) {
                 return;
             }
             let r = self.shared();
@@ -364,7 +424,8 @@ impl Recorder {
         let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
 
         // Where everything is, before anything is written down of it.
-        let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
+        let kept = self.kept.as_ref().filter(|_| self.other).and_then(|k| k.these.iter().find(|t| t.0 == job.of.at)).map(|t| t.1);
+        let instances = if top { kept.unwrap_or_else(|| self.on_card(job.of.at, 64 * u64::from(job.of.count))) } else { 0 };
         if top && job.of.count != 0 && instances == 0 {
             return Err("a structure whose instances are nowhere".into());
         }
