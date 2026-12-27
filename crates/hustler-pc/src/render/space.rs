@@ -363,6 +363,8 @@ pub(crate) struct Space {
     frame: AtomicU64,
     arena: OnceLock<Arena>,
     pub(crate) counts: Counts,
+    /// Who fills which buffers.
+    fillers: Mutex<super::buffers::Fillers>,
 }
 
 /// Since the start.
@@ -522,7 +524,7 @@ impl Space {
             return Err("the processor cannot write this card's memory in place (resizable BAR is off)".into());
         }
         let second = second();
-        Ok(Space {
+        Ok(Space { fillers: Mutex::default(),
             second_from: second.as_ref().map_or(0, |s| s.from),
             device: device.clone(),
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
@@ -553,6 +555,10 @@ impl Space {
             arena: OnceLock::new(),
             counts: Counts::default(),
         })
+    }
+
+    pub(crate) fn fillers(&self) -> MutexGuard<'_, super::buffers::Fillers> {
+        self.fillers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Who puts the memory there: queues that run lists wait for it ([`Mapper::wanted`]).

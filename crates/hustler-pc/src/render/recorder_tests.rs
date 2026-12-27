@@ -41,6 +41,8 @@ struct Ran {
     /// Structures are built on a queue beside the graphics queue whatever `HUSTLER_TEST_BESIDE` says, and as late as can be: what goes there waits here until a list
     /// with rays in it comes.
     late: Option<Vec<Open>>,
+    /// Lists that need not wait for the graphics queue.
+    early: usize,
 }
 
 struct AtOnce {
@@ -63,12 +65,14 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, rays: false })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false })
         }
     }
     fn send(&self, open: Open, token: usize) {
         let first = {
-            let late = &mut self.ran.lock().unwrap().late;
+            let mut ran = self.ran.lock().unwrap();
+            ran.early += usize::from(open.early);
+            let late = &mut ran.late;
             if let Some(late) = late
                 && open.beside
             {

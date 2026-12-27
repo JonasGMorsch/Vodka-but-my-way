@@ -38,9 +38,9 @@ pub(crate) const INSTANCES: u64 = 6;
 pub(crate) const UNPACKING: u64 = 7;
 pub(crate) const SMALLER: u64 = 8;
 
-/// What the frame's structures were made of, for the file of single frames: built, their triangles, brought up to date, their triangles, instances, made smaller. (Counted
+/// What the frame's structures were made of, for the file of single frames: built, their triangles, brought up to date, their triangles, instances, made smaller, built early. (Counted
 /// where they are recorded: about two frames before their times are in the file.)
-pub(crate) static MADE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static MADE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
@@ -402,7 +402,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, rays: false };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };

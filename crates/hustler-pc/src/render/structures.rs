@@ -34,7 +34,11 @@ impl Kept {
     const BYTES: u64 = 8 << 20;
 }
 
+/// `LARP_PC_RAYS_EARLY=0` (live): every structure waits for all the graphics queue had before it.
+static EARLY: Live = Live::new("LARP_PC_RAYS_EARLY");
+
 /// A structure the engine wants built.
+#[derive(Clone, Copy)]
 struct Job {
     of: Inputs,
     to: u64,
@@ -312,8 +316,43 @@ impl Recorder {
     unsafe fn structures(&mut self, jobs: &[Job]) {
         // SAFETY: the caller's, all the way down.
         unsafe {
+            if self.compute_queue || !self.shared().lists.beside() || EARLY.get() == Some(0) {
+                return self.structures_of(jobs, false);
+            }
+            let (early, others): (Vec<Job>, Vec<Job>) = jobs.iter().copied().partition(|j| self.needs_nothing(j));
+            self.structures_of(&early, true);
+            self.structures_of(&others, false);
+        }
+    }
+
+    /// A structure that is new and made of nothing but what the processor alone fills: the card need not have done anything of this frame before it is built.
+    /// (Two in three are, with most of the triangles, in frames in which much is new: up to 8 ms of building. Skinned ones and those of instances are not.)
+    unsafe fn needs_nothing(&self, job: &Job) -> bool {
+        let r = self.shared();
+        if job.of.kind == TOP || job.again || !matches!(r.rays.at(job.to), Some((_, None))) {
+            return false;
+        }
+        // SAFETY: the caller's: geometry the engine has described.
+        let all = unsafe { job.of.geometries() };
+        let fillers = r.space.fillers();
+        let alone = |at: u64, len: u64| len == 0 || fillers.processor_alone(r.space.title_address(at), len);
+        !all.is_empty()
+            && all.iter().all(|g| {
+                let ([numbers, corners], head) = (g.bytes(), if g.small() { SMALL_HEAD } else { 0 });
+                alone(g.corners_at() - head, head + corners) && (g.counts().0 == 0 || alone(g.numbers_at(), numbers))
+            })
+    }
+
+    /// Builds them, `early`: in a list that does not wait for the graphics queue.
+    unsafe fn structures_of(&mut self, jobs: &[Job], early: bool) {
+        // SAFETY: the caller's, all the way down.
+        unsafe {
             if jobs.is_empty() || !self.shared().rays.on() || !self.begin_beside(jobs) {
                 return;
+            }
+            if early && let Some(open) = &mut self.open {
+                open.early = true;
+                clock::MADE[6].fetch_add(jobs.len() as u64, Relaxed);
             }
             let r = self.shared();
             let mut batch = Batch::default();
@@ -333,6 +372,10 @@ impl Recorder {
                 }
             }
             self.finish(&mut batch);
+            if early {
+                // (What comes next may need more.)
+                self.end();
+            }
             self.other = false;
             if listing::rays() {
                 for job in jobs.iter().filter(|j| j.of.kind == TOP) {

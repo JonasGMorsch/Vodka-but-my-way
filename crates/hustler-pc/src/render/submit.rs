@@ -321,9 +321,11 @@ impl Submission {
         }
     }
 
-    /// The list runs on the queue beside the engine's, as soon as queue `which` is through with all it was given so far.
+    /// The list runs on the queue beside the engine's, as soon as queue `which` is through with all it was given so far (an [`Open::early`] one: at once).
     fn aside(&self, which: usize, g: &mut Going, open: Open) {
-        self.flush(which, g);
+        if !open.early {
+            self.flush(which, g);
+        }
         let kind = {
             let pair = &mut lock(&self.pairs)[open.number];
             pair.sent = true;
@@ -338,11 +340,13 @@ impl Submission {
         super::listing::ran(open.name, BESIDE);
         labels::went("run", BESIDE, open.name, 0);
         let mut other = lock(&card.going);
-        let n = self.given.1.fetch_add(1, Relaxed) + 1;
-        // SAFETY: fences that live as long as `self`. (If one fails the device is gone, and the next call says it.)
-        unsafe {
-            let _ = self.cards[which].queue.Signal(&self.given.0, n);
-            let _ = card.queue.Wait(&self.given.0, n);
+        if !open.early {
+            let n = self.given.1.fetch_add(1, Relaxed) + 1;
+            // SAFETY: fences that live as long as `self`. (If one fails the device is gone, and the next call says it.)
+            unsafe {
+                let _ = self.cards[which].queue.Signal(&self.given.0, n);
+                let _ = card.queue.Wait(&self.given.0, n);
+            }
         }
         other.group.push(Some(list));
         other.ran.push((open.number, open.marks));
@@ -645,7 +649,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, rays: false });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -656,7 +660,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, rays: false })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false })
     }
 
     fn send(&self, open: Open, token: usize) {

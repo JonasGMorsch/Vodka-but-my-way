@@ -341,6 +341,39 @@ fn instances_are_built_as_they_were_when_the_engine_asked() {
     s.d.quiet();
 }
 
+/// What only the processor fills is built without waiting for the graphics queue; what the card may write, what is there already and instances are not.
+#[test]
+fn what_the_processor_alone_fills_is_built_early() {
+    let Some(mut s) = Scene::new() else { return };
+    s.d.r.rays.wait(false);
+    s.d.ran.lock().unwrap().late = Some(Vec::new());
+    let early = |s: &Scene| s.d.ran.lock().unwrap().early;
+    let own = s.packed(0);
+    let (a, a_at) = s.record(4, &[own], 0);
+    let (b, b_at) = s.record(4, &[own], 0);
+    // (All of the test's memory is one buffer.)
+    s.d.r.space.fillers().made(1, HIGH, 1 << 20, false);
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[0]) };
+    assert_eq!(early(&s), 1);
+    // The card writes in it, somewhere, and then all over it.
+    s.d.r.space.fillers().made(2, HIGH + (1 << 20), 4, true);
+    s.d.r.space.fillers().made(1, HIGH, 1 << 20, true);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[b], &[b_at], &[0]) };
+    assert_eq!(early(&s), 1);
+    s.d.r.space.fillers().made(1, HIGH, 1 << 20, false);
+    // Built anew where one is there: rays of the frame before may still go through that.
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[0]) };
+    s.top(&[(0.0, 1, a_at)]);
+    assert_eq!((early(&s), s.hits()[0].what / 10000), (1, 1));
+    s.top(&[(0.0, 2, b_at)]);
+    assert_eq!(s.hits()[0].what / 10000, 2);
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
 /// A table that names an address where one of triangles lies by now, and one of more instances than its memory has room for: rays hit nothing, and the card
 /// comes back.
 #[test]

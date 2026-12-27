@@ -75,6 +75,8 @@ pub(crate) struct Open {
     pub(crate) crumbs: Vec<String>,
     /// It is for the queue beside the engine's, on which structures for rays are built while the graphics queue draws ([`Lists::beside`]).
     pub(crate) beside: bool,
+    /// Nothing in it needs anything the engine's queue does: it need not wait for that.
+    pub(crate) early: bool,
     /// Something in it wants what was built there: it waits for that.
     pub(crate) rays: bool,
 }

@@ -165,6 +165,39 @@ fn a_batch_ends_when_what_ran_beside_it_is_through_and_the_queue_goes_on() {
     b.quiet();
 }
 
+/// What needs nothing of the graphics queue runs beside it while that has not come so far; what needs something waits, also behind such a list.
+#[test]
+fn what_needs_nothing_of_the_graphics_queue_does_not_wait_for_it() {
+    let Some(b) = Bench::new() else { return };
+    let done = Arc::new(Word::default());
+    b.put(&[7, 0, 8, 0, 0, 0]);
+    // SAFETY: a fence of the test's, which the graphics queue waits for in front of everything.
+    let gate: ID3D12Fence = unsafe {
+        let gate: ID3D12Fence = b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        b.s.cards[0].queue.Wait(&gate, 1).unwrap();
+        gate
+    };
+    let of = |order: Order, early: bool| match order {
+        Order::Run(o) => Order::Run(Open { beside: true, early, ..o }),
+        _ => unreachable!(),
+    };
+    // 2 -> 4 on the graphics queue, which stands still; beside it 0 -> 1 at once, and 4 -> 5 behind it.
+    b.s.go(0, vec![b.copy(false, 2, 4), of(b.copy(true, 0, 1), true), of(b.copy(true, 4, 5), false)]);
+    b.s.signal(0, &done, 1);
+    let beside = &b.s.cards[BESIDE];
+    // SAFETY: a plain question.
+    b.until("the early one", || unsafe { beside.done.GetCompletedValue() } == 1);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    // SAFETY: as above.
+    assert_eq!((unsafe { beside.done.GetCompletedValue() }, done.now()), (1, 0), "the other one waits, and nobody is told of anything");
+    // SAFETY: as above.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("all of it", || done.now() == 1);
+    assert_eq!(b.has(6), [7, 7, 8, 0, 8, 8]);
+    b.quiet();
+}
+
 #[test]
 fn queues_wait_for_each_others_words_whichever_comes_first() {
     let Some(b) = Bench::new() else { return };

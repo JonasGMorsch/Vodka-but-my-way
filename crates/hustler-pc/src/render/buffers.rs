@@ -29,6 +29,8 @@ struct Seen {
 
 /// Its bind bit for constants: the object then has a view record of its own.
 const CONSTANTS: u16 = 4;
+/// The card may write to it.
+const TO_WRITE_BY_CARD: u16 = 0x80;
 /// A buffer of fewer bytes is copied sooner than looked at.
 const SMALL: u64 = 8 << 10;
 static KNOWN: Live = Live::new("LARP_PC_KNOWN_BUFFERS");
@@ -68,6 +70,48 @@ impl Seen {
     /// The processor and the card see each other's writes in this memory.
     fn coherent(&self) -> bool {
         self.flags & 3 >= 2
+    }
+}
+
+/// Who fills which bytes, by the engine's own word: the processor alone, or the card as well. (What nobody made a buffer of is not in here.)
+#[derive(Default)]
+pub(crate) struct Fillers {
+    by_object: HashMap<usize, (u64, bool)>,
+    by_processor: BTreeMap<(u64, usize), u64>,
+    by_card: BTreeMap<(u64, usize), u64>,
+    /// The most bytes a buffer of the card's ever had.
+    longest: u64,
+}
+
+impl Fillers {
+    pub(crate) fn made(&mut self, object: usize, address: u64, len: u64, by_card: bool) {
+        self.gone(object);
+        self.by_object.insert(object, (address, by_card));
+        if by_card {
+            self.longest = self.longest.max(len);
+            self.by_card.insert((address, object), len);
+        } else {
+            self.by_processor.insert((address, object), len);
+        }
+    }
+
+    fn gone(&mut self, object: usize) {
+        if let Some((address, by_card)) = self.by_object.remove(&object) {
+            if by_card { &mut self.by_card } else { &mut self.by_processor }.remove(&(address, object));
+        }
+    }
+
+    fn all_gone(&mut self, address: u64, len: u64) {
+        let all = (address, 0)..(address.saturating_add(len.max(1)), 0);
+        let objects: Vec<usize> = self.by_processor.range(all.clone()).chain(self.by_card.range(all)).map(|((_, object), _)| *object).collect();
+        objects.into_iter().for_each(|o| self.gone(o));
+    }
+
+    /// All these bytes lie in one buffer that only the processor fills, and none in one the card may write.
+    pub(crate) fn processor_alone(&self, address: u64, len: u64) -> bool {
+        let end = address + len.max(1);
+        self.by_processor.range(..=(address, usize::MAX)).rev().take(32).any(|((a, _), n)| a + n >= end)
+            && !self.by_card.range((address.saturating_sub(self.longest), 0)..(end, 0)).any(|((a, _), n)| a + n > address)
     }
 }
 
@@ -262,6 +306,7 @@ impl Buffers {
             }
             return;
         }
+        self.space.fillers().made(object, s.address, s.len, s.bind & TO_WRITE_BY_CARD != 0);
         let shown = if s.coherent() && self.may_be_shown(&s) {
             match self.space.show(s.address, s.len, Wants::Buffer) {
                 Ok(true) => {
@@ -348,7 +393,6 @@ impl Buffers {
         self.counts.parts.fetch_add(u64::from(part), Relaxed);
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
-        const TO_WRITE_BY_CARD: u16 = 0x80;
         let marks = super::MARKS.get().filter(|_| len >= SMALL && s.bind & TO_WRITE_BY_CARD == 0 && KNOWN.get() != Some(0));
         match marks {
             // SAFETY: the memory of the lock, or the part of it that was written.
@@ -380,6 +424,7 @@ impl Buffers {
     }
 
     fn let_go(&self, object: usize) -> bool {
+        self.space.fillers().gone(object);
         let both = self.in_place().remove(&object);
         if let Some((address, len)) = both {
             self.space.no_longer(address, len);
@@ -394,6 +439,7 @@ impl Buffers {
 
     /// Streamed memory goes back: the buffers that lie in it are gone, whatever becomes of their objects.
     pub(crate) fn streamed_out(&self, address: u64, len: u64) {
+        self.space.fillers().all_gone(address, len);
         let gone: Vec<(u64, u64)> = {
             let mut b = self.books();
             let objects: Vec<usize> = b.by_address.range((address, 0)..(address + len.max(1), 0)).map(|((_, object), _)| *object).collect();
@@ -504,6 +550,26 @@ mod tests {
         put(at + 0x30, object);
         put(at + 0x3c, mode);
         l
+    }
+
+    #[test]
+    fn it_is_known_what_the_processor_alone_fills() {
+        let mut f = Fillers::default();
+        f.made(1, 1000, 500, false);
+        f.made(2, 1200, 100, false);
+        f.made(3, 1500, 500, true);
+        assert!(f.processor_alone(1000, 500) && f.processor_alone(1250, 200) && f.processor_alone(1499, 0));
+        assert!(!f.processor_alone(1400, 101) && !f.processor_alone(1600, 4) && !f.processor_alone(999, 4) && !f.processor_alone(5000, 4));
+        // The card writes in the middle of it.
+        f.made(4, 1100, 10, true);
+        assert!(!f.processor_alone(1000, 101) && f.processor_alone(1000, 100) && f.processor_alone(1110, 50));
+        // The same object is another buffer now; memory that went back takes what lay there along.
+        f.made(4, 9000, 10, false);
+        assert!(f.processor_alone(1000, 500) && f.processor_alone(9000, 10));
+        f.all_gone(1000, 300);
+        assert!(!f.processor_alone(1000, 4) && f.processor_alone(9000, 10));
+        f.gone(4);
+        assert!(!f.processor_alone(9000, 10) && f.by_object.len() == 1);
     }
 
     #[test]
