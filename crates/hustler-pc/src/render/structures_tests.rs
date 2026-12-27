@@ -364,11 +364,17 @@ fn what_the_processor_alone_fills_is_built_early() {
     unsafe { s.d.rec.build(&[b], &[b_at], &[0]) };
     assert_eq!(early(&s), 1);
     s.d.r.space.fillers().made(1, HIGH, 1 << 20, false);
+    // One that need not wait, right behind: it does not take the one before along.
+    let (c, c_at) = s.record(4, &[own], 0);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[c], &[c_at], &[0]) };
+    let lists: Vec<bool> = s.d.ran.lock().unwrap().late.iter().flatten().map(|o| o.early).collect();
+    assert_eq!(lists, [true, false, true]);
     // Built anew where one is there: rays of the frame before may still go through that.
     // SAFETY: as above.
     unsafe { s.d.rec.build(&[a], &[a_at], &[0]) };
     s.top(&[(0.0, 1, a_at)]);
-    assert_eq!((early(&s), s.hits()[0].what / 10000), (1, 1));
+    assert_eq!((early(&s), s.hits()[0].what / 10000), (2, 1));
     s.top(&[(0.0, 2, b_at)]);
     assert_eq!(s.hits()[0].what / 10000, 2);
     s.d.rec.segment();

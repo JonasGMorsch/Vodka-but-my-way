@@ -167,6 +167,8 @@ struct Going {
     signalled: u64,
     /// Of the graphics queue: the signal behind the last list beside it, and that of the last it waited for.
     beside: [u64; 2],
+    /// Lists for the queue beside it that wait for this one, each with the signal it waits for (which is on its way already): early ones go in front of them.
+    held: Vec<(Open, u64)>,
     /// The words it waited for so far, each with the last value: what the engine had the card wait for before it reads what the processor writes.
     words: Vec<(u64, u64)>,
     /// How many batches ended since the last list beside it was given, none of them with rays.
@@ -325,6 +327,7 @@ impl Submission {
                 Order::Note { address, value } => g.notes.push((address, value)),
             }
         }
+        self.let_go(&mut g);
     }
 
     /// The list runs on the queue beside the engine's, as soon as queue `which` is through with all it was given so far. (An [`Open::early`] one: as soon as
@@ -346,19 +349,32 @@ impl Submission {
         super::between::sent(&open.list);
         super::listing::ran(open.name, BESIDE);
         labels::went("run", BESIDE, open.name, 0);
-        let mut other = lock(&card.going);
         if open.early {
-            // (Lists go to the card before the processor is through with what they read: the engine has the queue wait for a word once a frame. Without this
-            // structures were built of triangles that were not there yet, 12/27, session q13: rays took up to ten times as long.)
+            // (Lists go to the card before the processor is through with what they read: the engine has the queue wait for a word once a frame.)
             g.words.iter().for_each(|&(address, value)| self.signals.wait(&card.queue, address, value));
+            self.runs_beside(g, open, list);
         } else {
             let n = self.given.1.fetch_add(1, Relaxed) + 1;
-            // SAFETY: fences that live as long as `self`. (If one fails the device is gone, and the next call says it.)
-            unsafe {
-                let _ = self.cards[which].queue.Signal(&self.given.0, n);
-                let _ = card.queue.Wait(&self.given.0, n);
+            // SAFETY: a fence that lives as long as `self`. (If it fails the device is gone, and the next call says it.)
+            let _ = unsafe { self.cards[which].queue.Signal(&self.given.0, n) };
+            g.held.push((open, n));
+        }
+    }
+
+    /// Those that were held back for early ones go to the queue beside.
+    fn let_go(&self, g: &mut Going) {
+        for (open, n) in std::mem::take(&mut g.held) {
+            // SAFETY: as above.
+            let _ = unsafe { self.cards[BESIDE].queue.Wait(&self.given.0, n) };
+            // (Seen to be one of these when it came.)
+            if let Ok(list) = open.list.cast::<ID3D12CommandList>() {
+                self.runs_beside(g, open, list);
             }
         }
+    }
+
+    fn runs_beside(&self, g: &mut Going, open: Open, list: ID3D12CommandList) {
+        let mut other = lock(&self.cards[BESIDE].going);
         other.group.push(Some(list));
         other.ran.push((open.number, open.marks));
         self.counts.ran[BESIDE].fetch_add(1, Relaxed);
@@ -368,6 +384,7 @@ impl Submission {
 
     /// Queue `which` goes on when all that was sent beside it is done.
     fn caught_up(&self, which: usize, g: &mut Going) {
+        self.let_go(g);
         let [last, seen] = g.beside;
         if last > seen {
             self.flush(which, g);
@@ -420,6 +437,7 @@ impl Submission {
         let mut g = lock(&self.cards[which].going);
         // (What a frame used is given back some frames after its end: nothing of it runs on beside that. The engine is told only when both are through; the queue
         // itself goes on. It stood still here until 12/27/2026, 1.3 ms of every frame, with shadow maps and more to draw before the first ray.)
+        self.let_go(&mut g);
         g.ended += 1;
         if AHEAD.get() == Some(0) || g.ended > BATCHES {
             self.caught_up(which, &mut g);

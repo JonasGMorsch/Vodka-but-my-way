@@ -181,8 +181,8 @@ fn what_needs_nothing_of_the_graphics_queue_does_not_wait_for_it() {
         Order::Run(o) => Order::Run(Open { beside: true, early, ..o }),
         _ => unreachable!(),
     };
-    // 2 -> 4 on the graphics queue, which stands still; beside it 0 -> 1 at once, and 4 -> 5 behind it.
-    b.s.go(0, vec![b.copy(false, 2, 4), of(b.copy(true, 0, 1), true), of(b.copy(true, 4, 5), false)]);
+    // 2 -> 4 on the graphics queue, which stands still; beside it 4 -> 5 behind it, and 0 -> 1 at once, though it comes later.
+    b.s.go(0, vec![b.copy(false, 2, 4), of(b.copy(true, 4, 5), false), of(b.copy(true, 0, 1), true)]);
     b.s.signal(0, &done, 1);
     let beside = &b.s.cards[BESIDE];
     // SAFETY: a plain question.

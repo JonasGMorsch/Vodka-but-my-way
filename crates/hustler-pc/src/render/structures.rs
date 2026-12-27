@@ -432,6 +432,10 @@ impl Recorder {
     unsafe fn structures_of(&mut self, jobs: &[Job], early: bool) {
         // SAFETY: the caller's, all the way down.
         unsafe {
+            if early && !jobs.is_empty() && self.open.as_ref().is_some_and(|o| o.beside) {
+                // (That one has what waits for the graphics queue in it: skinned ones, of the call before. 12/27, q13 and q14: they were built before their skinning.)
+                self.end();
+            }
             if jobs.is_empty() || !self.shared().rays.on() || !self.begin_beside(jobs) {
                 return;
             }
