@@ -34,8 +34,8 @@ impl Kept {
     const BYTES: u64 = 8 << 20;
 }
 
-/// `LARP_PC_RAYS_EARLY=1` (live): what [`Recorder::needs_nothing`] does not wait for the graphics queue. OFF: it closes the last of that queue's wait, but some structures
-/// are built of triangles that are not there yet and stay wrong until they go (12/27, q13 and q14: rays take up to ten times as long, 28.8 frames a second against 33).
+/// `LARP_PC_RAYS_EARLY=0` (live): every structure waits for all the graphics queue had before it, also what [`Recorder::needs_nothing`]. (With it that queue stands still for
+/// 0.17 ms of a frame at 3840x2160, 12/27, session q16; before 0.6.)
 pub(super) static EARLY: Live = Live::new("LARP_PC_RAYS_EARLY");
 
 /// `LARP_PC_RAYS_EARLY_CHECK=1` (a tool): what [`Recorder::needs_nothing`] is looked at when its build is recorded and three frames later, in the title's memory and in the
@@ -400,7 +400,7 @@ impl Recorder {
     unsafe fn structures(&mut self, jobs: &[Job]) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if self.compute_queue || !self.shared().lists.beside() || EARLY.get() != Some(1) {
+            if self.compute_queue || !self.shared().lists.beside() || EARLY.get() == Some(0) {
                 look_later(self.shared(), jobs.iter().filter(|j| self.needs_nothing(j)));
                 return self.structures_of(jobs, false);
             }
