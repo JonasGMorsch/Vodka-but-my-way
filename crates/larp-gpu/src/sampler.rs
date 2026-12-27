@@ -212,6 +212,15 @@ fn whole(mode: UpscalerBias, manual: bool, offset: bool) -> bool {
     mode == UpscalerBias::Sharp && !manual && !offset
 }
 
+/// The upscaler's bias as the direct renderer takes it: how many levels less than all of it are added; `None`: none of it.
+pub fn upscaler_bias_less() -> Option<f32> {
+    match upscaler_bias() {
+        UpscalerBias::Sharp => Some(0.0),
+        UpscalerBias::Soft => Some(1.0),
+        UpscalerBias::Off => None,
+    }
+}
+
 /// What [`ask_aniso16`] was given last.
 static ASKED_ANISO16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -272,7 +281,7 @@ const SEEN_MOST: usize = 32;
 /// Logs each distinct word 12 the title asks for once, with the primary bias
 /// it came with and the result. A change of the render scale brings a new one.
 fn note_secondary(primary: f32, secondary: f32, mode: UpscalerBias) {
-    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: larp_core::sync::Mutex<Vec<u32>> = larp_core::sync::Mutex::new(Vec::new());
     if secondary == 0.0 {
         return;
     }

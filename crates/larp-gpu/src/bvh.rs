@@ -18,7 +18,7 @@
 #[cfg(feature = "diagnostics")]
 use crate::copystat::CommandTiming;
 #[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
@@ -185,10 +185,40 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
     }
 }
 
+/// Whether the title's structure calls are logged too (`LARP_RT_BUILD_LOG` above its first 256).
+fn calls_logged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_BUILD_LOG").is_ok_and(|v| v.trim().parse::<u64>().is_ok_and(|n| n > 256)))
+}
+
+/// The return addresses over the hook.
+fn callers() -> String {
+    let mut frames = [std::ptr::null_mut(); 10];
+    // SAFETY: as many frames as the array has.
+    let n = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, 10, frames.as_mut_ptr(), std::ptr::null_mut())
+    };
+    frames[..usize::from(n)].iter().map(|f| format!("{:x}", *f as usize)).collect::<Vec<_>>().join(" ")
+}
+
+/// One line a call: the destinations of its `count` descriptions of `size` bytes, and who calls.
+fn call_log(what: &str, count: u32, descs: *const u8, size: usize, list: usize) {
+    if !calls_logged() {
+        return;
+    }
+    let mut dests = String::new();
+    for i in 0..count.min(64) as usize {
+        // SAFETY: the title's descriptions, `count` of them, the destination first.
+        let _ = std::fmt::Write::write_fmt(&mut dests, format_args!(" {:x}", unsafe { descs.add(i * size).cast::<u64>().read_unaligned() }));
+    }
+    tracing::info!("rt call: {what} list={list:x} n={count} to{dests} by {}", callers());
+}
+
 /// In place of `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
+    call_log("build", count, descs, 80, list);
     crate::rt::built(list, count, descs);
 }
 
@@ -198,6 +228,7 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
+    call_log("unpack", count, descs, 48, list);
     crate::rt::rehydrated(list, count, descs, cpu);
     0
 }
@@ -207,6 +238,9 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
+    if calls_logged() {
+        tracing::info!("rt call: copy list={list:x} {source:x}>{dest:x} mode={mode} by {}", callers());
+    }
     crate::rt::copied(list, dest, source, mode);
 }
 

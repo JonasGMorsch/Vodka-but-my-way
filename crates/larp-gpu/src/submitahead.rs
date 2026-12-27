@@ -1,4 +1,4 @@
-//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
+//! `LARP_SUBMIT_AHEAD` (default on, `0` off): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -43,17 +43,32 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex, OnceLock};
+use larp_core::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
+<<<<<<< HEAD
 /// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         if !larp_core::switch::is_on(std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref()) {
+=======
+/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+fn opted_value(v: &str) -> bool {
+    let v = v.trim();
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+}
+
+/// Whether submissions run ahead: on unless `LARP_SUBMIT_AHEAD` says
+/// otherwise (off in unit tests, which drive the title's own path).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !std::env::var("LARP_SUBMIT_AHEAD").map_or(!cfg!(test), |v| opted_value(&v)) {
+>>>>>>> v7/latest
             return false;
         }
         if !crate::host::late() {
@@ -61,7 +76,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+            "submit ahead (LARP_SUBMIT_AHEAD): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
@@ -150,11 +165,19 @@ fn add(i: usize, n: u64) {
 /// Spawns `larp-submit-ahead` once; returns false if spawning failed (calls run inline).
 fn started() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
-    *STARTED.get_or_init(|| match std::thread::Builder::new().name("larp-submit-ahead".into()).spawn(worker) {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(error = %e, "submit ahead (LARP_SUBMIT_AHEAD): failed to spawn worker thread; running inline");
-            false
+    *STARTED.get_or_init(|| {
+        // A list translated here can make the pipeline it needs.
+        let thread = if crate::list::thin_submit_helps() {
+            crate::pipeline::worker_builder()
+        } else {
+            std::thread::Builder::new()
+        };
+        match thread.name("larp-submit-ahead".into()).spawn(worker) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "submit ahead (LARP_SUBMIT_AHEAD): failed to spawn worker thread; running inline");
+                false
+            }
         }
     })
 }
@@ -311,8 +334,8 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, push, wait_all};
-    use std::sync::{Arc, Mutex};
+    use super::{Drain, Work, opted_value, push, wait_all};
+    use larp_core::sync::{Arc, Mutex};
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
     #[test]

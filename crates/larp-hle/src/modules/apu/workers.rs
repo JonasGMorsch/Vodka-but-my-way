@@ -3,7 +3,7 @@
 //! changing the normal job layout or reading clocks on the normal path.
 
 use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::modules::placement;
@@ -60,7 +60,7 @@ impl Config {
         static CONFIG: OnceLock<Config> = OnceLock::new();
         CONFIG.get_or_init(|| {
             let available = placement::effective_frame_threads();
-            let physical = placement::physical_fast_cores();
+            let physical = placement::total_fast_physical_cores();
             let cap = std::env::var("LARP_AUDIO_LOGICAL_CAP").ok();
             let config = Self::parse(available, physical, cap.as_deref(), timing_enabled());
             if config.timing || cap.is_some() {

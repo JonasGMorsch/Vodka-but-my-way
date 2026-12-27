@@ -4,7 +4,7 @@ use std::sync::atomic::{
     AtomicBool,
     Ordering::{Acquire, Release},
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use super::Retired;
 

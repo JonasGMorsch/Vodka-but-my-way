@@ -21,7 +21,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 
 use windows_sys::Win32::Foundation::SetLastError;
 

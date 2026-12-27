@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -117,8 +117,10 @@ pub(super) struct Memo {
 
 impl Memo {
     pub(super) fn configured() -> Option<Box<Self>> {
-        std::env::var_os("LARP_RT_PREBUILD_MEMO")
-            .is_some_and(|v| v == "1")
+        // On by default since the memo only reuses driver answers for equal
+        // build inputs and drops its cache on any discrepancy; set
+        // `LARP_RT_PREBUILD_MEMO=0` to disable it for A/B runs.
+        crate::perf_flags::default_on_flag(std::env::var("LARP_RT_PREBUILD_MEMO").ok().as_deref())
             .then(|| Box::new(Self::new()))
     }
 

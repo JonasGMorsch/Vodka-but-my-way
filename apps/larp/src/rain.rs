@@ -10,7 +10,7 @@
 //! F10 publishes a choice. Only the weather thread touches title memory.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 use larp_game::hooks::{Weather, WeatherGlobals};
 

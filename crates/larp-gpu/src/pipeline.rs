@@ -24,7 +24,13 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
+
+/// When the title's render phases were first built (the end of the launch's pipeline compile);
+/// `LARP_AUTO_ENTER` in the input layer presses A once after it.
+pub static RENDER_PHASES_BUILT: OnceLock<std::time::Instant> = OnceLock::new();
+/// When the launch's startup pipeline queue drained (warm cache: the menu then waits for the press).
+pub static STARTUP_DRAINED: OnceLock<std::time::Instant> = OnceLock::new();
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -107,6 +113,10 @@ impl<T> Default for Published<T> {
     }
 }
 
+// Keep the common translation inline. Optional variants only need storage
+// for a full translation if a pipeline actually uses them.
+type VariantSlot = OnceLock<Option<Box<Translated>>>;
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -124,9 +134,11 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement.
-    unreplaced: OnceLock<Option<Translated>>,
+    unreplaced: VariantSlot,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
-    quad: OnceLock<Option<Translated>>,
+    quad: VariantSlot,
+    /// Root signature budget fallbacks, indexed by whether the quad mask is active.
+    unpromoted: [VariantSlot; 2],
 }
 
 impl std::fmt::Debug for Shader {
@@ -237,6 +249,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 },
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                unpromoted: Default::default(),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -1505,7 +1518,7 @@ pub(crate) mod inline_cs {
         #[test]
         #[ignore = "requires a local created-shaders.bin, D3D12 device and DXIL validator"]
         fn inline_compute_offline_native_corpus() {
-            use std::sync::{Mutex, Once};
+            use larp_core::sync::{Mutex, Once};
 
             #[derive(Default, Debug)]
             struct Report {
@@ -1754,8 +1767,12 @@ impl Shader {
         if !enabled || self.container.is_empty() {
             return None;
         }
-        let slot = if quad { &self.quad } else { &self.translated };
-        shed_slot(slot, &self.container, quad, probe)
+        let t = if quad {
+            self.quad.get()?.as_deref()?
+        } else {
+            self.translated.get()?.as_ref()?
+        };
+        shed_slot(t, &self.container, quad, probe)
     }
     pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
         self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
@@ -1768,7 +1785,8 @@ impl Shader {
         if !enabled || self.container.is_empty() {
             return None;
         }
-        shed_slot(&self.unreplaced, &self.container, false, probe)
+        let t = self.unreplaced.get()?.as_deref()?;
+        shed_slot(t, &self.container, false, probe)
     }
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -1910,7 +1928,7 @@ impl Shader {
     #[inline(always)]
     pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.unreplaced.get() {
-            return t.as_ref();
+            return t.as_deref();
         }
         self.unreplaced_translated_slow()
     }
@@ -1918,7 +1936,7 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn unreplaced_translated_slow(&self) -> Option<&Translated> {
-        timed(&self.unreplaced, || {
+        timed_variant(&self.unreplaced, || {
             if self.container.is_empty() {
                 return None;
             }
@@ -1943,35 +1961,23 @@ impl Shader {
 
     /// The translation with no binding promoted out of its tables
     /// (`larp_shader::emit::with_promote_cbvs_disabled`) and no replacement:
-    /// the stage's smallest set of root parameters. Stored in a side table so
-    /// `struct Shader`'s layout stays unchanged across parallel workers.
+    /// the stage's smallest set of root parameters. The shared shader owns
+    /// both variants so a draw can read them without locking a global table.
     #[inline(always)]
     pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
         if self.container.is_empty() {
             return self.translated();
         }
-        static UNPROMOTED: std::sync::LazyLock<
-            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
-        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-        let slot: &'static OnceLock<Option<Translated>> = {
-            let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (self.hash.clone(), self.stage, quad);
-            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
-        };
-        if let Some(t) = slot.get() {
-            return t.as_ref();
+        if let Some(t) = self.unpromoted[usize::from(quad)].get() {
+            return t.as_deref();
         }
-        self.unpromoted_translated_slow(slot, quad)
+        self.unpromoted_translated_slow(quad)
     }
 
     #[cold]
     #[inline(never)]
-    fn unpromoted_translated_slow(
-        &self,
-        slot: &'static OnceLock<Option<Translated>>,
-        quad: bool,
-    ) -> Option<&'static Translated> {
-        timed(slot, || {
+    fn unpromoted_translated_slow(&self, quad: bool) -> Option<&Translated> {
+        timed_variant(&self.unpromoted[usize::from(quad)], || {
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!(
                 "shader translation (unpromoted fallback)",
@@ -2009,7 +2015,7 @@ impl Shader {
     #[inline(always)]
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.quad.get() {
-            return t.as_ref();
+            return t.as_deref();
         }
         self.quad_translated_slow()
     }
@@ -2017,7 +2023,7 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn quad_translated_slow(&self) -> Option<&Translated> {
-        timed(
+        timed_variant(
             &self.quad,
             || {
                 if self.stage != "pixel" || self.translated().is_none() {
@@ -2056,12 +2062,11 @@ impl Shader {
 
 /// Only a read of the persisted variant can justify dropping the held bytes.
 fn shed_slot(
-    slot: &OnceLock<Option<Translated>>,
+    t: &Translated,
     container: &[u8],
     quad: bool,
     probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
 ) -> Option<u64> {
-    let t = slot.get()?.as_ref()?;
     if t.replaced {
         return None;
     }
@@ -2083,13 +2088,16 @@ fn shed_slot(
 pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// `cell`'s translation, made by `init` on first use, its time counted in
-/// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
-    timed_result(cell, init).as_ref()
+fn timed_variant(
+    slot: &VariantSlot,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<&Translated> {
+    timed_result(slot, || init().map(Box::new)).as_deref()
 }
 
-fn timed_result(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> &Option<Translated> {
+/// `cell`'s translation, made by `init` on first use, its time counted in
+/// [`TRANSLATION_NS`] unless it was there already.
+fn timed_result<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> &Option<T> {
     if let Some(t) = cell.get() {
         return t;
     }
@@ -2160,6 +2168,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        unpromoted: Default::default(),
     }))
 }
 
@@ -2175,7 +2184,14 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
-    let stripped = !without && crate::shader_cache::postfx_strips(container).any();
+    let strips = crate::shader_cache::postfx_strips(container);
+    let stripped = !without && strips.any();
+    // A program whose screen effect is left out can still have a cheap
+    // stripped replacement (for example the 4K DoF composite, a discard when
+    // depth_of_field is off): prefer it over the full translated program.
+    if stripped && strips.dof && crate::shader_replace::apply_stripped(hash, stage, host).is_some() {
+        return Ok(true);
+    }
     if stripped && crate::shader_replace::has(hash, stage) {
         tracing::info!(
             stage,
@@ -3178,8 +3194,19 @@ mod shed_tests {
         let translated = OnceLock::new();
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
-        let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        let _ = quad_lock.set(quad.map(Box::new));
+        Shader {
+            stage,
+            hash: "0123456789abcdef".to_owned(),
+            cull: false,
+            container: container.to_vec(),
+            builder_spilled: OnceLock::new(),
+            translated,
+            compile_started: Default::default(),
+            unreplaced: OnceLock::new(),
+            quad: quad_lock,
+            unpromoted: Default::default(),
+        }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
@@ -3196,13 +3223,78 @@ mod shed_tests {
         assert!(shader.compile_started.translation.get().is_none());
         std::thread::scope(|scope| {
             for _ in 0..4 {
-                scope.spawn(|| assert!(std::ptr::eq(shader.translated().unwrap(), original)));
+                scope.spawn(|| {
+                    assert!(std::ptr::eq(shader.translated().unwrap(), original));
+                    let quad = timed_variant(&shader.quad, || Some(translated(vec![3], false))).unwrap();
+                    assert!(std::ptr::eq(shader.quad_translated().unwrap(), quad));
+                });
             }
         });
         assert_eq!(shader.compile_started.translation.get().is_some(), hot_flags_cache());
         assert_eq!(shader.shed_dxil_if_safe_with(false, true, &|_, _| Some(vec![1, 2])), Some(2));
         assert!(std::ptr::eq(shader.translated().unwrap(), original));
         assert!(original.dxil.lock().unwrap().is_none());
+        assert_eq!(shader.dxil_bytes(true, false).unwrap().as_ref(), &[3]);
+        assert_eq!(shader.shed_dxil_if_safe_with(true, true, &|_, quad| quad.then(|| vec![3])), Some(1));
+    }
+
+    #[test]
+    fn optional_slots_together_take_less_space_than_one_inline_slot() {
+        let shader = shader("pixel", b"test", None, None);
+        let optional = size_of_val(&shader.unreplaced)
+            + size_of_val(&shader.quad)
+            + size_of_val(&shader.unpromoted);
+        assert!(optional < size_of_val(&shader.translated));
+    }
+
+    #[test]
+    fn unpromoted_variants_belong_to_the_shader_and_mask() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let a = shader("pixel", b"first", None, None);
+        let b = shader("pixel", b"second", None, None);
+        // The fixtures have the same short hash and stage.
+        let cases = [(&a, false, 1), (&a, true, 2), (&b, false, 3)];
+        for (s, quad, byte) in cases {
+            let slot = &s.unpromoted[usize::from(quad)];
+            assert!(slot.get().is_none());
+            timed_variant(slot, || Some(translated(vec![byte], false))).unwrap();
+        }
+        for (s, quad, byte) in cases {
+            assert_eq!(
+                s.dxil_bytes_for(quad, false, true).unwrap().as_ref(),
+                &[byte]
+            );
+            rebalance(s.unpromoted_translated(quad).unwrap());
+        }
+
+        let synthetic = shader("pixel", b"", Some(translated(vec![4], false)), None);
+        assert_eq!(
+            synthetic
+                .dxil_bytes_for(false, false, true)
+                .unwrap()
+                .as_ref(),
+            &[4]
+        );
+        assert!(synthetic.unpromoted.iter().all(|slot| slot.get().is_none()));
+        rebalance(synthetic.translated().unwrap());
+    }
+
+    #[test]
+    fn failed_variant_is_shared_across_workers() {
+        let slot = VariantSlot::new();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let result = timed_variant(&slot, || {
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                        None
+                    });
+                    assert!(result.is_none());
+                });
+            }
+        });
+        assert_eq!(attempts.into_inner(), 1);
     }
 
     #[test]
@@ -3297,7 +3389,11 @@ mod shed_tests {
         rebalance(s.quad_translated().unwrap());
 
         let r = shader("pixel", b"fallback", Some(translated(vec![3], true)), None);
-        assert!(r.unreplaced.set(Some(translated(vec![4], false))).is_ok());
+        assert!(
+            r.unreplaced
+                .set(Some(Box::new(translated(vec![4], false))))
+                .is_ok()
+        );
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &missing), None);
         assert_eq!(r.dxil_bytes_with(false, true, &unexpected).unwrap().as_ref(), &[4]);
         let persisted = |container: &[u8], quad: bool| {

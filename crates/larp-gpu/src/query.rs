@@ -11,7 +11,7 @@
 //! the resolving list has run (`crate::list` `resolve_queries`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
@@ -190,7 +190,7 @@ const OPEN_MOST: usize = 64;
 /// A host list's occlusion queries (`crate::host::HostList::queries`).
 #[derive(Default)]
 pub(crate) struct OnList {
-    state: std::sync::Mutex<Queries>,
+    state: larp_core::sync::Mutex<Queries>,
     /// A title query is open on the list: its draws are told
     /// ([`drawn`]).
     open: std::sync::atomic::AtomicBool,
@@ -764,8 +764,8 @@ static DEEPEST: AtomicU64 = AtomicU64::new(0);
 /// The host pipelines and targets of draws inside queries, by description
 /// (since the last report).
 #[cfg(feature = "diagnostics")]
-static INSIDE: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static INSIDE: larp_core::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn count(at: usize, n: u64) {
     #[cfg(feature = "diagnostics")]

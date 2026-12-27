@@ -75,7 +75,7 @@
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use larp_core::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -757,6 +757,15 @@ static NO_CAR_MASK: AtomicU64 = AtomicU64::new(0);
 static FEATURES: AtomicU64 = AtomicU64::new(0);
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the planes over the picture still match those copies were made
+/// for, without collecting the current planes' keys.
+fn same_over(
+    made_for: &[((u64, u32, i32), DXGI_FORMAT)],
+    now: impl ExactSizeIterator<Item = ((u64, u32, i32), DXGI_FORMAT)>,
+) -> bool {
+    made_for.len() == now.len() && made_for.iter().copied().eq(now)
+}
+
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
@@ -770,7 +779,10 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+        Ok(()) => made.inspect(|t| {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
+            crate::residency_priority::set_resource(&host.device, t, crate::residency_priority::Priority::Critical);
+        }),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1147,6 +1159,8 @@ pub(crate) struct XefgInputs {
     pub(crate) vectors_jittered: bool,
     pub(crate) vectors_at_output: bool,
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+    /// Held, no later frame's inputs are copied into `depth` and `vectors`.
+    pub(crate) pair: Box<dyn std::any::Any + Send>,
 }
 
 /// What neural rendering ([`crate::dlss::nr`]) reads of the frame the title
@@ -1230,6 +1244,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_jittered: i.vectors_jittered,
         vectors_at_output: i.vectors_at_output,
         camera,
+        pair: Box::new(i.copies.clone()),
     })
 }
 
@@ -1400,8 +1415,8 @@ struct Pictures {
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
+    /// Resource dimensions and format, and the format used to view each plane.
+    over_for: Vec<((u64, u32, i32), DXGI_FORMAT)>,
 }
 
 /// What FSR's context is made for: one is made again when any of it
@@ -1943,9 +1958,10 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
+        if let Some(p) = &self.pictures
+            && p.made_for == key
+            && p.generated.len() == count
+            && same_over(&p.over_for, over.iter().map(|(plane, viewed)| (describe(&plane.texture).1, *viewed)))
         {
             return Some(p.clone());
         }
@@ -1964,13 +1980,14 @@ impl Presenting {
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
-            .zip(over)
-            .map(|(mut desc, plane)| {
+        let mut over_for = Vec::with_capacity(over.len());
+        let over = over.iter()
+            .map(|(plane, viewed)| {
+                let (mut desc, key) = describe(&plane.texture);
+                over_for.push((key, *viewed));
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+                Some((texture(&desc, OVER_REST)?, *viewed))
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
@@ -2422,6 +2439,7 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
+<<<<<<< HEAD
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2433,13 +2451,22 @@ pub(crate) fn present(
                 } else {
                     None
                 };
+=======
+                // FSR writes one generated frame per dispatch (fsrfg's
+                // OUTPUTS); any other generated textures are never written
+                // and stay in PICTURE_REST, so only this one is transitioned.
+                // Revisit with multi-output FSR.
+                debug_assert_eq!(crate::fsrfg::OUTPUTS, 1);
+                let output = &pictures.generated[0];
+                list.ResourceBarrier(&[transition(output, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+>>>>>>> v7/latest
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
                     depth: &inputs.copies.depth,
                     vectors: &inputs.copies.vectors,
                     picture: &pictures.kept,
-                    output: &pictures.generated[0],
+                    output,
                     size,
                     format,
                     render: inputs.render,
@@ -2456,12 +2483,7 @@ pub(crate) fn present(
                     distortion,
                 };
                 failure = feature.context.generate(list, &frame).err();
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
+                list.ResourceBarrier(&[transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST)]);
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
@@ -3368,6 +3390,19 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn overlay_copies_follow_plane_count_size_and_viewed_format() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB};
+        let a = ((1920, 1080, 28), DXGI_FORMAT_R8G8B8A8_UNORM);
+        let made = [a];
+        assert!(super::same_over(&made, [a].into_iter()));
+        assert!(super::same_over(&[], [].into_iter()));
+        assert!(!super::same_over(&made, [].into_iter()));
+        assert!(!super::same_over(&made, [a, a].into_iter()));
+        assert!(!super::same_over(&made, [((1920, 1080, 28), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)].into_iter()));
+        assert!(!super::same_over(&made, [((2560, 1080, 28), DXGI_FORMAT_R8G8B8A8_UNORM)].into_iter()));
+    }
+
+    #[test]
     fn only_pausing_dlss_keeps_streamline_resources() {
         use super::{Generator, retain_when_off};
         assert!(retain_when_off(Some(Generator::Dlss)));
@@ -3435,7 +3470,7 @@ mod tests {
     #[test]
     fn stopped_lists_drain_once_before_nonblocking_pool_trim() {
         use super::{completion, next_signal, retire_completed, trim_copies, Relaxed};
-        use std::sync::Mutex;
+        use larp_core::sync::Mutex;
         let retry = AtomicBool::new(true);
         let pair = Arc::new(7);
         let pool = Mutex::new(vec![pair.clone()]);
@@ -3484,7 +3519,7 @@ mod tests {
     #[test]
     fn stale_success_or_miss_cannot_overwrite_a_new_pose() {
         use super::{AtomicU64, Publication, Release, current_inputs, publish_current};
-        use std::sync::Mutex;
+        use larp_core::sync::Mutex;
         let epoch = AtomicU64::new(7);
         let pending = Mutex::new((None, None));
         let pool = Mutex::new(Vec::<u8>::new());
@@ -3933,7 +3968,7 @@ mod tests {
     }
 
     // Serialize the two tests that write the shared observation and reserve.
-    static STREAMLINE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static STREAMLINE_TEST: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
 
     #[test]
     fn streamline_reserve_survives_a_pause() {

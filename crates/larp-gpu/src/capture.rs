@@ -138,7 +138,7 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
             // At most 300 lines of a frame: the world's first frame alone
             // (thousands of operations, recorded before it is known to be
             // the world's) pushed everything before it out.
-            static IN_FRAME: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
+            static IN_FRAME: larp_core::sync::Mutex<(u64, u32)> = larp_core::sync::Mutex::new((0, 0));
             {
                 let mut in_frame = IN_FRAME.lock().unwrap_or_else(|e| e.into_inner());
                 if in_frame.0 != frame {
@@ -168,7 +168,7 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     // changed, that late line emptied the file of the frame before: of
     // frames captured in a row, every one but the first and the last kept
     // a dozen lines.
-    static FILES: std::sync::Mutex<Vec<(u64, u64, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
+    static FILES: larp_core::sync::Mutex<Vec<(u64, u64, std::fs::File)>> = larp_core::sync::Mutex::new(Vec::new());
     const OPEN: usize = 3;
     let what = what();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
@@ -218,8 +218,8 @@ pub(crate) fn keep_last_op<R>(f: impl FnOnce() -> R) -> R {
 
 /// The last lines of [`op`] before the world.
 #[cfg(feature = "diagnostics")]
-static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static RING: larp_core::sync::Mutex<std::collections::VecDeque<String>> =
+    larp_core::sync::Mutex::new(std::collections::VecDeque::new());
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
@@ -567,8 +567,8 @@ pub(crate) fn save_read_back(
 /// structure: floats scaled by their largest value, depth by its range).
 /// The host copies are held: the title may release a target before the
 /// frame is presented.
-static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
-    std::sync::Mutex::new(Vec::new());
+static TARGETS: larp_core::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
+    larp_core::sync::Mutex::new(Vec::new());
 
 /// Whether the targets, cells and bytes of what is recorded now (`window`:
 /// the frame the next present shows) are dumped: a capture asked for on
@@ -844,7 +844,7 @@ struct Bytes {
 }
 
 #[cfg(feature = "diagnostics")]
-static BYTE_READS: std::sync::Mutex<Option<Bytes>> = std::sync::Mutex::new(None);
+static BYTE_READS: larp_core::sync::Mutex<Option<Bytes>> = larp_core::sync::Mutex::new(None);
 
 /// With `LARP_DUMP_DRAW_BYTES`, before a draw (line `op` of the frame's
 /// operations) of `stage`: reads each of `views` in title memory now, and
@@ -1085,7 +1085,7 @@ struct Cells {
 }
 
 #[cfg(feature = "diagnostics")]
-static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None);
+static CELL_READS: larp_core::sync::Mutex<Option<Cells>> = larp_core::sync::Mutex::new(None);
 
 /// With `LARP_DUMP_TARGETS`, in a listed frame: records copies of a grid
 /// of pixels of `texture` (a bound render target of 8-bit colour, level 0)
@@ -1743,8 +1743,8 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
 #[cfg(feature = "diagnostics")]
 /// The brightest probed channel of the last frames, oldest first: a fade
 /// darkens over several, a glitch drops at once.
-static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static LEVELS: larp_core::sync::Mutex<std::collections::VecDeque<u8>> =
+    larp_core::sync::Mutex::new(std::collections::VecDeque::new());
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn recent_levels() -> Vec<u8> {

@@ -13,7 +13,7 @@ pub(crate) fn env_default_on(var: &str, label: &str) -> bool {
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| env_default_on(var, label))
+    crate::abtest::pick(var, *cell.get_or_init(|| env_default_on(var, label)))
 }
 
 /// Texture events' upload arenas (`crate::texevents`): one thread makes the
@@ -48,6 +48,16 @@ pub(crate) fn heap_grow_one() -> bool {
 pub(crate) fn async_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of new read-only textures")
+}
+
+/// A texture's paging wait past one heartbeat on a card at its target
+/// (`crate::residency`, `crate::cardmem`): the streaming pressure raises at
+/// once and the next sweep lets every empty card heap go
+/// (`LARP_PAGING_SHED`, default on).
+#[inline]
+pub(crate) fn paging_shed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PAGING_SHED", "shed VRAM at once after a paging stall")
 }
 
 /// Refill spares in the background once a quarter of the arena is used.

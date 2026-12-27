@@ -1225,6 +1225,7 @@ pub struct Decoder {
     transform: bool,
     transform_band: [bool; MAX_BANDS],
     parsed_all_subframes: bool,
+    leaned: bool,
 }
 
 /// What the decoder needs from the stream format: the channel count and
@@ -1291,6 +1292,7 @@ impl Decoder {
             transform: false,
             transform_band: [false; MAX_BANDS],
             parsed_all_subframes: false,
+            leaned: false,
         }
     }
 
@@ -1320,6 +1322,13 @@ impl Decoder {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
         result
+    }
+
+    /// Whether the last frame used scale factors it did not bring, left by
+    /// whatever came before: it can then sound different behind other frames,
+    /// beyond the overlap with the one before it.
+    pub fn leaned_on_past(&self) -> bool {
+        self.leaned
     }
 
     /// The overlap left after the last frame, then silence: half a frame of
@@ -1356,6 +1365,7 @@ impl Decoder {
             }
         }
         self.parsed_all_subframes = false;
+        self.leaned = false;
         for c in 0..self.channels {
             let ch = &mut self.ch[c];
             ch.decoded_samples = 0;
@@ -1609,6 +1619,7 @@ impl Decoder {
                 ch.table_idx = self.table_idx;
                 ch.reuse_sf = true;
             }
+            self.leaned |= !ch.reuse_sf;
             let sf = &ch.saved_scale_factors[ch.scale_factors][..self.num_bands];
             ch.max_scale_factor = sf.iter().copied().max().unwrap_or(0);
         }

@@ -6,7 +6,8 @@
 //! the backend description, the command list and the resources.
 //!
 //! The runtime picks the newest upscaler the card has (FSR 4 on the AMD
-//! cards that have it, else FSR 3.1); [`version`] says which.
+//! cards that have it, else FSR 3.1), unless `LARP_FSR_VERSION` pins one it
+//! offers (`3.1`, `4.0`); [`version`] says which.
 //!
 //! AMD's documents ask that every input be readable by a compute shader
 //! when the dispatch is recorded, and the output writable
@@ -25,7 +26,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
 
@@ -258,6 +259,76 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// The switch that pins the upscaler's provider: a version the runtime
+/// offers, by its leading numbers (`3.1`, `4.0`, `3.1.4`); unset, empty or
+/// `default`: the newest, as the runtime picks.
+const PIN_SWITCH: &str = "LARP_FSR_VERSION";
+
+/// Whether the runtime's name of a version, `name`, is the version `asked`
+/// names: a word of it, less a leading `v`, equal to `asked` or starting
+/// with it and a dot (`3.1` names `3.1.4`, not `3.10.0`; `4` names
+/// `4.0.2`, not `3.1.4`).
+fn names_version(name: &str, asked: &str) -> bool {
+    name.split(|c: char| c.is_whitespace() || c == '-' || c == '_').any(|word| {
+        let word = word.strip_prefix(['v', 'V']).unwrap_or(word);
+        word == asked || word.strip_prefix(asked).is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// Which provider version to ask for: an explicit `LARP_FSR_VERSION` wins
+/// (`default`/`newest` asks for the runtime's newest); otherwise on RDNA 2
+/// the 3.1 provider is preferred (measured on RX 6800: 3.1.6 takes 0.94 ms
+/// in the upscale zone against 2.24 ms for the runtime's default 4.1.2).
+fn version_choice(explicit: Option<&str>, rdna2: bool) -> Option<String> {
+    let explicit = explicit.map(str::trim).filter(|v| !v.is_empty());
+    match explicit {
+        Some(v) if v.eq_ignore_ascii_case("default") || v.eq_ignore_ascii_case("newest") => None,
+        Some(v) => Some(v.to_owned()),
+        None if rdna2 => Some("3.1".to_owned()),
+        None => None,
+    }
+}
+
+/// The place in `offered` (names of versions) of the one to ask for, by the same rules; `None`: the runtime's own pick. For a renderer that calls
+/// the runtime itself.
+pub fn version_picked(offered: &[String], rdna2: bool) -> Option<usize> {
+    let asked = version_choice(std::env::var(PIN_SWITCH).ok().as_deref(), rdna2)?;
+    offered.iter().position(|name| names_version(name, &asked))
+}
+
+/// The provider pinned by `LARP_FSR_VERSION` or the RDNA 2 default, if the
+/// runtime offers it on this device: (id, name). Asked once.
+fn pinned_version() -> Option<(u64, String)> {
+    static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            let explicit = std::env::var(PIN_SWITCH).ok();
+            let from_switch = explicit
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default") && !v.eq_ignore_ascii_case("newest"));
+            let asked = version_choice(explicit.as_deref(), larp_shader::emit::host_is_rdna2())?;
+            let offered = ffx::versions(ffx::CREATE_UPSCALE);
+            let found = offered.iter().find(|(_, name)| names_version(name, &asked)).cloned();
+            match &found {
+                Some((_, name)) => tracing::info!(
+                    asked = %asked,
+                    version = %name,
+                    source = if from_switch { PIN_SWITCH } else { "RDNA 2 default" },
+                    "FSR: the upscaler's provider selected"
+                ),
+                None if from_switch => tracing::warn!(
+                    asked = %asked,
+                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                    "FSR: {PIN_SWITCH} names no version the runtime offers on this device; the newest is made"
+                ),
+                None => {}
+            }
+            found
+        })
+        .clone()
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -285,6 +356,15 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
+    }
+    // A pinned provider goes first in the chain after the backend.
+    let pinned = pinned_version();
+    let mut override_desc = ffx::OverrideVersion {
+        header: Header { kind: ffx::OVERRIDE_VERSION, next: backend.header.next },
+        version_id: pinned.as_ref().map_or(0, |(id, _)| *id),
+    };
+    if pinned.is_some() {
+        backend.header.next = &mut override_desc.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -657,5 +737,35 @@ mod dispatch_tests {
         assert!(ctx.reset_for(true));
         ctx.recorded();
         assert!(!ctx.reset_for(false));
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::{names_version, version_choice};
+
+    #[test]
+    fn provider_choice_prefers_3_1_on_rdna2_unless_overridden() {
+        assert_eq!(version_choice(None, true).as_deref(), Some("3.1"));
+        assert_eq!(version_choice(None, false), None);
+        assert_eq!(version_choice(Some(""), true).as_deref(), Some("3.1"));
+        assert_eq!(version_choice(Some(" default "), true), None);
+        assert_eq!(version_choice(Some("newest"), true), None);
+        assert_eq!(version_choice(Some(" 4.1 "), true).as_deref(), Some("4.1"));
+        assert_eq!(version_choice(Some("2.3"), false).as_deref(), Some("2.3"));
+    }
+
+    #[test]
+    fn pinned_version_matches_whole_numbers() {
+        assert!(names_version("3.1.4", "3.1"));
+        assert!(names_version("3.1.4", "3"));
+        assert!(names_version("3.1.4", "3.1.4"));
+        assert!(names_version("4.1.2", "4"));
+        assert!(names_version("3.1.6", "3.1"));
+        assert!(names_version("2.3.4", "2.3"));
+        assert!(names_version("v4.0.2", "4"));
+        assert!(!names_version("3.1.4", "4"));
+        assert!(!names_version("3.10.0", "3.1"));
+        assert!(!names_version("4.0.2", "3.1"));
     }
 }

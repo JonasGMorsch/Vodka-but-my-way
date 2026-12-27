@@ -1,0 +1,83 @@
+//! What the rest of V7 tells the direct renderer of the player's settings. (Its own file, menu and profiles stayed behind: V7 has those.)
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+/// So much memory of the card's may be in pictures the engine gave up before a change of the drawn size has it make others.
+pub(crate) const GIVEN_UP: u64 = 512 << 20;
+
+/// What the player wants of the picture. None: they say nothing of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Wishes {
+    /// The part of the output's width and height that is drawn.
+    pub drawn_part: Option<f32>,
+    pub sharpening: Option<f32>,
+    /// Pictures between the engine's, and whether Intel's library is to make them (else AMD's).
+    pub between: bool,
+    pub by_intel: bool,
+    /// The most frames a second.
+    pub most: Option<u32>,
+    pub whole_screen: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Told {
+    /// The size of the picture.
+    pub output: fn() -> Option<(u32, u32)>,
+    pub wishes: fn() -> Wishes,
+    /// A frame begins; whether the world is drawn.
+    pub frame: fn(bool),
+}
+
+static TOLD: OnceLock<Told> = OnceLock::new();
+static LAST: Mutex<Option<Wishes>> = Mutex::new(None);
+
+pub(crate) fn told(by: Told) {
+    let _ = TOLD.set(by);
+    look();
+}
+
+/// Passes on what the player changed.
+fn look() {
+    let Some(t) = TOLD.get() else { return };
+    let now = (t.wishes)();
+    let before = LAST.lock().unwrap_or_else(PoisonError::into_inner).replace(now);
+    if before == Some(now) {
+        return;
+    }
+    tracing::info!(?now, "direct: what the player wants of the picture");
+    crate::render::frames::limit(now.most);
+    crate::render::sharpen(now.sharpening);
+    crate::render::between::by_intel(now.by_intel);
+    crate::render::between::want(now.between);
+    if before.is_none_or(|b| b.whole_screen != now.whole_screen) {
+        crate::system::window::covers(now.whole_screen);
+    }
+    if before.is_some_and(|b| b.drawn_part != now.drawn_part) {
+        crate::scale::ask(now.drawn_part);
+    }
+}
+
+pub(crate) fn frame_begins(world: bool) {
+    static FRAMES: AtomicU32 = AtomicU32::new(0);
+    if let Some(t) = TOLD.get() {
+        (t.frame)(world);
+        // (V7's menu says nothing when something changes: twice a second is soon enough.)
+        if FRAMES.fetch_add(1, Relaxed) % 16 == 0 {
+            look();
+        }
+    }
+}
+
+pub(crate) fn output() -> Option<(u32, u32)> {
+    TOLD.get().and_then(|t| (t.output)())
+}
+
+/// (Seen from before the first [`look`] too: the engine's size is set before it runs.)
+pub(crate) fn drawn_part() -> Option<f32> {
+    TOLD.get().and_then(|t| (t.wishes)().drawn_part)
+}
+
+/// AMD's upscaler, always: it is the only one of V7's that this renderer has.
+pub(crate) fn amds_upscaler() -> Option<bool> {
+    Some(true)
+}

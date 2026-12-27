@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use larp_core::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use super::xasync::E_INVALIDARG;
@@ -524,7 +524,7 @@ fn give_buffers(pool: &Mutex<Vec<VoiceBuffers>>, buffers: VoiceBuffers) {
 }
 
 struct Voice {
-    decoder: Option<xma::Decoder>,
+    decoder: Option<super::xma_cache::Decoder>,
     pcm: VecDeque<i16>,
     /// Decoded samples and encoded bytes of one frame.
     frame: Vec<i16>,
@@ -536,6 +536,8 @@ struct Voice {
     ended: bool,
     /// First observation of both inputs empty, while keeping the decoder warm.
     dry_since: Option<Instant>,
+    /// The frame before this one ([`super::again`]).
+    before: u64,
     trace: Trace,
 }
 
@@ -553,6 +555,7 @@ impl Voice {
             skip,
             ended: false,
             dry_since: None,
+            before: 0,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1226,10 +1229,16 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         context.set_field(2, 0, 26, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.sample_rate()));
+    let decoder = voice.decoder.get_or_insert_with(|| super::xma_cache::Decoder::new(channels, context.sample_rate()));
     let pcm = &mut voice.frame;
     pcm.clear();
     voice.trace.frames += 1;
+    if super::again::on() {
+        // A frame overlaps with the one before it, no further.
+        let key = super::again::key(voice.before, &voice.encoded);
+        voice.before = super::again::key(0, &voice.encoded);
+        super::again::note(super::again::XMA, key, xma::FRAME_SAMPLES * channels * 2);
+    }
     if let Err(e) = decoder.decode(&voice.encoded, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
@@ -1907,7 +1916,7 @@ mod tests {
         };
         let mut voice = Voice::new(new_buffers(60), 0);
         voice.pcm.push_back(23);
-        voice.decoder = Some(xma::Decoder::new(1, 48_000));
+        voice.decoder = Some(crate::modules::xma_cache::Decoder::new(1, 48_000));
 
         assert!(!input_ready(context, &mut voice, &tuning, 0));
         assert!(voice.dry_since.is_some() && !voice.ended);

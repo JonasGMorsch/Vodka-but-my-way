@@ -22,7 +22,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -855,6 +855,7 @@ impl Pass {
             }
         };
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+        crate::residency_priority::set_resource(device, &made, crate::residency_priority::Priority::Critical);
         MADE.fetch_add(1, Relaxed);
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),

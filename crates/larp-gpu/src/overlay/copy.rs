@@ -1,7 +1,7 @@
 //! Upload each redraw once, then blend the same texture on every present.
 
 use std::mem::MaybeUninit;
-use std::sync::{Arc, Mutex, Weak};
+use larp_core::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU8, Ordering};
 use larp_overlay::Picture;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,7 +21,7 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn new(place: Place, size: (u32, u32)) -> Self {
+    pub(super) fn new(place: Place, size: (u32, u32)) -> Self {
         let (percent, position) = match place {
             Place::Corner => (super::panel_scale(), super::panel_position()),
             Place::Middle => (super::menu_scale(), PanelPosition::TopLeft),

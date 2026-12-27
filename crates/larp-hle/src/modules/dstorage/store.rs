@@ -42,7 +42,7 @@ use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use larp_core::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::ReOpenFile;
@@ -306,6 +306,20 @@ struct Loc {
 }
 
 impl Loc {
+    /// Whether `bytes`, just read, are the ones stored: checked at the
+    /// first read of a record, and known from then on.
+    fn holds(&self, bytes: &[u8]) -> bool {
+        let checked = self.segment.as_ref().and_then(|s| s.checked.as_ref());
+        if checked.is_some_and(|c| c.has(self.offset, self.len, self.crc)) {
+            return true;
+        }
+        let right = zlib_rs::crc32::crc32(0, bytes) == self.crc;
+        if right && let Some(checked) = checked {
+            checked.passed(self.offset, self.len, self.crc);
+        }
+        right
+    }
+
     fn record_len(&self) -> u64 {
         (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
     }
@@ -503,6 +517,7 @@ struct SegmentReader {
     data: std::fs::File,
     slots: OnceLock<Box<[OnceLock<Option<std::fs::File>>]>>,
     last_used: AtomicU64,
+    checked: Option<super::checked::Checked>,
 }
 
 impl PartialEq for SegmentReader {
@@ -860,6 +875,7 @@ fn open_segment(dir: &Path, id: u64, header: &[u8]) -> std::io::Result<Segment> 
     let (data, index) = segment_paths(dir, id);
     let pair = open_pair(&data, &index, header)?;
     let reader = Arc::new(SegmentReader {
+        checked: super::checked::Checked::of(&data),
         data: OpenOptions::new()
             .read(true)
             .share_mode(SEGMENT_SHARE)
@@ -1044,6 +1060,7 @@ fn restore_segment(
 }
 
 fn remove_pair(data: &Path, index: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(super::checked::path_of(data));
     for path in [index, data] {
         if let Err(error) = std::fs::remove_file(path)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -1543,6 +1560,11 @@ impl FileId {
         self.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
     }
 
+    /// Path (in lower case), size and time of last change.
+    pub(super) fn parts(&self) -> (&str, u64, u64) {
+        (&self.path, self.size, self.time)
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -1683,6 +1705,59 @@ impl Stored {
     }
 }
 
+/// A stored result that was found and is not read yet ([`Wanted::find`]).
+pub(super) struct Found {
+    store: &'static Store,
+    loc: Loc,
+}
+
+impl Found {
+    pub(super) fn len(&self) -> usize {
+        self.loc.len as usize
+    }
+}
+
+/// `LARP_STORE_STRAIGHT` (on; `=0` off): a stored result is read where it is
+/// to stay, not beside it and copied.
+pub(super) fn straight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_STORE_STRAIGHT").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Reads `len` bytes at `at` of `file` to `to`, which may be memory nothing
+/// was written to yet.
+///
+/// # Safety
+/// `to` is good for writes of `len` bytes, and nobody else uses them.
+unsafe fn read_all_to(file: &std::fs::File, mut to: *mut u8, mut len: usize, mut at: u64) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let _noted = larp_gpu::disk_read(len);
+    while len != 0 {
+        let done = super::shield::file_read(|| {
+            let (mut done, ask) = (0u32, len.min(1 << 30) as u32);
+            // SAFETY: plain data.
+            let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
+            place.Anonymous.Anonymous.Offset = at as u32;
+            place.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
+            // SAFETY: the caller's memory; the handle is a synchronous one
+            // (as `seek_read` needs), so the call ends with the read.
+            let ok = unsafe { ReadFile(file.as_raw_handle(), to.cast(), ask, &mut done, &mut place) };
+            if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(done as usize) }
+        })?;
+        if done == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        // SAFETY: `done` of the `len` bytes were written.
+        to = unsafe { to.add(done) };
+        len -= done;
+        at += done as u64;
+    }
+    Ok(())
+}
+
 /// Why a stored result was not served: this thread lacks a data file handle
 /// or scratch space, or the record did not check (dropped from the index).
 enum Unread {
@@ -1788,6 +1863,64 @@ impl Wanted<'_> {
         }
     }
 
+    /// Where the stored result is, if there is one. Each find is followed by
+    /// one [`Self::read_to`], which counts the hit.
+    pub(super) fn find(&self) -> Option<Found> {
+        let store = current_store()?;
+        if store.state.load(Acquire) != READY {
+            UNREADY.fetch_add(1, Relaxed);
+            return None;
+        }
+        let Some(loc) = store.lookup(&self.key) else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
+        Some(Found { store, loc })
+    }
+
+    /// The result's bytes alone, to `to`, and whether they are the ones
+    /// stored. The record's head is left: the index entry, with a check of
+    /// its own, names this key and these bytes' check.
+    ///
+    /// # Safety
+    /// `to` is good for writes of [`Found::len`] bytes, and nobody else uses
+    /// them.
+    pub(super) unsafe fn read_to(&self, found: &Found, to: *mut u8) -> bool {
+        let Found { store, loc } = found;
+        let at = loc.offset + (RECORD_HEAD + loc.path_len as usize) as u64;
+        let read = READER.with(|cell| {
+            let mut reader = cell.borrow_mut();
+            let file = match &loc.segment {
+                Some(segment) => segment.reader(),
+                None => reader.file_for(&store.data).ok_or(Unread::NoReader)?,
+            };
+            // SAFETY: the caller's.
+            unsafe { read_all_to(file, to, found.len(), at) }.map_err(|_| Unread::Bad)?;
+            // SAFETY: all of them were just written.
+            let bytes = unsafe { std::slice::from_raw_parts(to, found.len()) };
+            if loc.holds(bytes) { Ok(()) } else { Err(Unread::Bad) }
+        });
+        match read {
+            Ok(()) => {
+                if let Some(segment) = &loc.segment {
+                    segment.touch(store);
+                }
+                HITS.fetch_add(1, Relaxed);
+                HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                true
+            }
+            Err(Unread::NoReader) => {
+                UNREADY.fetch_add(1, Relaxed);
+                false
+            }
+            Err(Unread::Bad) => {
+                BAD.fetch_add(1, Relaxed);
+                store.evict(&self.key, loc);
+                false
+            }
+        }
+    }
+
     /// A segment handle stays alive through the complete checked read.
     fn read(&self, store: &Store, loc: &Loc) -> Result<Stored, Unread> {
         let need = loc.record_len() as usize;
@@ -1807,7 +1940,7 @@ impl Wanted<'_> {
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
+            && loc.holds(&slice[start..]);
         if ok {
             if let Some(segment) = &loc.segment {
                 segment.touch(store);
@@ -2194,10 +2327,12 @@ mod tests {
         }
         flush(&mut files);
         assert_eq!(store.pending.load(Relaxed), 0);
-        // Reopening changes the RAM generation but preserves the disk key.
+        // As after a restart: nothing in RAM, the disk key the same. (Opened
+        // again in one run, the file would find its blocks in RAM.)
         drop(files);
         let mut files = load(store, &dir.0).unwrap();
-        let second = open();
+        let mut second = open();
+        second.state.generation = inflate_cache::Generation::new(None);
         req.source = std::ptr::from_ref(&second).cast();
         req.intermediate_size = u32::MAX;
         inflate_cache::tests::LIMIT.set(Some(1 << 20));

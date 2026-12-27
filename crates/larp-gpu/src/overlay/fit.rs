@@ -81,6 +81,10 @@ pub(super) struct Room {
 }
 
 impl Room {
+    pub fn reserve_at(&mut self, position: PanelPosition, [x, y]: [u32; 2], [width, height]: [u32; 2]) {
+        self.reserve(position, Fit { x, y, scale: 1.0, most: 0.0 }, width, height);
+    }
+
     pub fn reserve(&mut self, position: PanelPosition, fit: Fit, width: u32, height: u32) {
         match position {
             PanelPosition::TopLeft => self.corner_right = fit.x + width,

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+use larp_core::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
@@ -344,6 +344,24 @@ fn reaper() {
         }
         std::thread::yield_now();
     }
+}
+
+/// `LARP_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps, gpu)` cache
+/// check in `draw::State::heap_buffers` and `view_shifts` (default: on, as in
+/// larp-more-better v0.8.1).
+pub(crate) fn fast_heap_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FAST_HEAP_TABLES").ok().is_none_or(|v| {
+            let v = v.trim();
+            !(v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no"))
+        });
+        tracing::info!(on, "perf: fast heap table cache (LARP_FAST_HEAP_TABLES, default on)");
+        on
+    })
 }
 
 /// Drop fence-complete resources on the worker whenever its backlog has

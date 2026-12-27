@@ -28,7 +28,7 @@
 //! offsets in the title's image.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, RtlCaptureStackBackTrace, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,

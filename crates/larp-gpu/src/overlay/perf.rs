@@ -119,13 +119,16 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
 /// The card's busy share of the last second, percent; `None` before the
 /// first.
 pub(super) fn gpu_busy() -> Option<f32> {
+    if let Some(direct) = super::direct::figures() {
+        return direct.busy;
+    }
     Some(f32::from_bits(BUSY.load(Ordering::Relaxed))).filter(|b| !b.is_nan())
 }
 
 /// F10 samples on demand, even with F9 off. Count the game's frame starts,
 /// so frames added by the swap chain never inflate this rate.
 pub fn settings_stats() -> (Option<f32>, Option<larp_overlay::Vram>) {
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
 
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     let fps = {
@@ -161,6 +164,17 @@ fn vram([budget, used, ..]: [u64; 4]) -> larp_overlay::Vram {
         budget,
         pools: pools(&crate::hostmem::now(), used),
     }
+}
+
+/// What the direct renderer holds, the largest first, and the rest of what is used in one share.
+fn parts(of: &[(&'static str, u64)], used: u64) -> Vec<larp_overlay::Pool> {
+    let mut all: Vec<_> = of.iter().filter(|p| p.1 >= 100 << 20).map(|&(name, bytes)| larp_overlay::Pool { name: name.into(), bytes }).collect();
+    let rest = used.saturating_sub(all.iter().map(|p| p.bytes).sum());
+    if rest > 0 {
+        all.push(larp_overlay::Pool { name: "Other".into(), bytes: rest });
+    }
+    all.sort_by_key(|p| std::cmp::Reverse(p.bytes));
+    all
 }
 
 /// Keep up to six entries, including all omitted bytes in one share.
@@ -308,7 +322,7 @@ fn delayed_cpu_report_requires_the_same_full_panel() {
 /// holds the frame rate back). `None` until two readings a second apart.
 /// The thread percentage needs at least one thread common to both readings.
 fn cpu_percent(toggles: u32) -> Option<Cpu> {
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
 
     /// One reading: when, this process's kernel + user time, and the PC's
     /// idle and kernel + user time (all in 100 ns units).
@@ -498,7 +512,7 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+    use larp_core::sync::{Condvar, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
     use larp_overlay::perf::{FrameGeneration, FrameWarp, Full, Pipelines};
@@ -756,6 +770,9 @@ mod sampler {
         fn generated(&self, fg: FrameGen, title: f64) -> Option<FrameGeneration> {
             let &(t0, c0) = self.presents.front()?;
             let &(t1, c1) = self.presents.back()?;
+            if let Some(direct) = overlay::direct::figures() {
+                return direct.shown.and_then(|shown| frame_generation(direct.maker, f64::from(shown), title));
+            }
             if !fg.on() || t1 <= t0 {
                 return None;
             }
@@ -778,7 +795,7 @@ mod sampler {
                 frame_ms: rate.map(|(_, ms)| ms),
                 frames_ms: self.times.iter().copied().collect(),
                 frame_generation: rate.and_then(|(fps, _)| self.generated(fg, fps)),
-                render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
+                render: overlay::direct::figures().map_or_else(crate::dlss::dispatch_sizes, |f| f.sizes).map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
                 lows: super::frame_lows(self.minute.iter().copied()),
                 limiter: diagnosis.filter(|d| full || d.is_memory()).and_then(|d| d.limiter()),
                 full: full.then(|| Box::new(self.full())),
@@ -786,7 +803,9 @@ mod sampler {
         }
 
         fn full(&self) -> Full {
-            let copied = f32::from_bits(COPIED.load(Ordering::Relaxed));
+            let direct = overlay::direct::figures();
+            let holds = if direct.is_some() { overlay::direct::holds() } else { Default::default() };
+            let copied = if direct.is_some() { holds.copied_mb.unwrap_or(f32::NAN) } else { f32::from_bits(COPIED.load(Ordering::Relaxed)) };
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             Full {
                 gpu_percent: super::gpu_busy(),
@@ -794,10 +813,16 @@ mod sampler {
                 cpu: super::cpu_percent(self.toggles),
                 ram: crate::host::private_resident(),
                 ram_total: physical_ram(),
-                vram: groups.map(|[local, _]| super::vram(local)),
+                vram: match direct {
+                    Some(f) => f.memory.map(|[used, budget]| larp_overlay::Vram { used, target: None, budget, pools: super::parts(&holds.parts, used) }),
+                    None => groups.map(|[local, _]| super::vram(local)),
+                },
                 shared: groups.and_then(|[_, [budget, used, ..]]| (used >= 1 << 29).then_some((used, budget))),
                 frame_warp: crate::framewarp::overlay_stats().map(frame_warp),
-                pipelines: pipelines(crate::pipeline::host_counts()),
+                pipelines: match direct {
+                    Some(f) => pipelines([holds.ready, 0, 0, f.waiting]),
+                    None => pipelines(crate::pipeline::host_counts()),
+                },
             }
         }
     }

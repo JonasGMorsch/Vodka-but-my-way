@@ -1,7 +1,7 @@
 //! Preserve ray distances at resolve, before the title recycles their storage.
 //! Scene binding and copy based on @hodenbaer's #4029 (#4000). The water
 //! prepass UAV identity follows larp-more-better's surface guide.
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;

@@ -27,7 +27,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Condvar, Mutex, OnceLock};
+use larp_core::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::apu::workers::{Pool, Workers};
@@ -205,6 +205,9 @@ fn workers() -> &'static Workers<Job> {
     static WORKERS: OnceLock<Workers<Job>> = OnceLock::new();
     WORKERS.get_or_init(|| Workers::new(Pool::Dsp, run))
 }
+
+#[cfg(target_arch = "x86_64")]
+mod tail;
 
 /// CPU convolution of mono 1024-frame blocks with a partitioned
 /// frequency-domain impulse response.
@@ -542,6 +545,14 @@ pub mod conv {
         kernels: DspKernels,
         fft_re: Box<[f32; N]>,
         fft_im: Box<[f32; N]>,
+        #[cfg(target_arch = "x86_64")]
+        samples: Box<[f32; N]>,
+        /// The transforms as they were, to compare with (`LARP_DSP_TAIL=0`).
+        full_size: bool,
+        /// The late part of a long response ([`super::tail`]); `ir` is then
+        /// only what comes before it.
+        #[cfg(target_arch = "x86_64")]
+        tail: Option<super::tail::Tail>,
     }
 
     impl Convolver {
@@ -562,15 +573,53 @@ pub mod conv {
                     part.nonzero |= bin[0] != 0.0 || bin[1] != 0.0;
                 }
             }
+            let kernels = DspKernels::configured();
+            let as_before = std::env::var("LARP_DSP_TAIL").as_deref().map(str::trim) == Ok("0");
+            #[cfg(target_arch = "x86_64")]
+            let tail = if kernels.avx2_fma && !as_before {
+                Self::split_tail(&mut ir)
+            } else {
+                None
+            };
+            let num_partitions = ir.len();
             Some(Self {
+                #[cfg(target_arch = "x86_64")]
+                tail,
                 ir,
                 ring: vec![Spectrum::ZERO; num_partitions],
                 ring_head: 0,
                 active: Vec::with_capacity(num_partitions),
-                kernels: DspKernels::configured(),
+                kernels,
                 fft_re: Box::new([0.0; N]),
                 fft_im: Box::new([0.0; N]),
+                #[cfg(target_arch = "x86_64")]
+                samples: Box::new([0.0; N]),
+                full_size: as_before,
             })
+        }
+
+        /// Cuts `ir` down to what the short partitions do, where the rest is
+        /// better done in long ones.
+        #[cfg(target_arch = "x86_64")]
+        fn split_tail(ir: &mut Vec<Spectrum>) -> Option<super::tail::Tail> {
+            let parts: Vec<(&[f32], &[f32])> = ir.iter().map(|p| (&p.re[..], &p.im[..])).collect();
+            let nonzero = ir.iter().filter(|p| p.nonzero).count();
+            // SAFETY: only called with `avx2_fma`.
+            let (tail, re, im) = unsafe { super::tail::Tail::new(&parts, nonzero) }?;
+            ir.truncate(super::tail::FIRST + 1);
+            let last = &mut ir[super::tail::FIRST];
+            last.re.copy_from_slice(&re);
+            last.im.copy_from_slice(&im);
+            last.nonzero = true;
+            Some(tail)
+        }
+
+        /// Whether the transforms are done as complex ones of half the size.
+        fn half_size(&self) -> bool {
+            #[cfg(target_arch = "x86_64")]
+            return self.kernels.avx2_fma && !self.full_size;
+            #[cfg(not(target_arch = "x86_64"))]
+            false
         }
 
         fn accumulate(&mut self) {
@@ -596,15 +645,30 @@ pub mod conv {
                 *dst = if sample.is_finite() { sample } else { 0.0 };
                 nonzero |= *dst != 0.0;
             }
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: a tail is only made with `avx2_fma`.
+            if let Some(tail) = &mut self.tail {
+                unsafe { tail.block(&self.fft_re[..BLOCK], nonzero) };
+            }
             let head = self.ring_head;
             let slot = &mut self.ring[head];
             slot.nonzero = nonzero;
             if nonzero {
                 self.fft_re[BLOCK..].fill(0.0);
-                self.fft_im.fill(0.0);
-                fft(&mut self.fft_re, &mut self.fft_im, false, self.kernels);
-                slot.re.copy_from_slice(&self.fft_re[..BLOCK]);
-                slot.im.copy_from_slice(&self.fft_im[..BLOCK]);
+                if self.half_size() {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let Spectrum { re, im, .. } = &mut self.ring[head];
+                        // SAFETY: `half_size` checked both CPU features.
+                        unsafe { super::tail::RealFft::short().forward(&self.fft_re[..], re, im) };
+                    }
+                } else {
+                    self.fft_im.fill(0.0);
+                    fft(&mut self.fft_re, &mut self.fft_im, false, self.kernels);
+                    let slot = &mut self.ring[head];
+                    slot.re.copy_from_slice(&self.fft_re[..BLOCK]);
+                    slot.im.copy_from_slice(&self.fft_im[..BLOCK]);
+                }
             } else {
                 slot.re.fill(0.0);
                 slot.im.fill(0.0);
@@ -624,13 +688,39 @@ pub mod conv {
             } else {
                 head + 1
             };
+            let gain_start = gains[0];
+            let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
+            #[cfg(target_arch = "x86_64")]
+            let add_late = |tail: &Option<super::tail::Tail>, output: &mut [f32]| {
+                let late = tail.as_ref().and_then(super::tail::Tail::late);
+                for (i, (o, l)) in output[..BLOCK].iter_mut().zip(late.unwrap_or(&[])).enumerate() {
+                    *o += l * (gain_start + gain_step * i as f32);
+                }
+            };
             if self.active.is_empty() {
                 output[..BLOCK].fill(0.0);
+                #[cfg(target_arch = "x86_64")]
+                add_late(&self.tail, output);
                 return;
             }
             self.fft_re[..BLOCK].fill(0.0);
             self.fft_im[..BLOCK].fill(0.0);
             self.accumulate();
+
+            #[cfg(target_arch = "x86_64")]
+            if self.half_size() {
+                // SAFETY: `half_size` checked both CPU features.
+                unsafe {
+                    super::tail::RealFft::short().backward(
+                        &mut self.fft_re[..BLOCK],
+                        &mut self.fft_im[..BLOCK],
+                        &mut self.samples[..],
+                    );
+                    simd::ramp(&self.samples, output, gain_start, gain_step);
+                }
+                add_late(&self.tail, output);
+                return;
+            }
 
             self.fft_re[BLOCK] = 0.0;
             self.fft_im[BLOCK] = 0.0;
@@ -641,12 +731,12 @@ pub mod conv {
 
             fft(&mut self.fft_re, &mut self.fft_im, true, self.kernels);
 
-            let gain_start = gains[0];
-            let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
             #[cfg(target_arch = "x86_64")]
             if self.kernels.avx2_fma {
                 // SAFETY: DspKernels::select checked both CPU features.
-                return unsafe { simd::ramp(&self.fft_re, output, gain_start, gain_step) };
+                unsafe { simd::ramp(&self.fft_re, output, gain_start, gain_step) };
+                add_late(&self.tail, output);
+                return;
             }
             for (i, (dst, &re)) in output[..BLOCK]
                 .iter_mut()
@@ -663,6 +753,97 @@ pub mod conv {
     fn noise(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (*seed as i32) as f32 / 2147483648.0
+    }
+
+    /// A decaying response cut up as the title's are.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    fn response(count: usize, seed: &mut u32) -> Vec<f32> {
+        // Out by the last block, as real ones are: that one has no neighbour
+        // for its second half, and the title's scheme plays it at half level.
+        let end = (count - 1) * BLOCK;
+        let fade = |i: usize| end.saturating_sub(i) as f32 / end as f32;
+        // Neighbours averaged: nothing at the bin the title's data leaves out.
+        let raw: Vec<f32> = (0..=count * BLOCK).map(|_| noise(seed)).collect();
+        let h: Vec<f32> = (0..count * BLOCK).map(|i| (raw[i] + raw[i + 1]) * 0.1 * (-(i as f32) / 20_000.0).exp() * fade(i)).collect();
+        let mut ir = vec![0.0; count * N];
+        for (p, part) in ir.chunks_exact_mut(N).enumerate() {
+            let x: Vec<f32> = (0..N).map(|k| (p * BLOCK + k).checked_sub(BLOCK).map_or(0.0, |lag| 0.5 * h[lag])).collect();
+            let (mut re, mut im) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+            // SAFETY: checked above.
+            unsafe { super::tail::RealFft::short().forward(&x, &mut re, &mut im) };
+            for (b, bin) in part.chunks_exact_mut(2).enumerate() {
+                bin.copy_from_slice(&[re[b], im[b]]);
+            }
+        }
+        ir
+    }
+
+    /// A long response, whose partitions share halves as the title's do: with
+    /// its tail in long partitions it sounds the same.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn long_tail_sounds_as_short_partitions() {
+        if !DspKernels::select(None).avx2_fma {
+            return;
+        }
+        let mut seed = 5;
+        let mut responses: Vec<(String, Vec<f32>)> = Vec::new();
+        for count in [23, 24, 25, 70, 103] {
+            responses.push((format!("made, {count}"), response(count, &mut seed)));
+        }
+        // The title's own, where there are any (`LARP_DSP_DUMP`).
+        for file in std::env::var("LARP_DSP_RESPONSES").ok().into_iter().flat_map(|d| std::fs::read_dir(d).unwrap()) {
+            let file = file.unwrap().path();
+            let bytes = std::fs::read(&file).unwrap();
+            responses.push((file.display().to_string(), bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()));
+        }
+        for (name, ir) in responses {
+            let mut ours = Convolver::new(&ir).unwrap();
+            let mut plain = Convolver::new(&ir).unwrap();
+            if ours.tail.is_none() {
+                assert!(ir.len() < 25 * N || !name.starts_with("made"), "{name}: no tail");
+                continue;
+            }
+            // The whole response again, without a tail.
+            plain.tail = None;
+            plain.full_size = true;
+            plain.ir = ir
+                .chunks_exact(N)
+                .take_while(|p| p[0].to_bits() != MARKER)
+                .map(|src| {
+                    let mut part = Spectrum::ZERO;
+                    part.nonzero = true;
+                    for (b, bin) in src.chunks_exact(2).enumerate() {
+                        (part.re[b], part.im[b]) = (bin[0], bin[1]);
+                    }
+                    part
+                })
+                .collect();
+            plain.ring = vec![Spectrum::ZERO; plain.ir.len()];
+            let blocks = 2 * plain.ir.len() + 20;
+            let (mut sound, mut off) = (0.0f64, 0.0f64);
+            for i in 0..blocks {
+                let mut input = [0.0; BLOCK];
+                // Sound, a long silence for the tail to ring out in, sound.
+                if i < 12 || i > blocks - 15 {
+                    let mut last = 0.0;
+                    input.fill_with(|| {
+                        // Little at the very top, where the title's data has no bin.
+                        last = 0.7 * last + 0.3 * noise(&mut seed);
+                        last
+                    });
+                }
+                let gains = [1.0, 0.5 + i as f32 / 100.0];
+                let (mut a, mut b) = ([0.0; BLOCK], [0.0; BLOCK]);
+                plain.process(&input, gains, &mut a);
+                ours.process(&input, gains, &mut b);
+                sound += a.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+                off += a.iter().zip(&b).map(|(&x, &y)| f64::from(x - y).powi(2)).sum::<f64>();
+            }
+            let db = 10.0 * (off / sound).log10();
+            eprintln!("{name}: {} partitions, difference {db:.0} dB", plain.ir.len());
+            assert!(db < -60.0, "{name}: {db}");
+        }
     }
 
     #[test]
@@ -762,9 +943,24 @@ pub mod conv {
         }
         let mut seed = 17;
         let input = std::array::from_fn(|_| noise(&mut seed));
-        for count in [32, 64] {
+        for count in [32, 64, 90] {
             let ir: Vec<_> = (0..N * count).map(|_| noise(&mut seed) * 0.25).collect();
+            // As made: with the tail in long partitions.
+            let mut tailed = Convolver::new(&response(count, &mut seed)).unwrap();
+            let mut best = f64::MAX;
+            let mut out = [0.0; BLOCK];
+            for _ in 0..7 {
+                let start = Instant::now();
+                for _ in 0..512 {
+                    tailed.process(black_box(&input), [1.0; 2], black_box(&mut out));
+                }
+                best = best.min(start.elapsed().as_secs_f64() * 1e6 / 512.0);
+            }
+            eprintln!("{count} partitions, long tail {}: {best:.2} us/block", tailed.tail.is_some());
+            // As before: every partition short, full-size transforms.
             let mut c = Convolver::new(&ir).unwrap();
+            c.full_size = true;
+            assert!(c.tail.is_none());
             let mut output = [0.0; BLOCK];
             let mut times = [[0.0; 7]; 2];
             for round in 0..7 {
@@ -934,6 +1130,15 @@ pub extern "system" fn XDspActivate(
         // (copied) here at activation as the hardware takes it.
         let ir = (!ir.is_null() && ir_floats != 0)
             .then(|| unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) });
+        // For measuring: each response the title activates, as raw floats.
+        if let (Some(ir), Ok(dir)) = (ir, std::env::var("LARP_DSP_DUMP")) {
+            static NUMBER: AtomicU32 = AtomicU32::new(0);
+            let bytes: Vec<u8> = ir.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let path = std::path::Path::new(&dir).join(format!("ir{:02}.f32", NUMBER.fetch_add(1, Ordering::Relaxed)));
+            if let Err(e) = std::fs::write(&path, bytes) {
+                tracing::warn!("{}: {e}", path.display());
+            }
+        }
         ir.and_then(conv::Convolver::new)
     } else {
         None

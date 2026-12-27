@@ -9,7 +9,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use larp_core::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -228,6 +228,11 @@ pub(crate) fn window_gone() {
 pub fn drain_saves() {
     super::xgamesave::shutdown();
     larp_gpu::windowplace::flush();
+}
+
+/// Ends the title in good order, for the direct renderer's window.
+pub fn end_for(why: &'static str) {
+    end_title(why, Box::new(|| {}));
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`

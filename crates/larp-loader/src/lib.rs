@@ -32,6 +32,8 @@ mod script_report;
 mod detour;
 pub mod vehicle_notch;
 mod hooks;
+#[cfg(windows)]
+mod large_code;
 pub mod prepare;
 mod after;
 mod relocate;
@@ -55,13 +57,15 @@ pub use kind_lookup_guard::enable_kind_lookup_guard;
 pub use script_guard::{enable_script_guard, script_guard_notice};
 pub use script_report::report_script_faults;
 pub use after::call_after;
+#[cfg(windows)]
+pub use large_code::{large_memory, lock_pages_allowed};
 pub use detour::{DetourError, call_site, call_stub, detour, jump_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
-pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+pub use stacks::{dump_stacks, dump_stacks_on_schedule, threads_named};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
 pub use tls::title_tls_index;

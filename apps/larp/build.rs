@@ -85,13 +85,16 @@ fn build_id() {
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 
-/// The target profile of a file named `<16 hex>.<stage>` (without its
-/// extension); `None` for any other name.
+/// The target profile of a file named `<16 hex>.<stage>` or
+/// `<16 hex>.<stage>.stripped` (without its extension); `None` for any other
+/// name. `.stripped` compiles a screen-effect-free variant selected when the
+/// settings strip an effect from that program.
 fn profile(name: &str) -> Option<&'static str> {
     let (hash, stage) = name.split_once('.')?;
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
+    let stage = stage.strip_suffix(".stripped").unwrap_or(stage);
     STAGES.iter().find(|(s, _)| *s == stage).map(|(_, p)| *p)
 }
 

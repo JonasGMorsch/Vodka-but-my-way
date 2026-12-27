@@ -474,6 +474,8 @@ const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "c
 
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
+    // `.stripped.dxil` variants for programs whose settings leave a screen effect out.
+    stripped: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host activates this file.
     shadow_od: OnceLock<Option<File>>,
     // Our softer filter for the shadows of lamps, once it is asked for.
@@ -492,7 +494,7 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
+static HEAP: larp_core::sync::Mutex<Vec<ReplacementHash>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -511,10 +513,20 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+const DOF_COMPOSITE: [(ReplacementHash, &'static str); 2] = [
+    (ReplacementHash(0x456f_02b5_2910_aabc), "pixel"),
+    (ReplacementHash(0xe732_a8b4_bea4_c0dd), "vertex"),
+];
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
+    // The hand-written DoF composite pair bypasses the NVIDIA USER_ZERO
+    // constant-row fix; keep it to AMD where it is safe and faster at 4K.
+    if DOF_COMPOSITE.contains(&key) && !larp_shader::emit::host_is_amd() {
+        return None;
+    }
     files().active(key, crate::host::shadow_od())
 }
 
@@ -693,6 +705,17 @@ impl Replacements {
                 }
             }
         }
+        let mut stripped: Vec<_> = self.stripped.iter().collect();
+        stripped.sort_unstable_by_key(|(key, _)| (key.0.0, key.1));
+        hash.update(b"stripped\0");
+        hash.update(&(stripped.len() as u64).to_le_bytes());
+        for (key, file) in stripped {
+            hash.update(&key.0.0.to_le_bytes());
+            hash.update(&(key.1.len() as u64).to_le_bytes());
+            hash.update(key.1.as_bytes());
+            hash.update(&(file.bytes.len() as u64).to_le_bytes());
+            hash.update(&file.bytes);
+        }
         *hash.finalize().as_bytes()
     }
 }
@@ -727,6 +750,7 @@ fn retired(name: &str) -> bool {
 
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     let mut files = HashMap::new();
+    let mut stripped = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
@@ -754,11 +778,15 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     let mut legacy = Vec::new();
     for path in paths {
         match load_file(&path, bundled) {
-            Ok((key, file)) => {
-                if key.1 == "compute" && legacy_tile_dxil(&file.bytes) {
-                    legacy.push(format!("{}.compute.dxil", key.0));
+            Ok((key, is_stripped, file)) => {
+                if is_stripped {
+                    stripped.insert(key, file);
+                } else {
+                    if key.1 == "compute" && legacy_tile_dxil(&file.bytes) {
+                        legacy.push(format!("{}.compute.dxil", key.0));
+                    }
+                    files.insert(key, file);
                 }
-                files.insert(key, file);
             }
             Err(why) => {
                 refused += 1;
@@ -957,16 +985,26 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         );
         false
     });
+    stripped.retain(|_, file| {
+        let Err(why) = file.validate_sidecars(bundled) else { return true };
+        refused += 1;
+        tracing::warn!(
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        false
+    });
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
+        stripped = stripped.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new() })
+    Ok(Replacements { files, stripped, shadow_od: OnceLock::new(), smooth: OnceLock::new() })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -975,6 +1013,18 @@ fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, Shade
     let (hash, stage) = name.strip_suffix(suffix)?.split_once('.')?;
     let hash = ReplacementHash::parse(hash)?;
     STAGES.iter().find(|s| s.0 == stage).map(|s| (hash, s.0, s.1))
+}
+
+/// As [`key`], also accepting a `.stripped` marker after the stage
+/// (`<16 lower-case hex digits>.<stage>.stripped<suffix>`).
+fn key_with_stripped(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, ShaderKind, bool)> {
+    let (hash, stage) = name.strip_suffix(suffix)?.split_once('.')?;
+    let hash = ReplacementHash::parse(hash)?;
+    let (stage, stripped) = match stage.strip_suffix(".stripped") {
+        Some(stage) => (stage, true),
+        None => (stage, false),
+    };
+    STAGES.iter().find(|s| s.0 == stage).map(|s| (hash, s.0, s.1, stripped))
 }
 
 /// The structure views a `.views` file declares: one per line, `<k> <root
@@ -1300,18 +1350,21 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     // The guarded variant may have changed since open().
-    let (key, file) = load_file(path, path.parent().and_then(Path::parent).is_some_and(bundled_dir))?;
+    let (key, stripped, file) = load_file(path, path.parent().and_then(Path::parent).is_some_and(bundled_dir))?;
+    if stripped {
+        return Err("a stripped replacement cannot be used as a guarded shadow".to_owned());
+    }
     if legacy_tile_dxil(&file.bytes) {
         return Err("incompatible pre-v0.9.0 lighting-tile shader".to_owned());
     }
     Ok((key, file))
 }
 
-fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
+fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, bool, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let Some((hash, stage, kind, stripped)) = key_with_stripped(name, ".dxil") else {
         return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>[.stripped].dxil (or .views, a declaration)".to_owned()
         );
     };
     let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
@@ -1364,7 +1417,7 @@ fn checked(
         tuavs: Vec::new(),
         interface: None,
     };
-    Ok((key, file))
+    Ok(((hash, stage), stripped, file))
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1530,6 +1583,20 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    apply_file(hash, stage, file, host)
+}
+
+/// Puts the `.stripped.dxil` variant for program `hash` of `stage`, if the
+/// folder has one, in place of `host`'s code. Used when the settings leave a
+/// screen effect out of this program.
+pub fn apply_stripped(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    let key = (ReplacementHash::parse(hash)?, stage);
+    let file: &'static File = files().stripped.get(&key)?;
+    apply_file(hash, stage, file, host)
+}
+
+fn apply_file(hash: &str, stage: &str, file: &'static File, host: &mut HostShader) -> Option<&'static Path> {
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1694,6 +1761,56 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// For whoever makes a pack of programs (`hustler-pack`): program `hash` of `stage` in `container` with its replacement's code, where the folder
+/// has one (`None`: it has none, or one that is not for every host). `translated`: the program as the translator makes it without promoted
+/// bindings.
+///
+/// As [`apply`] leaves it, but for three things. Of the registers the layer binds by itself only those the code names stay: a program whose
+/// translation reads the title's structures by address does not any more once rays go through the card's. The entries of its tables it takes as
+/// views' slots are named one by one, the console's list of what the program reads. And the counters are refused: nobody binds them there.
+pub fn for_pack(container: &[u8], hash: &str, stage: &str, translated: Result<HostShader, String>, without: larp_shader::emit::Strips) -> Option<Result<HostShader, String>> {
+    let key = (ReplacementHash::parse(hash)?, STAGES.iter().find(|s| s.0 == stage)?.0);
+    // (As `pipeline`, `replace`: a program that leaves a screen effect out has a form of its own, or keeps its translation.)
+    let none = without == larp_shader::emit::Strips::default();
+    let file = if none { files().files.get(&key).filter(|_| key != FACE_RIG)? } else { files().stripped.get(&key).filter(|_| without.dof)? };
+    Some(pack_form(container, hash, stage, file, translated, none))
+}
+
+fn pack_form(container: &[u8], hash: &str, stage: &str, file: &File, translated: Result<HostShader, String>, whole: bool) -> Result<HostShader, String> {
+    let parsed = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = parsed.part(FourCC::DXIL).ok_or("a container without a program")?;
+    let programs = larp_shader::native_programs(programs.data).map_err(|e| e.to_string())?;
+    let native = programs.iter().find(|p| stage_name(p.stage) == Some(stage)).ok_or("no program of its stage")?;
+    let mut host = match translated {
+        Ok(host) => host,
+        Err(why) => without_translation(hash, stage, native).ok_or(why)?,
+    };
+    const RECORD: u32 = 8;
+    let mut entries: std::collections::BTreeSet<(u8, u32)> =
+        host.slot_views.iter().copied().chain(host.half_views.iter().map(|&(slot, word)| (slot, word / RECORD))).collect();
+    // (Constants are taken by their place or by a view's slot, as the word says.)
+    let table = |u: &&larp_shader::UsedResource| u.root == RootType::Table && !matches!(u.kind, ResourceType::Sampler | ResourceType::Cbv);
+    entries.extend(native.used.iter().filter(table).map(|u| (u.slot, u.table_offset_dwords / RECORD)));
+    entries.retain(|e| e.1 != larp_shader::emit::EVERY_ENTRY);
+    if whole { apply(hash, stage, &mut host) } else { apply_stripped(hash, stage, &mut host) }.ok_or("the layer refuses its replacement")?;
+    let names = |kinds: &[u32], slot: u8| {
+        file.bindings.iter().any(|b| b.space == ROOT_CBV_SPACE && kinds.contains(&b.kind) && (b.lower..=b.upper).contains(&u32::from(slot)))
+    };
+    if names(&[7], SLOT_RT_COUNTS) {
+        return Err("it counts its rays".to_owned());
+    }
+    // (The title's own root views stay, read or not: they are its interface.)
+    host.root_srvs.retain(|&t| t < larp_shader::emit::PROMOTED_SRV_BASE || names(&[3, 4, 5], t));
+    host.root_uavs.retain(|&u| u < larp_shader::emit::PROMOTED_SRV_BASE || names(&[6, 7, 8, 9], u));
+    let traced = host.root_srvs.clone();
+    host.user_data.retain(|u| match u.root {
+        RootType::Other(n) if (USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS)).contains(&n) => traced.contains(&(SLOT_RTAS + (n - USER_RTAS) as u8)),
+        _ => true,
+    });
+    host.slot_views = entries.into_iter().collect();
+    Ok(host)
 }
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
@@ -1982,7 +2099,7 @@ mod tests {
                     }
                     files.insert(*key, file);
                 }
-                Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new() }
+                Replacements { files, stripped: std::collections::HashMap::new(), shadow_od: OnceLock::new(), smooth: OnceLock::new() }
             };
             let without = folder(None).identity(false);
             assert_eq!(folder(Some(true)).active(*key, false).is_some(), used);
@@ -2039,7 +2156,7 @@ mod tests {
             }
             files.insert(key, file);
         }
-        assert!(super::FOLDER.set(Ok(Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new() })).is_ok());
+        assert!(super::FOLDER.set(Ok(Replacements { files, stripped: std::collections::HashMap::new(), shadow_od: OnceLock::new(), smooth: OnceLock::new() })).is_ok());
         let told = || {
             use larp_shader::emit;
             (emit::view_heap_limit(), emit::view_title_limit(), emit::settings_generation())
@@ -2315,6 +2432,7 @@ mod tests {
         let other = (ReplacementHash(42), "compute");
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
+            stripped: std::collections::HashMap::new(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
             smooth: OnceLock::new(),
         };
@@ -2381,10 +2499,11 @@ mod tests {
         let other = (ReplacementHash(42), "compute");
         let with = Replacements {
             files: [(super::RAW_MATERIAL, test_file(7)), (other, test_file(4))].into(),
+            stripped: std::collections::HashMap::new(),
             shadow_od: OnceLock::new(),
             smooth: OnceLock::new(),
         };
-        let without = Replacements { files: [(other, test_file(4))].into(), shadow_od: OnceLock::new(), smooth: OnceLock::new() };
+        let without = Replacements { files: [(other, test_file(4))].into(), stripped: std::collections::HashMap::new(), shadow_od: OnceLock::new(), smooth: OnceLock::new() };
         assert_eq!(crate::rrraw::requested(), raw);
         assert_eq!(with.active(super::RAW_MATERIAL, false).is_none(), raw);
         assert_eq!(with.active(other, false).unwrap().bytes, [4]);
@@ -2527,6 +2646,7 @@ mod tests {
 
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
+            stripped: std::collections::HashMap::new(),
             shadow_od: OnceLock::new(),
             smooth: OnceLock::new(),
         };

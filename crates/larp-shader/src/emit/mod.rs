@@ -114,6 +114,7 @@ pub use by_hash::{RR_RAW, RrRaw, rr_raw};
 pub mod sites;
 mod container;
 mod counted;
+mod dead_old;
 mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
@@ -283,19 +284,34 @@ pub fn shader_opt() -> u32 {
         let fast = std::env::var("LARP_AMD_FAST_FP").ok();
         ShaderPasses::new(mask.as_deref(), fast.as_deref())
     });
-    if !host_is_amd() {
+    let mask = if !host_is_amd() {
         passes.other
     } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
         passes.rx_9000
+    } else if translator_facts().rdna2_tuning {
+        passes.rdna2
     } else {
         passes.radeon
-    }
+    };
+    if EXACT_PRODUCTS.get() { mask & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL) } else { mask }
+}
+
+thread_local! {
+    static EXACT_PRODUCTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` without the passes that take what is read for finite, if `on` (for `make-pack`, whose
+/// list says for which programs): what gathers light from frame to frame keeps for good what once
+/// was no number. Only for tools: the shader cache's key does not ask for it.
+pub fn with_exact_products<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&EXACT_PRODUCTS, on, f)
 }
 
 struct ShaderPasses {
     other: u32,
     radeon: u32,
     rx_9000: u32,
+    rdna2: u32,
 }
 
 impl ShaderPasses {
@@ -305,7 +321,11 @@ impl ShaderPasses {
         // Both masks already honor an explicit LARP_SHADER_OPT. Only a
         // recognized AMD override should replace the family default.
         let rx_9000 = if lighting_override(fast).is_some() { radeon } else { other };
-        Self { other, radeon, rx_9000 }
+        // RDNA 2 keeps fast float math by default as well (RX 6800: -29 % instructions over
+        // the 65 heaviest programs, no lighting artifacts seen in play); LARP_AMD_FAST_FP=0
+        // restores the strict math.
+        let rdna2 = rx_9000;
+        Self { other, radeon, rx_9000, rdna2 }
     }
 }
 
@@ -628,11 +648,20 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let two_sizes = host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32();
+    // (Listed programs that fit more lanes in waves of 32; in waves of 64 if that does not
+    // translate.)
+    if two_sizes
+        && Container::parse(container).is_ok_and(|c| by_hash::narrow_of(by_hash::hash(&c)))
+        && let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container))
+    {
+        return Ok(shader);
+    }
     let first = translate_for_host(container);
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program that
     // does not translate for 64 lanes is translated once more with the forms for 32 lanes,
     // the ones tested on NVIDIA. Every program that translates stays as it was.
-    if matches!(first, Err(ShaderError::Unsupported { .. })) && host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32() {
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && two_sizes {
         if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
             return Ok(shader);
         }
@@ -682,6 +711,34 @@ pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader,
     })
 }
 
+/// The inputs of pixel program `pixel` (a container) with what it reads of each.
+fn inputs_read(pixel: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+    let ps = Container::parse(pixel)?;
+    let mut inputs = Vec::new();
+    if let Some(part) = ps.part(FourCC::ISG1) {
+        inputs = signature(part.data)?;
+        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+        for (i, input) in inputs.iter_mut().enumerate() {
+            input.usage = part.data.get(base + 32 * i + 25)
+                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
+        }
+    }
+    Ok(inputs)
+}
+
+/// What [`link_mesh`] makes of mesh program `original` depends on the pixel program through this
+/// alone: the values it hands on and the components of each.
+pub fn link_key(original: &[u8], pixel: &[u8]) -> Result<u64, ShaderError> {
+    let mesh = Container::parse(original)?;
+    let outputs = mesh.part(FourCC::OSG1).map_or(Ok(Vec::new()), |part| signature(part.data))?;
+    let mut read = blake3::Hasher::new();
+    for (id, cols) in lower::linked_exports(&outputs, &inputs_read(pixel)?) {
+        read.update(&id.to_le_bytes());
+        read.update(&[cols]);
+    }
+    Ok(u64::from_le_bytes(read.finalize().as_bytes()[..8].try_into().expect("eight of 32 bytes")))
+}
+
 /// Oversized mesh stages cache a depth-only form. A color pipeline must
 /// link these against its actual pixel signature before PSO creation. Keep
 /// the same root ABI and never infer reachability from a shader hash.
@@ -695,17 +752,7 @@ pub fn link_mesh(
     if element_count(original)? <= element_count(cached)? {
         return Ok(None);
     }
-    let ps = Container::parse(pixel)?;
-    let mut inputs = Vec::new();
-    if let Some(part) = ps.part(FourCC::ISG1) {
-        inputs = signature(part.data)?;
-        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
-        for (i, input) in inputs.iter_mut().enumerate() {
-            input.usage = part.data.get(base + 32 * i + 25)
-                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
-        }
-    }
-    lower::with_mesh_inputs(inputs, || {
+    lower::with_mesh_inputs(inputs_read(pixel)?, || {
         let emit = || translate(original);
         if lean { with_promote_cbvs_disabled(emit) } else { emit() }
     }).map(Some)
@@ -1276,7 +1323,7 @@ fn emit_forms(
     } else {
         "multiple returning LDS counter atomics"
     };
-    paired_or_refused_for(Ok(chosen.shader), paired, hash, lower::host_max_wave() == 32, hazard)
+    paired_or_refused_for(Ok(chosen.shader), paired, hash, lower::card_max_wave() == 32, hazard)
 }
 
 /// Keep the pairing decisions attached to their form through widening and retries.

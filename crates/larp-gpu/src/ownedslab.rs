@@ -18,12 +18,12 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap, ID3D12Resource,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, ID3D12Heap, ID3D12Resource,
 };
 
 /// Legacy and system memory heap capacity.
@@ -235,6 +235,8 @@ static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS))
 enum PoolKind {
     Owned,
     Uploaded,
+    /// Card memory the CPU maps ([`mapped_buffer`]).
+    Mapped,
 }
 
 struct ReuseHeap<H> {
@@ -313,7 +315,7 @@ impl<H> ReuseHeap<H> {
 }
 
 struct ReuseSlabs<H> {
-    pools: Mutex<[Vec<ReuseHeap<H>>; 2]>,
+    pools: Mutex<[Vec<ReuseHeap<H>>; 3]>,
     counts: &'static Counts,
     over_budget: fn() -> bool,
 }
@@ -340,7 +342,7 @@ fn growth_allowed(explicit: bool, cap: u64, may_grow: impl FnOnce(u64) -> bool) 
 
 impl<H> ReuseSlabs<H> {
     const fn new(counts: &'static Counts, over_budget: fn() -> bool) -> Self {
-        Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
+        Self { pools: Mutex::new([Vec::new(), Vec::new(), Vec::new()]), counts, over_budget }
     }
 
     fn sweep(&self, idle: impl Fn(u64) -> bool) -> Vec<ReuseHeap<H>> {
@@ -637,21 +639,70 @@ fn place_owned<H: Clone>(
     allocate(slabs, size, kind, allow, make)
 }
 
+/// Heaps of mapped card memory: larger, as making one waits for the card's
+/// memory manager and every translator waits behind it.
+const MAPPED_HEAP: u64 = 32 << 20;
+
+/// Mapped buffers placed in a shared heap, and made on their own, since the
+/// last [`mapped_counts`].
+static MAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn mapped_counts() -> [u64; 2] {
+    std::array::from_fn(|i| MAPPED[i].swap(0, Relaxed))
+}
+
+/// A buffer of `size` bytes in card memory the CPU maps, placed in a shared
+/// heap (`LARP_OBJECT_DIRECT`; `LARP_OBJECT_DIRECT_BLOCKS=0`: each on its
+/// own). One on its own is made and freed by the driver with a wait for the
+/// card's memory manager, while the pass over the heap holds every translator:
+/// they waited there 1,184 ms a second against 283 without such buffers.
+///
+/// The caller writes the first `len` bytes before anything reads them. What
+/// is behind them is cleared here, by the CPU: a clear by the card ([`queue_zero`])
+/// would run after those bytes were written in place and take them away.
+pub(crate) fn mapped_buffer(size: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, Placed)> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LARP_OBJECT_DIRECT_BLOCKS").as_deref().map(str::trim) != Ok("0"));
+    let host = crate::host::host()?;
+    let made = (on && len <= size && size <= LARGEST && enabled() && reuse_enabled() && host.card_mapped_supported())
+        .then(|| reuse_buffer(size, PoolKind::Mapped))
+        .flatten()
+        .and_then(|(buffer, placed)| {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a live buffer in a heap the CPU maps; nothing is read back.
+            unsafe { buffer.Map(0, Some(&Default::default()), Some(&mut data)) }.ok()?;
+            let data = data.cast::<u8>();
+            if data.is_null() {
+                return None;
+            }
+            // SAFETY: `size` bytes are mapped and the range is this buffer's alone.
+            unsafe {
+                std::ptr::write_bytes(data.add(len as usize), 0, (size - len) as usize);
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_sfence();
+            }
+            Some((buffer, data, placed))
+        });
+    MAPPED[usize::from(made.is_none())].fetch_add(1, Relaxed);
+    made
+}
+
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
     let tight = crate::cardmem::tight_budget();
     let slot = REUSE_SLABS.allocate(
-        pool, size, reuse_capacity(tight), !matches!(ZERO_SOURCE.get(), Some(None)),
+        pool, size, if pool == PoolKind::Mapped { MAPPED_HEAP } else { reuse_capacity(tight) }, !matches!(ZERO_SOURCE.get(), Some(None)),
         |cap| growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow),
-        |cap| make(false, cap),
+        |cap| if pool == PoolKind::Mapped { make_as(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }, false, cap) } else { make(false, cap) },
     )?;
-    let needs_zero = slot.needs_zero;
+    // (The CPU clears a mapped one: [`mapped_buffer`].)
+    let needs_zero = slot.needs_zero && pool != PoolKind::Mapped;
     if needs_zero {
         zero_source()?;
     }
     let buffer = match pool {
         PoolKind::Owned => host.owned_title_buffer(size, Some((&slot.heap, slot.offset)))?,
-        PoolKind::Uploaded => host.uav_buffer_from(&slot.heap, slot.offset, size)?,
+        PoolKind::Uploaded | PoolKind::Mapped => host.uav_buffer_from(&slot.heap, slot.offset, size)?,
     };
     let unknown = SlotTag::unknown(slot);
     // SAFETY: the resource retains the tag through its final COM release.
@@ -720,11 +771,15 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
 }
 
 fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
+    make_as(properties(shared), shared, capacity)
+}
+
+fn make_as(properties: D3D12_HEAP_PROPERTIES, shared: bool, capacity: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: capacity,
-        Properties: properties(shared),
+        Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -739,6 +794,15 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency_priority::set_heap(
+        &host.device,
+        &heap,
+        if shared {
+            crate::residency_priority::Priority::Low
+        } else {
+            crate::residency_priority::Priority::Elevated
+        },
+    );
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
     tracing::debug!(
         shared,

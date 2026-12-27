@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use larp_core::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;

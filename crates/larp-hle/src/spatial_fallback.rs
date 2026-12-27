@@ -26,7 +26,7 @@
 use std::cmp::Reverse;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use larp_core::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Signature of the title's spatial audio initializer (`0x1E7_F580` on 1.0.2.1).

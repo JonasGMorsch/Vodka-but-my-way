@@ -11,15 +11,18 @@ mod evidence;
 mod first_person_fov;
 mod heap_events;
 mod hooks;
+mod lent;
 mod inspect;
 mod mips;
 mod mods;
 mod pieces;
 mod rain;
 mod record_room;
+mod direct;
 mod run;
 mod shader;
 mod subrender;
+mod title_opt;
 mod shader_manifest;
 mod translate;
 mod weather;
@@ -61,6 +64,33 @@ unsafe extern "C" {
     // Exported by the mimalloc library the `mimalloc` crate links (without
     // its `extended` feature the binding is not re-exported).
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    fn mi_manage_os_memory(
+        start: *mut std::ffi::c_void,
+        size: usize,
+        is_committed: bool,
+        is_large: bool,
+        is_zero: bool,
+        numa_node: i32,
+    ) -> bool;
+}
+
+/// `LARP_LARGE_HEAP_MB=<MiB>`: that much memory in 2 MiB pages, taken once
+/// here and given to our allocator. Its own switch
+/// (`MIMALLOC_ALLOW_LARGE_OS_PAGES`) asks for them while the game runs, and
+/// one drive stood still for 4.3 s, another for 1.9 s, both with it on.
+#[cfg(windows)]
+fn large_heap() {
+    let Some(mb) = std::env::var("LARP_LARGE_HEAP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    let Some((at, len)) = larp_loader::large_memory(mb.min(16384)) else {
+        tracing::warn!(mb, "large heap: no memory in 2 MiB pages; ordinary pages stay in use");
+        return;
+    };
+    // SAFETY: fresh, zeroed, committed memory that is never given back.
+    let used = unsafe { mi_manage_os_memory(at as *mut _, len, true, true, true, -1) };
+    tracing::info!(asked_mb = mb, mb = len >> 20, used, ms = start.elapsed().as_millis() as u64, "large heap: memory in 2 MiB pages");
 }
 
 /// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
@@ -314,7 +344,12 @@ fn main() -> Result<()> {
     let low_memory = cli
         .as_ref()
         .is_ok_and(|cli| cli.command.starts_title())
-        .then(larp_hle::modules::xmem::reserve_low4g_cushion);
+        .then(|| {
+            // (Below 2 GB, where the direct renderer needs a longer piece; the heap may as well lie above.)
+            #[cfg(windows)]
+            hustler_pc::direct::reserve_low();
+            larp_hle::modules::xmem::reserve_low4g_cushion()
+        });
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     larp_core::logging::init();
     struct LogFlushGuard;
@@ -324,6 +359,12 @@ fn main() -> Result<()> {
         }
     }
     let _log_flush = LogFlushGuard;
+    // The direct renderer has a process of its own compile what is missing.
+    if let Some(done) = direct::compiles() {
+        return done;
+    }
+    #[cfg(windows)]
+    large_heap();
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(

@@ -153,7 +153,7 @@ pub(crate) fn before_indirect<'a>(
     let Some(program) = drain_before(list, last, hashes, most.max(1)) else {
         return;
     };
-    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static SAID: larp_core::sync::Mutex<Vec<String>> = larp_core::sync::Mutex::new(Vec::new());
     let Ok(mut said) = SAID.lock() else { return };
     if said.len() < 16 && !said.iter().any(|s| s == program) {
         said.push(program.to_owned());

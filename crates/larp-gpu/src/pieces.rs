@@ -116,7 +116,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use larp_core::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -327,19 +327,62 @@ struct Buffer {
 /// occupy their units until settlement. Placement never needs the sparse lock.
 struct Space {
     free: BTreeMap<u32, u32>,
+    /// Count of free runs by length, and the longest of them, so a request
+    /// no run can hold skips walking the map at all.
+    by_len: BTreeMap<u32, u32>,
+    max_run: u32,
+    /// The longest free run that starts in each [`BLOCK`] units, so the
+    /// first run that is long enough is found without a walk over them all.
+    block_max: Vec<u32>,
     chunk_units: u32,
     chunk_used: Vec<u32>,
     chunk_emptied_ms: Vec<u64>,
 }
 
+/// Units a [`Space::block_max`] entry covers.
+const BLOCK: u32 = 512;
+
 impl Space {
     fn new(chunk: u64) -> Self {
         let count = (LARGE / chunk) as usize;
+        let mut block_max = vec![0; UNITS.div_ceil(BLOCK) as usize];
+        block_max[0] = UNITS;
         Self {
             free: BTreeMap::from([(0, UNITS)]),
+            by_len: BTreeMap::from([(UNITS, 1)]),
+            max_run: UNITS,
+            block_max,
             chunk_units: (chunk / UNIT) as u32,
             chunk_used: vec![0; count],
             chunk_emptied_ms: vec![0; count],
+        }
+    }
+
+    /// The lowest free run of `n` units or more.
+    fn first_fit(&self, n: u32) -> Option<u32> {
+        if self.max_run < n {
+            return None;
+        }
+        let block = self.block_max.iter().position(|&longest| longest >= n.max(1))? as u32;
+        self.free.range(block * BLOCK..(block + 1) * BLOCK).find(|&(_, &len)| len >= n).map(|(&first, _)| first)
+    }
+
+    /// The free runs that start in `unit`'s block changed.
+    fn note_block(&mut self, unit: u32) {
+        let block = unit / BLOCK;
+        if let Some(longest) = self.block_max.get_mut(block as usize) {
+            *longest = self.free.range(block * BLOCK..(block + 1) * BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
+        }
+    }
+
+    fn note_len(&mut self, len: u32, add: bool) {
+        if add {
+            *self.by_len.entry(len).or_insert(0) += 1;
+        } else if let Some(count) = self.by_len.get_mut(&len) {
+            *count -= 1;
+            if *count == 0 {
+                self.by_len.remove(&len);
+            }
         }
     }
 
@@ -354,13 +397,56 @@ impl Space {
     }
 
     fn take(&mut self, first: u32, n: u32) {
+        let (start, len) = match self.free.get(&first) {
+            Some(&len) => (first, len),
+            None => {
+                let (&start, &len) = self.free.range(..first).next_back().expect("placement in a free run");
+                (start, len)
+            }
+        };
+        self.note_len(len, false);
         take_range(&mut self.free, first, n);
+        // The run that was cut started at `start`; what is left behind the
+        // cut starts at its end.
+        self.note_block(start);
+        if (first + n) / BLOCK != start / BLOCK {
+            self.note_block(first + n);
+        }
+        let prefix = first - start;
+        let suffix = start + len - (first + n);
+        if prefix > 0 {
+            self.note_len(prefix, true);
+        }
+        if suffix > 0 {
+            self.note_len(suffix, true);
+        }
+        if len >= self.max_run {
+            self.max_run = self.by_len.keys().next_back().copied().unwrap_or(0);
+        }
         self.adjust_chunks(first, n, true, 0);
     }
 
     /// A rollback passes zero so it cannot advertise a failed mapping as recent.
     fn release(&mut self, first: u32, n: u32, now_ms: u64) {
-        give(&mut self.free, first, n);
+        let mut start = first;
+        if let Some((&left, &width)) = self.free.range(..first).next_back()
+            && left + width == first
+        {
+            self.note_len(width, false);
+            start = left;
+        }
+        if let Some(&right) = self.free.get(&(first + n)) {
+            self.note_len(right, false);
+        }
+        let merged = give(&mut self.free, first, n);
+        self.note_len(merged, true);
+        self.max_run = self.max_run.max(merged);
+        // The merged run starts at `start`; one that began right behind the
+        // released units is gone.
+        self.note_block(start);
+        if (first + n) / BLOCK != start / BLOCK {
+            self.note_block(first + n);
+        }
         self.adjust_chunks(first, n, false, now_ms);
     }
 
@@ -696,10 +782,7 @@ impl State {
         let found = if fullest_first() {
             pick_place(spaces, n, crate::host::now_ms())
         } else {
-            spaces.find_map(|(slot, s)| {
-                let (&first, _) = s.free.iter().find(|&(_, &len)| len >= n)?;
-                Some((slot, first))
-            })
+            spaces.find_map(|(slot, s)| Some((slot, s.first_fit(n)?)))
         };
         let (slot, first) = match found {
             Some(found) => found,
@@ -885,7 +968,7 @@ fn pick_place<'a>(
     // 1. Pack the fullest occupied chunk with a contiguous fit.
     let mut best: Option<(u32, u32, u32)> = None;
     for (slot, s) in spaces.clone() {
-        if n > s.chunk_units {
+        if n > s.chunk_units || s.max_run < n {
             continue;
         }
         for (c, &used) in s.chunk_used.iter().enumerate() {
@@ -905,7 +988,7 @@ fn pick_place<'a>(
     // A free run spanning more than one boundary has an empty middle
     // chunk. With no intra-chunk fit, a qualifying run must straddle.
     for (slot, s) in spaces.clone() {
-        if n > s.chunk_units {
+        if n > s.chunk_units || s.max_run < n {
             continue;
         }
         for (&first, &len) in &s.free {
@@ -930,7 +1013,7 @@ fn pick_place<'a>(
     // recently emptied chunk while it is likely to still be mapped.
     let mut empty: Option<(u64, u32, u32)> = None;
     for (slot, s) in spaces.clone() {
-        if n > s.chunk_units {
+        if n > s.chunk_units || s.max_run < n {
             continue;
         }
         for (c, &used) in s.chunk_used.iter().enumerate() {
@@ -952,6 +1035,9 @@ fn pick_place<'a>(
     // chunks touched. Check the run start and the first aligned alternative.
     let mut multi: Option<((usize, usize), u32, u32)> = None;
     for (slot, s) in spaces {
+        if s.max_run < n {
+            continue;
+        }
         for (&start, &len) in &s.free {
             if len < n {
                 continue;
@@ -973,7 +1059,8 @@ fn pick_place<'a>(
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, first: u32, mut n: u32) {
+/// Returns the length of the joined run.
+fn give(free: &mut BTreeMap<u32, u32>, first: u32, mut n: u32) -> u32 {
     // Remove the right neighbour once, then extend the left one in place.
     if let Some(right) = free.remove(&(first + n)) {
         n += right;
@@ -982,9 +1069,11 @@ fn give(free: &mut BTreeMap<u32, u32>, first: u32, mut n: u32) {
         && left + *width == first
     {
         *width += n;
+        n = *width;
     } else {
         free.insert(first, n);
     }
+    n
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1922,6 +2011,39 @@ mod tests {
         give(&mut free, 14, 4);
         give(&mut free, 8, 6);
         assert_eq!(free, BTreeMap::from([(2, 16)]));
+    }
+
+    #[test]
+    fn first_fit_finds_what_a_walk_over_every_run_finds() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let mut held: Vec<(u32, u32)> = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % u64::from(below)) as u32
+        };
+        for step in 0..60_000u32 {
+            // Fill, thin out, and fill again.
+            if next(100) < if step / 10_000 % 2 == 0 { 65 } else { 40 } || held.is_empty() {
+                let n = 1 + if next(8) == 0 { next(9000) } else { next(60) };
+                let walked = s.free.iter().find(|&(_, &len)| len >= n).map(|(&first, _)| first);
+                assert_eq!(s.first_fit(n), walked, "step {step}, {n} units");
+                if let Some(first) = walked {
+                    s.take(first, n);
+                    held.push((first, n));
+                }
+            } else {
+                let (first, n) = held.swap_remove(next(held.len() as u32) as usize);
+                s.release(first, n, 0);
+            }
+        }
+        for (first, n) in held {
+            s.release(first, n, 0);
+        }
+        assert_eq!((s.free.clone(), s.max_run, s.block_max[0]), (BTreeMap::from([(0, UNITS)]), UNITS, UNITS));
+        assert_eq!(s.first_fit(UNITS), Some(0));
     }
 
     #[test]

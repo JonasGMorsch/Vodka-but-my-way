@@ -88,6 +88,11 @@ fn main() {
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success());
+    // (Without this a clang-cl put on PATH later is not noticed, and cl.exe's build stays.)
+    println!("cargo:rerun-if-env-changed=PATH");
+    if release && msvc && !prefer_clang && cfg!(windows) {
+        println!("cargo:warning=no clang-cl.exe on PATH: Opus is built with the default compiler");
+    }
     if release && x86 && msvc {
         add_decoder_dispatch(&mut common, &mut avx2);
     }

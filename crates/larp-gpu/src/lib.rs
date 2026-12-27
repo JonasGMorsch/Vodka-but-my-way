@@ -17,7 +17,10 @@
 
 mod submitzones;
 mod submitahead;
+mod submitearly;
 pub mod framewaits;
+mod prefprof;
+mod abtest;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -25,6 +28,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod ownviews;
 mod cullfirst;
 pub mod nvprofile;
 mod pix;
@@ -36,6 +40,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+pub(crate) mod delay;
 mod directslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -44,7 +49,9 @@ mod passes;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
+pub mod later;
 pub mod mips;
+mod cardtruth;
 mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -66,6 +73,7 @@ pub mod fsr;
 pub mod xess;
 pub mod xefg;
 mod fgcar;
+mod xefg_lists;
 mod fsrfg;
 mod cache_gc;
 pub mod capture;
@@ -86,6 +94,8 @@ pub mod antilag;
 pub mod descriptor;
 pub mod device;
 mod draw;
+#[cfg(all(windows, feature = "replay"))]
+pub use draw::tablebench;
 mod drivercache;
 mod emptypages;
 pub mod dxgi;
@@ -120,12 +130,18 @@ pub mod reflex;
 pub mod streamline;
 pub mod regions;
 mod residency;
+mod residency_priority;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
 mod sampler;
+pub use sampler::upscaler_bias_less;
+/// The maker of marks ([`safecopy::marks_known`]), if this processor has one.
+pub fn marks_known() -> Option<fn(*const u8, &mut [u64]) -> bool> {
+    safecopy::marks_supported().then_some(safecopy::marks_known as _)
+}
 pub use sampler::{
     ask_aniso16, ask_manual_mip_bias, ask_texture_sharpness, parse_texture_sharpness, sampler_options,
     upscaler_bias_is_whole, with_asked_samplers,
@@ -161,6 +177,7 @@ mod vendor;
 pub use vendor::{TranslationFixture, TranslationProfile, runs_under_wine, stand_in_for};
 mod vmcalls;
 mod watch;
+pub use watch::large_heap_made;
 pub mod wcheap;
 pub mod wcdemand;
 pub mod windowplace;

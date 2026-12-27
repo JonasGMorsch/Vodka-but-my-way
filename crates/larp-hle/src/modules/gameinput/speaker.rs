@@ -40,7 +40,7 @@
 //! alone, so a call is never lost. `LARP_DS_SPEAKER=0` leaves the hooks out.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::settings::ControllerOption;
@@ -1047,7 +1047,7 @@ pub(super) fn interleave(samples: &[f32], channels: usize, out: &mut [f32]) {
 /// start in the order they were made ready.
 mod phone {
     use std::collections::{BTreeMap, VecDeque};
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1239,7 +1239,7 @@ mod phone {
 /// Tells of each spoken line, when it is made ready, whether it is one over
 /// the phone.
 mod lines {
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     #[cfg(feature = "diagnostics")]
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1381,7 +1381,7 @@ mod lines {
 #[cfg(feature = "diagnostics")]
 mod activity {
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1554,7 +1554,7 @@ mod tests {
     /// An alarm or a recording has a route too, and is not the phone's.
     #[test]
     fn a_line_over_the_phone_is_told_by_its_route() {
-        let phone = std::sync::Mutex::new(phone::Phone::new());
+        let phone = larp_core::sync::Mutex::new(phone::Phone::new());
         let told = |route: u32, name: &str| lines::made_ready(&phone, 0x1000, route, || name.to_owned());
         assert!(told(0x8_77b9, "PSUM_X_MEET_1"));
         assert!(told(0x8_5456, "FLOW_X_VM_1"));

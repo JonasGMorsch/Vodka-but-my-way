@@ -469,7 +469,7 @@ pub(super) fn with_mesh_inputs<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T
     f()
 }
 
-fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8)> {
+pub(super) fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8)> {
     let mut id = 0;
     outputs.iter().map(|out| {
         let mut cols = out.cols;
@@ -1539,6 +1539,9 @@ struct Lower<'a> {
     made_phis: Vec<(V, usize, usize)>,
     /// An instruction is being evaluated for every lane, whatever EXEC ([`Self::make`]).
     unguarded: bool,
+    /// `LARP_DEAD_OLD`: the guarded writes whose kept lanes nothing reads
+    /// ([`super::dead_old`]), found at the first guard.
+    dead_old: Option<HashSet<(usize, usize)>>,
     /// Index of the instruction being lowered in its IR block.
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
@@ -3343,6 +3346,36 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether a wave's OR is collected lane by lane ([`Lower::wave_or_by_lanes`]): on RX 6000 cards. `LARP_WAVE_OR_LOOP=0` or `1`: nowhere, everywhere.
+fn wave_or_loop() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| std::env::var("LARP_WAVE_OR_LOOP").ok().map(|v| v.trim() != "0"));
+    set.unwrap_or_else(|| super::translator_facts().rdna2_tuning)
+}
+
+/// Whether compute programs make the values they read again far below once more there
+/// (`bitcode::opt::remade`): on RX 6000 cards. `LARP_REMAKE_FAR=0` or `1`: nowhere, everywhere.
+pub(super) fn remake_far() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| std::env::var("LARP_REMAKE_FAR").ok().map(|v| v.trim() != "0"));
+    set.unwrap_or_else(|| super::translator_facts().rdna2_tuning)
+}
+
+/// Whether the light a full reflectance leaves has a finite reciprocal ([`Lower::off_zero`]; recompdev/tequila 7211fc13).
+/// `LARP_FINITE_MIRROR=0`: it is infinite there, as before.
+fn finite_mirror() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FINITE_MIRROR").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether compute programs read one row of a table where they keep one of several
+/// (`bitcode::opt::one_row`): on RX 6000 cards. `LARP_ONE_ROW=0` or `1`: nowhere, everywhere.
+pub(super) fn one_row() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| std::env::var("LARP_ONE_ROW").ok().map(|v| v.trim() != "0"));
+    set.unwrap_or_else(|| super::translator_facts().rdna2_tuning)
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -3350,8 +3383,14 @@ pub fn set_host_max_wave(lanes: u32) {
     super::key::settings_changed();
 }
 
-/// The host GPU's `WaveLaneCountMax` (`0` when unknown).
+/// The host GPU's `WaveLaneCountMax` (`0` when unknown), or 32 for a program that is made for
+/// waves of 32 ([`with_forced_wave32`]).
 pub fn host_max_wave() -> u32 {
+    if FORCED_WAVE32.get() { 32 } else { card_max_wave() }
+}
+
+/// The host GPU's `WaveLaneCountMax` (`0` when unknown), whatever is being made.
+pub(super) fn card_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return if wave32 { 32 } else { 64 };
@@ -4298,6 +4337,7 @@ impl<'a> Lower<'a> {
             made: HashMap::new(),
             made_phis: Vec::new(),
             unguarded: false,
+            dead_old: None,
             cur_inst: 0,
             scalars,
             free: HashMap::new(),
@@ -4681,6 +4721,7 @@ impl<'a> Lower<'a> {
                 }
             }
             (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
+            (Op::Or, None) if self.s.threads.is_some() && wave_or_loop() => self.wave_or_by_lanes(arg),
             (Op::Or | Op::And | Op::Xor, None) => {
                 let k = self.s.m.i8(match op {
                     Op::And => 0,
@@ -5887,18 +5928,21 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        // Compute the fault-ring slot inside the cold missing-page branch so the
+        // non-power-of-two `urem(page, MEMORY_FAULTS - 1)` never runs on the hot path.
+        let fc = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(fc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(fc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(fc, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            fc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -6830,6 +6874,29 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, nan, least, median)
     }
 
+    /// `d`, the divisor of a reciprocal, kept off 0 where it is what a reflectance leaves of
+    /// the light, `saturate(1 - max(..))`.
+    ///
+    /// The title's lighting weighs the light under a surface's shine with
+    /// `colour * (1 / (1 - max(f0))) * (1 - max(f))`. Where the reflectance reaches 1 (chrome)
+    /// the console multiplies an infinity by 0, and its zero rule gives 0. Between the two
+    /// products stand a lerp and joins of the program, past which [`Self::legacy_mul`] does not see
+    /// that a factor can be infinite: the guard went, and `Inf * 0` was NaN, a black texel.
+    /// With a finite reciprocal the 0 wins without a guard. A float in [0, 1] taken from 1
+    /// leaves 0 or at least 2^-24, so every other reciprocal keeps its bits.
+    fn off_zero(&mut self, d: V) -> V {
+        if !finite_mirror() {
+            return d;
+        }
+        let Some((rest, guard)) = self.s.m.rest_of_max(d) else {
+            return d;
+        };
+        let least = self.s.m.f32(LEAST_REST.to_bits());
+        let rest = self.binary(35, rest, least);
+        // (a lane outside the guard divides by what its register had)
+        guard.map_or(rest, |(guard, old)| self.s.m.select(self.cur, guard, rest, old))
+    }
+
     /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
     /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
     /// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
@@ -7574,9 +7641,48 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(at, pred::NE, t, z)
     }
 
+    /// `LARP_DEAD_OLD`: find, once, the guarded writes whose kept lanes nothing reads.
+    fn ensure_dead_old(&mut self) {
+        if self.dead_old.is_some() {
+            return;
+        }
+        let p = self.x.p;
+        let secs: Vec<HashMap<usize, super::wave::Section>> =
+            (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
+        let in_sec = |b: usize, i: usize| secs[b].iter().any(|(&s, sec)| i >= s && i <= sec.end);
+        let evals = &self.made_of.evals;
+        let needed = &self.scalars.needed;
+        let candidate = |b: usize, i: usize| {
+            let inst = &p.blocks[b].insts[i];
+            let Fields::Valu(v) = &inst.fields else { return false };
+            let name = inst.name();
+            const CROSS: [&str; 12] = [
+                "lane", "mbcnt", "cmp", "dpp", "swizzle", "permute", "interp", "_co_", "_ci_", "bcnt", "ff1",
+                "mov_fed",
+            ];
+            v.dpp.is_none()
+                && !evals.contains(&(b, i))
+                && !in_sec(b, i)
+                && !CROSS.iter().any(|c| name.contains(c))
+                && !inst.writes.is_empty()
+                && inst.writes.iter().all(|&(r, w)| matches!(r, Reg::V(_)) && !needed.contains(&w))
+        };
+        let special = |b: usize, i: usize| evals.contains(&(b, i)) || in_sec(b, i);
+        let found = super::dead_old::find(p, self.x.st, &candidate, &special);
+        self.dead_old = Some(found);
+    }
+
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
         if self.unguarded {
             return Ok(None);
+        }
+        // `LARP_DEAD_OLD`: a guarded write whose kept (old) lanes nothing reads takes the new
+        // value in every lane, so the old value need not stay live.
+        if dead_old_on() && self.x.st.guards[b][i].is_some() {
+            self.ensure_dead_old();
+            if self.dead_old.as_ref().is_some_and(|d| d.contains(&(b, i))) {
+                return Ok(None);
+            }
         }
         let g = match self.x.st.guards[b][i] {
             None => None,
@@ -8659,6 +8765,50 @@ impl<'a> Lower<'a> {
             self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[])
         };
         self.s.m.select(c, helper, own, first)
+    }
+
+    /// `WaveActiveBitOr(x)` without a register of every lane: the first lane that has a bit not
+    /// collected yet is read, until no lane has one.
+    ///
+    /// AMD's driver makes the wave operation of steps between lanes that run in all lanes, in or
+    /// out of the branch. The register for them comes on top of those it hands out, and it hands
+    /// out as many as the number of waves it aims for has room for: a program with one such OR
+    /// has 129 or 145 registers where it could have 128 or 144, and room for a wave less (17 of
+    /// the 90 costliest compute programs on an RX 6800). Here all but the test of each lane is scalar.
+    /// The ORs are over the lights or probes near each lane, so one or two rounds find all.
+    fn wave_or_by_lanes(&mut self, x: V) -> V {
+        let pre = self.cur;
+        let (head, body, exit) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(head));
+        let i32t = self.s.t.i32;
+        let (z, ones, k32) = (self.s.m.i32(0), self.s.m.i32(u32::MAX), self.s.m.i32(32));
+        let found = self.s.m.phi(head, i32t);
+        let not = self.s.m.bin(head, Bin::Xor, found, ones);
+        let rest = self.s.m.bin(head, Bin::And, x, not);
+        let has = self.s.m.cmp(head, pred::NE, rest, z);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self.s.op(head, "waveActiveBallot", Attr::NoUnwind, four, 116, &[has]);
+        let lo = self.s.m.extract(head, r, 0);
+        // (Waves of 32 lanes: the second word is nought.)
+        let hi = if self.s.wave_size == Some(32) { z } else { self.s.m.extract(head, r, 1) };
+        let any = self.s.m.bin(head, Bin::Or, lo, hi);
+        let none = self.s.m.cmp(head, pred::EQ, any, z);
+        self.s.m.terminate(head, Term::CondBr(none, exit, body));
+        // FirstbitLo (dx.op 32): the lowest set bit
+        let mut lane = self.s.op(body, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
+        if self.s.wave_size != Some(32) {
+            let upper = self.s.op(body, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let upper = self.s.m.bin(body, Bin::Add, upper, k32);
+            let in_lo = self.s.m.cmp(body, pred::NE, lo, z);
+            lane = self.s.m.select(body, in_lo, lane, upper);
+        }
+        self.cur = body;
+        let of_lane = self.read_lane(x, lane);
+        let next = self.s.m.bin(body, Bin::Or, found, of_lane);
+        self.s.m.set_phi(found, vec![(z, pre), (next, body)]);
+        self.s.m.terminate(body, Term::Br(head));
+        self.cur = exit;
+        found
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
@@ -14169,6 +14319,7 @@ impl<'a> Lower<'a> {
                 // Correct 1-ULP host reciprocal error where a whole-number rounding reads
                 // it soon after (ported from `larpcity/larp` #3251; fixes 4x4 SSR squares).
                 let a = f(self, 0)?;
+                let a = self.off_zero(a);
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
                 let r = if inst.name() == "v_rcp_f32" && self.rcp_quantized(inst) {
@@ -19190,6 +19341,9 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
 /// The largest exponent field [`Lower::rcp_rounded`] corrects (`larpcity/larp` #3251).
 const RCP_EXP_MAX: u32 = 251;
 
+/// The least a float in [0, 1] leaves of 1 without being 1: 2^-24 ([`Lower::off_zero`]).
+const LEAST_REST: f32 = f32::EPSILON / 2.0;
+
 /// Roundings to a whole number: a reciprocal they read soon after is corrected
 /// ([`Lower::rcp_quantized`]).
 const RCP_QUANTIZERS: &[&str] = &[
@@ -19628,6 +19782,44 @@ pub(super) mod int_image_load_tests {
 
     pub(super) fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    #[test]
+    fn what_a_full_reflectance_leaves_has_a_finite_reciprocal() {
+        // From the title's code, for all lanes and for some of them.
+        // v_max3_f32 v6, v5, v1, v2; v_sub_f32 v6, 1.0, v6 clamp; v_rcp_f32 v0, v6
+        let max = vop3(0x154, 6, 256 + 5, 256 + 1, 256 + 2);
+        let mut rest = vop3(0x104, 6, 242, 256 + 6, 0);
+        rest[0] |= 1 << 15;
+        let rcp = [vop1(0x2A, 0, 256 + 6)];
+        // s_mov_b32 s24, exec_lo; v_cmpx_lt_u32 1, v3; ..; s_mov_b32 exec_lo, s24
+        let (some, all) = ([s_mov_b32(24, 126), 0x7C00_0000 | 0xD1 << 17 | 3 << 9 | 129], [s_mov_b32(126, 24)]);
+        let bounded = |body: &[&[u32]]| {
+            let mut found = false;
+            dxil_records(&emit_image_load_cs(&body.concat()), |block, code, ops| {
+                // a float in the block of constants
+                found |= (block, code) == (11, 6) && ops == [u64::from(super::LEAST_REST.to_bits())];
+            });
+            found
+        };
+        assert!(bounded(&[&max, &rest, &rcp]));
+        assert!(bounded(&[&some, &max, &rest, &rcp, &all]));
+        assert!(!bounded(&[&max, &rcp]));
+        // Only the reciprocal of 0 changes, and it is finite.
+        let recip = |f0: f32| (1.0 - f0).clamp(0.0, 1.0).recip();
+        let kept = |f0: f32| (1.0 - f0).clamp(0.0, 1.0).max(super::LEAST_REST).recip();
+        let mut f0 = 1.0f32;
+        for _ in 0..100_000 {
+            f0 = f0.next_down();
+            assert_eq!(kept(f0).to_bits(), recip(f0).to_bits(), "{f0}");
+        }
+        for i in 0..=1000u16 {
+            let f0 = f32::from(i) / 1001.0;
+            assert_eq!(kept(f0).to_bits(), recip(f0).to_bits(), "{f0}");
+        }
+        assert_eq!((recip(1.0), kept(1.0)), (f32::INFINITY, 16_777_216.0));
+        assert!((recip(1.0) * 0.0).is_nan());
+        assert_eq!(kept(1.0) * 0.0, 0.0);
     }
 
     /// Visit the unabbreviated LLVM 3.7 records produced by emit::bitcode::Module.
@@ -21164,4 +21356,9 @@ mod s_buffer_load_tests {
             "wrapping address must not emit a single mask=15 load: {loads:?}"
         );
     }
+}
+
+/// `LARP_DEAD_OLD` for the program being lowered (`by_hash::dead_old_of`).
+fn dead_old_on() -> bool {
+    super::by_hash::dead_old_of(super::by_hash::current_hash())
 }

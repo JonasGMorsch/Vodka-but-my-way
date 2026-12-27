@@ -368,46 +368,62 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    let direct = crate::direct::wanted();
+    if direct {
+        // SAFETY: the mapped image, unchanged so far.
+        unsafe { hustler_pc::direct::room(image.base()) };
+    }
     crate::subrender::recording_threads(&hash, image.base());
-    bvh_builder(&image, &hash)?;
-    crate::hooks::constant_uploads(&hash, image.base());
+    if direct {
+        // The engine draws by itself: what aims its buffers, copies and lists at the translator's books stays out below.
+        crate::direct::install(&hash, &image, title_dir, &temp, cfg.cache_subdir("direct")?, stream_budget.map(|mb| mb << 20), dlls.iter().map(|(_, dll)| (dll.base(), dll.info())).collect())?;
+    } else {
+        bvh_builder(&image, &hash)?;
+        crate::hooks::constant_uploads(&hash, image.base());
+    }
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     // SAFETY: the image matches the original hash and the title has not started.
     unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
     crate::hooks::capacities(&hash, image.base());
-    // SAFETY: this is the mapped image for this hash, before the title runs.
-    unsafe { crate::hooks::range_allocator(&hash, image.base()) };
-    crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
-    crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::streamed_final(&hash, image.base());
+    if !direct {
+        // SAFETY: this is the mapped image for this hash, before the title runs.
+        unsafe { crate::hooks::range_allocator(&hash, image.base()) };
+        crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+        crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+        crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+        crate::hooks::streamed_final(&hash, image.base());
+    }
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::mapmark::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
-    crate::hooks::render_phases_create(&hash, image.base());
-    crate::hooks::reflex(&hash, image.base());
-    crate::hooks::global_tables(&hash, image.base());
-    crate::hooks::descriptor_tables(&hash, image.base());
-    crate::hooks::wcheap_final(&hash, image.base());
-    let rr_at_start = dlss(&hash, &image)?;
-    // The upscaler is optional. The GPU is required for CPU-addressed
-    // textures, including the first water readback. Stop before spawn_main
-    // with the original initialization error instead of aborting there.
-    larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
-    if let Some(launch) = evidence {
-        launch.device_ready()?;
+    let mut rr_at_start = false;
+    if !direct {
+        crate::hooks::render_phases_create(&hash, image.base());
+        crate::hooks::reflex(&hash, image.base());
+        crate::hooks::global_tables(&hash, image.base());
+        crate::hooks::descriptor_tables(&hash, image.base());
+        crate::hooks::wcheap_final(&hash, image.base());
+        rr_at_start = dlss(&hash, &image)?;
+        // The upscaler is optional. The GPU is required for CPU-addressed
+        // textures, including the first water readback. Stop before spawn_main
+        // with the original initialization error instead of aborting there.
+        larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
+        if let Some(launch) = evidence {
+            launch.device_ready()?;
+        }
+        crate::translate::activate_startup_journal(temp.with_file_name("crashes.log"))?;
+        crate::hooks::view_pool_free(&hash, image.base());
     }
-    crate::translate::activate_startup_journal(temp.with_file_name("crashes.log"))?;
+    // (Changes of the title itself, whoever draws.)
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     apply_level_patches(&hash, image.base());
-    crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
-    if larp_game::identify(&hash).is_some() {
+    if !direct && larp_game::identify(&hash).is_some() {
         // SAFETY: the retail image for this hash, before any title thread starts.
         unsafe { larp_hle::beer::arm_at_boot(image.base(), rr_at_start) }.map_err(anyhow::Error::msg)?;
     } else {
@@ -427,18 +443,29 @@ pub fn run(
     crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
-    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    if !direct {
+        crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
-    crate::hooks::video_planes(&hash, image.base());
-    crate::heap_events::heap_events(&hash, image.base());
+    if !direct {
+        crate::hooks::video_planes(&hash, image.base());
+        crate::heap_events::heap_events(&hash, image.base());
+    }
+    // Before the title's code is patched: it compares the bytes it relies on.
+    // SAFETY: the mapped image; no title code runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base(), image.info().size_of_image as usize, None) };
+    // Direct guest engine CPU optimizations ported from larp-more-better v0.8.1:
+    // content-keyed L1 PSO cache + teardown hook, 44-site byte-verified CAS->lock add/xadd,
+    // 0x4d9f200 div4->shr2, fast tanf, 0x4da9ec0 AVX2 scan; each independently toggleable.
+    crate::title_opt::install(&hash, image.base(), image.info());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
         cache_dir: images,
         policy,
-        mapped: std::sync::Mutex::new(dlls.clone()),
+        mapped: larp_core::sync::Mutex::new(dlls.clone()),
         lock: LoaderLock::default(),
     };
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
@@ -644,7 +671,7 @@ struct LateDlls {
     cache_dir: std::path::PathBuf,
     policy: larp_loader::UnimplementedPolicy,
     /// Every title DLL mapped so far, to bind new ones against.
-    mapped: std::sync::Mutex<Vec<(String, larp_loader::LoadedImage)>>,
+    mapped: larp_core::sync::Mutex<Vec<(String, larp_loader::LoadedImage)>>,
     lock: LoaderLock,
 }
 
@@ -730,7 +757,7 @@ impl LateDlls {
 /// the thread that holds it.
 #[derive(Default)]
 struct LoaderLock {
-    owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
+    owner: larp_core::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
     free: std::sync::Condvar,
 }
 

@@ -17,14 +17,17 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
 
 type Handle = *mut c_void;
+pub(crate) mod behind;
+mod smooth;
+
 type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
 
 const SUCCESS: i32 = 0;
@@ -35,7 +38,9 @@ const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RV_UNTIL_NEXT_PRESENT: u32 = 0;
 const RV_ONLY_NOW: u32 = 1;
+const UI_MODE_NONE: u32 = 1;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_WARNING: u32 = 2;
 const XELL_SIMULATION_START: u32 = 0;
@@ -244,6 +249,237 @@ pub(crate) fn reserves_latency() -> bool {
     matches!(startup(), Startup::Pending | Startup::Active)
 }
 
+/// Interpolation queue + fence while XeFG runs on a compute queue: before
+/// each present that queue waits for everything sent to the graphics queue
+/// so far (the frame and the copies of its depth, motion vectors and picture
+/// it reads). After Present that queue signals the fence behind the
+/// interpolation lists; the graphics queue waits for that signal only when
+/// the next frame's present copy is submitted ([`order_graphics_before`]),
+/// behind the next frame's own rendering work — never right after Present,
+/// which would serialize the graphics queue with the interpolation and
+/// defeat the own queue. At the copy/tag point the wait covers the present
+/// list, XeFG's internal frame buffers and the layer's resource pool, while
+/// the title's next frame still overlaps the interpolation. No single queue
+/// gives that ordering implicitly any more.
+struct ComputePath {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    value: AtomicU64,
+    /// Value signalled on `queue` behind the last present's interpolation
+    /// (0 before the first); the graphics queue waits for it before the next
+    /// present copy is submitted.
+    done: AtomicU64,
+    /// Whether `queue` is XeFG's alone: nothing else is sent to it between
+    /// the frame's wait and its interpolation.
+    own: bool,
+}
+static COMPUTE_PATH: OnceLock<Option<ComputePath>> = OnceLock::new();
+
+fn compute_path() -> Option<&'static ComputePath> {
+    COMPUTE_PATH.get().and_then(Option::as_ref)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueMode {
+    /// Legacy graphics queue: safe default and fallback.
+    Graphics,
+    /// XeFG's own HIGH-priority compute queue (`LARP_XEFG_QUEUE=own`).
+    Own,
+    /// The layer's shared async compute queue (`LARP_XEFG_QUEUE=host`).
+    Host,
+}
+
+/// Decide XeFG's queue from the request and its startup state. Only a
+/// pending XeFG asked for (`on()`) opts in: unset, `graphics`, unknown
+/// values, a run not asking for XeFG and a context already built or fallen
+/// back all keep the legacy graphics queue, so `queue_for` never loads the
+/// SDK, installs list hooks or calls `compute_off` for them.
+fn queue_choice(requested: bool, state: Startup, value: Option<&str>) -> QueueMode {
+    if !requested || state != Startup::Pending {
+        return QueueMode::Graphics;
+    }
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("own") => QueueMode::Own,
+        Some(v) if v.eq_ignore_ascii_case("host") => QueueMode::Host,
+        _ => QueueMode::Graphics,
+    }
+}
+
+/// XeFG's queue: `LARP_XEFG_QUEUE=own` asks for a HIGH-priority compute queue
+/// of its own, `host` for the shared host compute queue; unset or `graphics`
+/// keeps the legacy graphics queue (`None`). Returns `None` without touching
+/// the SDK or list hooks when XeFG is not asked for or its swap chain is
+/// already made. Falls back to graphics where the host queue is DIRECT-typed
+/// (async compute off) or XeFG's lists cannot be retyped to this build:
+/// XeFG records compute passes as DIRECT lists, and a DIRECT list on a
+/// compute queue removes the device at the first interpolated frame.
+pub(crate) fn queue_for(device: &ID3D12Device, host_compute: &ID3D12CommandQueue) -> Option<&'static ID3D12CommandQueue> {
+    let requested = on();
+    if !requested {
+        return None;
+    }
+    let mode = queue_choice(requested, startup(), std::env::var("LARP_XEFG_QUEUE").ok().as_deref());
+    if mode == QueueMode::Graphics {
+        return None;
+    }
+    // One queue and fence for the run, built the first time only: a
+    // presenter rebuild reuses this path instead of making and dropping a
+    // queue and fence per call.
+    let path = COMPUTE_PATH.get_or_init(|| make_compute_path(mode, device, host_compute));
+    path.as_ref().map(|path| &path.queue)
+}
+
+/// Build and start the compute path once. `xefg_lists::start` installs the
+/// list hooks; on any failure nothing stays hooked and `None` is remembered.
+fn make_compute_path(
+    mode: QueueMode,
+    device: &ID3D12Device,
+    host_compute: &ID3D12CommandQueue,
+) -> Option<ComputePath> {
+    // The SDK's DLLs load lazily (api() runs on first use); find_xess needs
+    // libxess_fg.dll present now, so trigger the layer's own load first. A
+    // no-op once loaded; on failure start() below refuses cleanly.
+    let _ = api();
+    if mode == QueueMode::Host {
+        // The shared host compute queue. It is COMPUTE-typed exactly when the
+        // layer's async compute is on (host.rs creates it via
+        // queues::compute_type()).
+        if !crate::queues::async_compute() {
+            tracing::warn!(
+                "XeFG: shared host compute queue needs async compute (host queue is DIRECT-typed); interpolation stays on the graphics queue"
+            );
+            return None;
+        }
+        // SAFETY: live device; the fence is initialized on it.
+        let fence = match unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(fence) => fence,
+            Err(error) => {
+                tracing::warn!(%error, "XeFG: no fence for the shared host compute queue; interpolation stays on the graphics queue");
+                return None;
+            }
+        };
+        if !crate::xefg_lists::start(device) {
+            tracing::warn!(
+                "XeFG: this libxess_fg.dll build's lists are not known; interpolation stays on the graphics queue"
+            );
+            return None;
+        }
+        tracing::info!(
+            "XeFG: interpolation on the host compute queue (LARP_XEFG_QUEUE=host), shared with the title's async compute"
+        );
+        return Some(ComputePath {
+            queue: host_compute.clone(),
+            fence,
+            value: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            own: false,
+        });
+    }
+    // QueueMode::Own: a HIGH-priority compute queue of its own, like the title's async compute.
+    if !crate::xefg_lists::start(device) {
+        tracing::warn!(
+            "XeFG: this libxess_fg.dll build's lists are not known; interpolation stays on the graphics queue"
+        );
+        return None;
+    }
+    // SAFETY: live device; the queue and fence are initialized on it.
+    let queue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            // `LARP_XEFG_QUEUE_PRIORITY=normal`: the next frame's drawing is not put behind the interpolation.
+            Priority: if switched("LARP_XEFG_QUEUE_PRIORITY", "normal") {
+                D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+            } else {
+                D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+            },
+            ..Default::default()
+        })
+    }
+    .ok();
+    let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok();
+    match (queue, fence) {
+        (Some(queue), Some(fence)) => {
+            tracing::info!("XeFG: interpolation on a compute queue of its own (LARP_XEFG_QUEUE=own; unset or graphics keeps the graphics queue)");
+            Some(ComputePath {
+                queue,
+                fence,
+                value: AtomicU64::new(0),
+                done: AtomicU64::new(0),
+                own: true,
+            })
+        }
+        _ => {
+            crate::xefg_lists::stop();
+            tracing::warn!("XeFG: no compute queue for its interpolation; it stays on the graphics queue");
+            None
+        }
+    }
+}
+
+/// For a renderer that keeps XeFG itself (`hustler-pc`): from here on XeFG's interpolation lists are made for a
+/// compute queue. The library is loaded already. False: this build of it is not known, a graphics queue it stays.
+pub fn lists_for_compute(device: &ID3D12Device) -> bool {
+    crate::xefg_lists::start(device)
+}
+
+/// XeFG did not end up on a compute queue after all: its lists pass through.
+/// Only called after a failed first build (`queue_for` is given to XeFG only
+/// while its startup is still pending), so no live context can keep recording
+/// lists while retyping is off.
+pub(crate) fn compute_off() {
+    crate::xefg_lists::stop();
+}
+
+/// Before each present while on a compute queue: that queue waits for
+/// everything sent to `graphics` so far. No-op on the graphics queue path.
+pub(crate) fn order_after(graphics: &ID3D12CommandQueue) {
+    let Some(path) = compute_path() else { return };
+    let value = path.value.fetch_add(1, Relaxed) + 1;
+    // SAFETY: live queues and fence of one device.
+    let ordered = unsafe { graphics.Signal(&path.fence, value).and_then(|()| path.queue.Wait(&path.fence, value)) };
+    if let Err(error) = ordered {
+        tracing::warn!(%error, "XeFG: the compute queue could not be put behind the graphics queue");
+        return;
+    }
+    crate::delay::sent(value);
+    smooth::hold(&path.queue, &path.fence, value);
+}
+
+/// Right after Present on a compute queue: that queue signals this fence
+/// behind the interpolation lists it ran. The graphics queue does not wait
+/// here; [`order_graphics_before`] puts the wait at the next frame's present
+/// copy so the next frame's rendering overlaps the interpolation. No-op on
+/// the graphics queue path. Values alternate with [`order_after`] on one
+/// fence, so each direction's Signal is queued before the other's Wait.
+pub(crate) fn interpolation_done() {
+    let Some(path) = compute_path() else { return };
+    let value = path.value.fetch_add(1, Relaxed) + 1;
+    // SAFETY: live queue and fence of one device.
+    if let Err(error) = unsafe { path.queue.Signal(&path.fence, value) } {
+        tracing::warn!(%error, "XeFG: the compute queue could not signal interpolation done");
+        return;
+    }
+    path.done.store(value, Release);
+}
+
+/// Before the present copy is submitted on the graphics queue: wait for the
+/// previous frame's interpolation, behind this frame's already-submitted
+/// rendering work. Orders the present copy, XeFG's internal frame buffers
+/// and layer/pool reuse behind the compute queue without serializing the
+/// whole frame. No-op before the first interpolation and on the graphics
+/// queue path.
+pub(crate) fn order_graphics_before(graphics: &ID3D12CommandQueue) {
+    let Some(path) = compute_path() else { return };
+    let done = path.done.load(Acquire);
+    if done == 0 {
+        return;
+    }
+    // SAFETY: live queues and fence of one device.
+    if let Err(error) = unsafe { graphics.Wait(&path.fence, done) } {
+        tracing::warn!(%error, "XeFG: the graphics queue could not be put behind the interpolation");
+    }
+}
+
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 /// The highest multiplier Intel's SDK offers on this GPU (2x on NVIDIA/AMD),
@@ -382,6 +618,10 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// The picture tagged last, by address ([`keep_picture`]).
+    last_picture: usize,
+    /// The input copies of the last frames, the newest last ([`keep_inputs`]).
+    inputs: std::collections::VecDeque<Box<dyn std::any::Any + Send>>,
     meter: Meter,
 }
 
@@ -551,7 +791,7 @@ fn build(
         temp_texture_heap: null_mut(),
         texture_heap_offset: 0,
         pipeline_library: null_mut(),
-        ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
+        ui_mode: if whole_picture() { UI_MODE_NONE } else { UI_MODE_BACKBUFFER_HUDLESS },
     };
     let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
@@ -588,7 +828,8 @@ fn build(
     );
     let running = Running {
         fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
-        tagged: false, slept: None, meter: Meter::new(),
+        tagged: false, slept: None, last_picture: 0, inputs: std::collections::VecDeque::new(),
+        meter: Meter::new(),
     };
     Ok((swap_chain, running, most))
 }
@@ -605,7 +846,8 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
 /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
-/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
+/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses. `rests`: `hudless` is a
+/// display buffer of the title's, in the common layout behind this list ([`keep_picture`]).
 ///
 /// Returns the depth and motion vector copies tagged: the caller holds them on the list until it has run. Intel's
 /// swap chain records its reads of them into `list` (valid only now), and the copies' other holders (the layer's
@@ -618,6 +860,7 @@ pub(crate) fn tag(
     hudless: &ID3D12Resource,
     hudless_state: D3D12_RESOURCE_STATES,
     size: [u32; 2],
+    rests: bool,
 ) -> Option<[ID3D12Resource; 2]> {
     let mut running = held();
     let r = running.as_mut()?;
@@ -665,16 +908,30 @@ pub(crate) fn tag(
         reset_history: u32::from(input.reset || !r.enabled),
         frame_render_time: 0.0,
     };
+    let mut picture = tag(RES_HUDLESS_COLOR, hudless, size, hudless_state);
+    if rests && keep_picture() && r.last_picture != hudless.as_raw() as usize {
+        (picture.validity, picture.incoming_state) = (RV_UNTIL_NEXT_PRESENT, D3D12_RESOURCE_STATE_COMMON.0);
+    }
+    r.last_picture = hudless.as_raw() as usize;
+    let (mut depth, mut vectors) =
+        (tag(RES_DEPTH, &input.depth, input.vectors_size, rest), tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
+    if keep_inputs() {
+        (depth.validity, vectors.validity) = (RV_UNTIL_NEXT_PRESENT, RV_UNTIL_NEXT_PRESENT);
+        r.inputs.push_back(input.pair);
+        while r.inputs.len() > INPUTS_KEPT {
+            r.inputs.pop_front();
+        }
+    }
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
+        let mut code = (api.tag_resource)(r.fg, raw, id, &depth);
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
+            code = (api.tag_resource)(r.fg, raw, id, &vectors);
         }
-        if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+        if code == SUCCESS && !whole_picture() {
+            code = (api.tag_resource)(r.fg, raw, id, &picture);
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
@@ -693,6 +950,49 @@ pub(crate) fn tag(
     r.tagged = true;
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
+}
+
+fn switched(name: &str, on: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim().eq_ignore_ascii_case(on))
+}
+
+/// `LARP_XEFG_WHOLE_PICTURE=1`: generation is given the picture with the interface in it and nothing else: no copy of
+/// the one without, and no work to keep the two apart. The interface moves with what is behind it in the generated
+/// frames. For measuring what that work costs.
+fn whole_picture() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switched("LARP_XEFG_WHOLE_PICTURE", "1"))
+}
+
+/// The frames whose input copies are held with `LARP_XEFG_KEEP_INPUTS=1`: the one tagged and the two before. A
+/// frame's interpolation is over on the card before the next frame's present copy runs ([`order_graphics_before`]);
+/// one more is for the title's lists of the frame after, which may be recorded by then.
+const INPUTS_KEPT: usize = 3;
+
+/// `LARP_XEFG_KEEP_INPUTS=1`: the depth and motion vectors tagged, copies of the layer's own, stay as they are until
+/// the interpolation has read them, so that XeFG need not copy them once more. Only on a compute queue, as
+/// [`keep_picture`].
+fn keep_inputs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    compute_path().is_some() && *ON.get_or_init(|| switched("LARP_XEFG_KEEP_INPUTS", "1"))
+}
+
+/// `LARP_XEFG_KEEP_PICTURE=1`: the picture without the interface is told to stay as it is until the interpolation
+/// has read it, so that XeFG makes no copy of it on the graphics queue (33 MB at 4K, behind which the next frame
+/// waits). It does stay: the title draws its next frame into another of its display buffers (checked by the
+/// caller's frame before, `last_picture`), and that frame's present copy waits on the card for this frame's
+/// interpolation ([`order_graphics_before`]) ahead of any later frame that could draw into this one again. Only on
+/// a compute queue, where that wait is made.
+fn keep_picture() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    compute_path().is_some()
+        && *ON.get_or_init(|| {
+            let on = std::env::var("LARP_XEFG_KEEP_PICTURE").is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::info!("XeFG: the title's picture is read where it is, not copied first (LARP_XEFG_KEEP_PICTURE)");
+            }
+            on
+        })
 }
 
 fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
@@ -820,6 +1120,30 @@ mod tests {
             assert_eq!(shown.load(Relaxed), 4);
             assert_eq!(generated.load(Relaxed), 4);
         }
+    }
+
+    #[test]
+    fn xefg_queue_defaults_to_graphics_and_only_an_explicit_own_or_host_opts_in() {
+        let pending = Startup::Pending;
+        // Not asked for: no env value opts in (and nothing loads the SDK).
+        for value in [None, Some("own"), Some("host"), Some("graphics")] {
+            assert_eq!(queue_choice(false, pending, value), QueueMode::Graphics);
+        }
+        // An already built or fallen-back context keeps its original queue.
+        for state in [Startup::Active, Startup::PlainFallback] {
+            assert_eq!(queue_choice(true, state, Some("own")), QueueMode::Graphics);
+            assert_eq!(queue_choice(true, state, Some("host")), QueueMode::Graphics);
+        }
+        // Pending and asked for: unset, graphics and unknown stay on the
+        // legacy graphics queue; only explicit own/host opt in.
+        assert_eq!(queue_choice(true, pending, None), QueueMode::Graphics);
+        assert_eq!(queue_choice(true, pending, Some("")), QueueMode::Graphics);
+        assert_eq!(queue_choice(true, pending, Some("graphics")), QueueMode::Graphics);
+        assert_eq!(queue_choice(true, pending, Some("typo")), QueueMode::Graphics);
+        assert_eq!(queue_choice(true, pending, Some(" own ")), QueueMode::Own);
+        assert_eq!(queue_choice(true, pending, Some("OWN")), QueueMode::Own);
+        assert_eq!(queue_choice(true, pending, Some("host")), QueueMode::Host);
+        assert_eq!(queue_choice(true, pending, Some(" HOST ")), QueueMode::Host);
     }
 
     #[test]

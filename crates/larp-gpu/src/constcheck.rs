@@ -24,7 +24,7 @@
 //! bytes; the heap view has no size, and a read past it gets the title's
 //! bytes that follow.
 
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::host::{FastSet, Reuse};

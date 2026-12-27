@@ -10,12 +10,13 @@
 use std::mem::MaybeUninit;
 use std::time::{Duration, Instant};
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex, Weak};
+use larp_core::sync::{Arc, Mutex, Weak};
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+mod known;
 mod setnames;
 pub(crate) mod stage;
 
@@ -213,18 +214,34 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "replay"))]
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+/// A view heap of `count` slots whose title memory begins at `start`.
+#[cfg(any(test, feature = "replay"))]
+pub(crate) fn test_view_heap_over(start: u64, count: u32) -> Box<Heap> {
+    let mut heap = test_view_heap();
+    (heap.start, heap.desc.count) = (start, count);
+    heap
+}
+
+#[cfg(test)]
+pub(crate) fn test_sampler_heap(start: u64) -> Box<Heap> {
+    let mut heap = test_view_heap();
+    heap.desc.kind = SAMPLERS;
+    heap.start = start;
+    heap
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
 static SHADER_HEAPS: ShaderHeaps = ShaderHeaps {
-    ranges: std::sync::RwLock::new(Vec::new()),
+    ranges: larp_core::sync::RwLock::new(Vec::new()),
     generation: std::sync::atomic::AtomicU64::new(0),
 };
 
@@ -232,7 +249,7 @@ type HeapRanges = Vec<(u64, u64, usize)>;
 
 #[derive(Default)]
 struct ShaderHeaps {
-    ranges: std::sync::RwLock<HeapRanges>,
+    ranges: larp_core::sync::RwLock<HeapRanges>,
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -535,10 +552,7 @@ impl BatchHeap {
     }
 }
 
-pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
-    if handles.is_empty() {
-        return;
-    }
+fn remake_batch_sync(handles: &[u64], by: host::By, force_level_refresh: bool) {
     let mut last: Option<BatchHeap> = None;
     let mut batch = host::RemakeBatch::new(force_level_refresh, handles.len());
     for &handle in handles {
@@ -552,6 +566,103 @@ pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: b
             // Preserve first-bind replay, including a concurrent publication.
             with_host_or_pending(handle, |host, index| host.remake(index, handle, by, Some(&mut batch)));
         }
+    }
+}
+
+pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
+    if !handles.is_empty() {
+        remake_batch_sync(handles, by, force_level_refresh);
+    }
+}
+
+/// Textures whose levels or records changed are mirrored in descriptor slots
+/// on the submitting thread, but no later preparation step reads those slots
+/// before the submission's command lists are executed. A kept worker takes
+/// that batch while the submit thread records the texture/object uploads and
+/// the copy list, hiding the driver's descriptor creation behind that work.
+struct RemakeJob {
+    handles: Vec<u64>,
+    by: host::By,
+    force_level_refresh: bool,
+}
+
+struct RemakeOffload {
+    state: larp_core::sync::Mutex<RemakeOffloadState>,
+    work: std::sync::Condvar,
+    done: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct RemakeOffloadState {
+    jobs: std::collections::VecDeque<(u64, RemakeJob)>,
+    next: u64,
+    completed: u64,
+}
+
+fn remake_worker(worker: std::sync::Arc<RemakeOffload>) {
+    loop {
+        let (seq, job) = {
+            let mut state = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = state.jobs.pop_front() {
+                    break job;
+                }
+                state = worker.work.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            remake_batch_sync(&job.handles, job.by, job.force_level_refresh);
+        }));
+        let mut state = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.completed = seq;
+        worker.done.notify_all();
+    }
+}
+
+fn remake_offload() -> Option<&'static RemakeOffload> {
+    static OFFLOAD: std::sync::OnceLock<Option<std::sync::Arc<RemakeOffload>>> = std::sync::OnceLock::new();
+    OFFLOAD
+        .get_or_init(|| {
+            let offload = std::sync::Arc::new(RemakeOffload {
+                state: larp_core::sync::Mutex::new(RemakeOffloadState::default()),
+                work: std::sync::Condvar::new(),
+                done: std::sync::Condvar::new(),
+            });
+            let worker = offload.clone();
+            std::thread::Builder::new()
+                .name("larp-remake".into())
+                .spawn(move || remake_worker(worker))
+                .ok()
+                .map(|_| offload)
+        })
+        .as_deref()
+}
+
+/// Hands a drain's mirror batch to the kept worker (or runs it inline if no
+/// worker could start). Returns the sequence to wait for with
+/// [`remake_batch_join`] before the lists are handed to the card.
+pub(crate) fn remake_batch_offload(handles: Vec<u64>, by: host::By, force_level_refresh: bool) -> Option<u64> {
+    if handles.is_empty() {
+        return None;
+    }
+    let Some(offload) = remake_offload() else {
+        remake_batch_sync(&handles, by, force_level_refresh);
+        return None;
+    };
+    let mut state = offload.state.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = state.next;
+    state.next += 1;
+    state.jobs.push_back((seq, RemakeJob { handles, by, force_level_refresh }));
+    offload.work.notify_one();
+    Some(seq)
+}
+
+pub(crate) fn remake_batch_join(seq: Option<u64>) {
+    let Some(seq) = seq else { return };
+    let Some(offload) = remake_offload() else { return };
+    let mut state = offload.state.lock().unwrap_or_else(|e| e.into_inner());
+    while state.completed < seq {
+        state = offload.done.wait(state).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -595,6 +706,36 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
         && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
+    }
+}
+
+/// Gives back a slice of `(heap, first, n)` dynamic slot chunks under a single
+/// `SHADER_HEAPS.read()` acquisition and one `HostHeap::next` lock per contiguous
+/// heap run (normally one lock total per recycled list).
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    if ranges.len() == 1 {
+        let (heap, first, n) = ranges[0];
+        release_dynamic(heap, first, n);
+        return;
+    }
+    let heaps = SHADER_HEAPS.read();
+    let mut i = 0;
+    while i < ranges.len() {
+        let heap = ranges[i].0;
+        let mut end = i + 1;
+        while end < ranges.len() && ranges[end].0 == heap {
+            end += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(&ranges[i..end]);
+        }
+        i = end;
     }
 }
 
@@ -727,7 +868,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -782,6 +923,293 @@ const LIVE_PAGE: usize = 4096;
 type LivePages = [std::sync::OnceLock<Box<[AtomicU32]>>; 1024];
 static LIVE_VIEWS: LivePages = [const { std::sync::OnceLock::new() }; 1024];
 
+/// Lock-free paged seqlock mirror of `Views::list` so parallel recording threads
+/// resolve resource-backed `view_at(i, generation)` without locking global `VIEWS`.
+/// Only `VIEWS` mutates slots while holding `VIEWS.lock()`.
+const VIEW_MIRROR_WORDS: usize = 16;
+
+struct ViewMirrorSlot {
+    /// `0`: uninitialized, odd: write in progress, even non-zero: stable publication.
+    seq: std::sync::atomic::AtomicU64,
+    /// Published generation (`0` when revoked).
+    generation: AtomicU32,
+    /// Packed `View` words (`encode_view` / `decode_view`), zero padding/UB.
+    words: [std::sync::atomic::AtomicU64; VIEW_MIRROR_WORDS],
+}
+
+impl ViewMirrorSlot {
+    const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            generation: AtomicU32::new(0),
+            words: [const { std::sync::atomic::AtomicU64::new(0) }; VIEW_MIRROR_WORDS],
+        }
+    }
+
+    fn write(&self, view: &View, generation: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let (buf, len) = encode_view(view);
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1) | 1, Relaxed);
+        std::sync::atomic::fence(Release);
+        self.generation.store(generation, Relaxed);
+        for k in 0..len {
+            self.words[k].store(buf[k], Relaxed);
+        }
+        let next = (s.wrapping_add(1) | 1).wrapping_add(1);
+        self.seq.store(if next == 0 { 2 } else { next }, Release);
+    }
+
+    fn revoke(&self) {
+        use std::sync::atomic::Ordering::{Relaxed, Release, SeqCst};
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1) | 1, Relaxed);
+        std::sync::atomic::fence(Release);
+        self.generation.store(0, Relaxed);
+        let next = (s.wrapping_add(1) | 1).wrapping_add(1);
+        self.seq.store(if next == 0 { 2 } else { next }, Release);
+        // Pairs with the `SeqCst` fence in `view_slot_alive` to close the
+        // Dekker Store-Load race between `free_ownerless`/`forget` -> `stage::forgot`
+        // and `stage::take_kept` -> `view_slot_alive`.
+        std::sync::atomic::fence(SeqCst);
+    }
+
+    fn read(&self, expected_gen: u32) -> Option<Option<View>> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if expected_gen == 0 {
+            return Some(None);
+        }
+        loop {
+            let s1 = self.seq.load(Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let g = self.generation.load(Relaxed);
+            if g != expected_gen {
+                std::sync::atomic::fence(Acquire);
+                if self.seq.load(Relaxed) == s1 {
+                    return Some(None);
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+            let w0 = self.words[0].load(Relaxed);
+            let need = encoded_view_len(w0);
+            let mut buf = [0u64; VIEW_MIRROR_WORDS];
+            buf[0] = w0;
+            for k in 1..need {
+                buf[k] = self.words[k].load(Relaxed);
+            }
+            std::sync::atomic::fence(Acquire);
+            if self.seq.load(Relaxed) == s1 {
+                return Some(decode_view(&buf));
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn is_live(&self, expected_gen: u32) -> Option<bool> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if expected_gen == 0 {
+            return Some(false);
+        }
+        loop {
+            let s1 = self.seq.load(Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let alive = self.generation.load(Relaxed) == expected_gen;
+            std::sync::atomic::fence(Acquire);
+            if self.seq.load(Relaxed) == s1 {
+                return Some(alive);
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[inline]
+fn pack_u32_pair(a: u32, b: u32) -> u64 {
+    u64::from(a) | (u64::from(b) << 32)
+}
+
+#[inline]
+fn unpack_u32_pair(w: u64) -> (u32, u32) {
+    (w as u32, (w >> 32) as u32)
+}
+
+const TAG_CONSTANT: u64 = 1;
+const TAG_SHADER: u64 = 2;
+const TAG_UNORDERED: u64 = 3;
+const TAG_SAMPLER: u64 = 4;
+const TAG_CONSOLE_SAMPLER: u64 = 5;
+const TAG_PLACED: u64 = 6;
+
+#[inline]
+fn encoded_view_len(w0: u64) -> usize {
+    match w0 & 0xF {
+        TAG_CONSTANT => 2,
+        TAG_SHADER => if (w0 >> 4) & 1 != 0 { 7 } else { 2 },
+        TAG_UNORDERED => if (w0 >> 4) & 1 != 0 { 8 } else { 3 },
+        TAG_SAMPLER => 7,
+        TAG_CONSOLE_SAMPLER => 14,
+        TAG_PLACED => 16,
+        _ => VIEW_MIRROR_WORDS,
+    }
+}
+
+fn encode_view(view: &View) -> ([u64; VIEW_MIRROR_WORDS], usize) {
+    let mut out = [0u64; VIEW_MIRROR_WORDS];
+    match view {
+        &View::Constant(addr, size) => {
+            out[0] = TAG_CONSTANT | (u64::from(size) << 32);
+            out[1] = addr;
+            (out, 2)
+        }
+        View::Shader(r, desc) => {
+            let has = u64::from(desc.is_some());
+            out[0] = TAG_SHADER | (has << 4);
+            out[1] = *r as u64;
+            if let Some(d) = desc {
+                for k in 0..5 {
+                    out[2 + k] = pack_u32_pair(d[2 * k], d[2 * k + 1]);
+                }
+                (out, 7)
+            } else {
+                (out, 2)
+            }
+        }
+        View::Unordered(r, c, desc) => {
+            let has = u64::from(desc.is_some());
+            out[0] = TAG_UNORDERED | (has << 4);
+            out[1] = *r as u64;
+            out[2] = *c as u64;
+            if let Some(d) = desc {
+                for k in 0..5 {
+                    out[3 + k] = pack_u32_pair(d[2 * k], d[2 * k + 1]);
+                }
+                (out, 8)
+            } else {
+                (out, 3)
+            }
+        }
+        View::Sampler(d) => {
+            out[0] = TAG_SAMPLER | (u64::from(d[12]) << 32);
+            for k in 0..6 {
+                out[1 + k] = pack_u32_pair(d[2 * k], d[2 * k + 1]);
+            }
+            (out, 7)
+        }
+        View::ConsoleSampler(d) => {
+            out[0] = TAG_CONSOLE_SAMPLER | (u64::from(d[26]) << 32);
+            for k in 0..13 {
+                out[1 + k] = pack_u32_pair(d[2 * k], d[2 * k + 1]);
+            }
+            (out, 14)
+        }
+        View::Placed(uav, res, desc) => {
+            out[0] = TAG_PLACED | (u64::from(*uav) << 4);
+            for k in 0..7 {
+                out[1 + k] = pack_u32_pair(res[2 * k], res[2 * k + 1]);
+            }
+            for k in 0..8 {
+                out[8 + k] = pack_u32_pair(desc[2 * k], desc[2 * k + 1]);
+            }
+            (out, 16)
+        }
+    }
+}
+
+fn decode_view(buf: &[u64; VIEW_MIRROR_WORDS]) -> Option<View> {
+    let w0 = buf[0];
+    match w0 & 0xF {
+        TAG_CONSTANT => Some(View::Constant(buf[1], (w0 >> 32) as u32)),
+        TAG_SHADER => {
+            let desc = if (w0 >> 4) & 1 != 0 {
+                let mut d = [0u32; 10];
+                for k in 0..5 {
+                    (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(buf[2 + k]);
+                }
+                Some(d)
+            } else {
+                None
+            };
+            Some(View::Shader(buf[1] as usize, desc))
+        }
+        TAG_UNORDERED => {
+            let desc = if (w0 >> 4) & 1 != 0 {
+                let mut d = [0u32; 10];
+                for k in 0..5 {
+                    (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(buf[3 + k]);
+                }
+                Some(d)
+            } else {
+                None
+            };
+            Some(View::Unordered(buf[1] as usize, buf[2] as usize, desc))
+        }
+        TAG_SAMPLER => {
+            let mut d = [0u32; 13];
+            for k in 0..6 {
+                (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(buf[1 + k]);
+            }
+            d[12] = (w0 >> 32) as u32;
+            Some(View::Sampler(d))
+        }
+        TAG_CONSOLE_SAMPLER => {
+            let mut d = [0u32; 27];
+            for k in 0..13 {
+                (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(buf[1 + k]);
+            }
+            d[26] = (w0 >> 32) as u32;
+            Some(View::ConsoleSampler(d))
+        }
+        TAG_PLACED => {
+            let mut res = [0u32; 14];
+            for k in 0..7 {
+                (res[2 * k], res[2 * k + 1]) = unpack_u32_pair(buf[1 + k]);
+            }
+            let mut desc = [0u32; 16];
+            for k in 0..8 {
+                (desc[2 * k], desc[2 * k + 1]) = unpack_u32_pair(buf[8 + k]);
+            }
+            Some(View::Placed((w0 >> 4) & 1 != 0, res, desc))
+        }
+        _ => None,
+    }
+}
+
+type ViewMirrorPages = [std::sync::OnceLock<Box<[ViewMirrorSlot]>>; 1024];
+static VIEW_MIRROR: ViewMirrorPages = [const { std::sync::OnceLock::new() }; 1024];
+
+/// Lock-free liveness check for table entry `(i, generation)` used by `stage::take_kept`.
+pub(super) fn view_slot_alive(i: u32, generation: u32) -> bool {
+    if generation == 0 || (generation >> KIND_SHIFT) != 0 {
+        return false;
+    }
+    // Pairs with `ViewMirrorSlot::revoke`'s `SeqCst` fence so a prior `e.key`
+    // store in `stage::put_kept` is globally ordered against a concurrent revoke.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if let Some(slot) = VIEW_MIRROR
+        .get(i as usize / LIVE_PAGE)
+        .and_then(|page| page.get())
+        .map(|page| &page[i as usize % LIVE_PAGE])
+        && let Some(alive) = slot.is_live(generation)
+    {
+        return alive;
+    }
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+}
+
 #[inline]
 fn view_alive(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
@@ -822,11 +1250,12 @@ fn view_alive(i: u32, generation: u32) -> bool {
 /// sizes of buffers, however often it moves them).
 struct Views {
     live: Option<&'static LivePages>,
+    mirror: Option<&'static ViewMirrorPages>,
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: crate::host::FastMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: crate::host::FastMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
@@ -840,16 +1269,17 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: larp_core::sync::Mutex<Views> = larp_core::sync::Mutex::new(Views {
     live: Some(&LIVE_VIEWS),
+    mirror: Some(&VIEW_MIRROR),
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: crate::host::FastMap::with_hasher(crate::host::FastHash::new()),
+    by_resource: crate::host::FastMap::with_hasher(crate::host::FastHash::new()),
     free: Vec::new(),
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -907,12 +1337,65 @@ fn shape_hash(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     #[cfg(test)]
     HASH_CALLS.set(HASH_CALLS.get() + 1);
+    #[cfg(target_arch = "x86_64")]
+    if shape_slim() {
+        // SAFETY: `shape_slim` is on only where the processor has AES.
+        return unsafe { shape_mark(shape) }[0];
+    }
     for pair in shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2)) {
         let words = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
         h = (h ^ words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
+}
+
+/// `LARP_SHAPE_SLIM` (on; `=0`: whole shapes): shapes are hashed by the processor's AES unit, and a
+/// thread's own list ([`SHAPE_SLIM`]) keeps their marks ([`shape_mark`]), not whole shapes. Fixed
+/// for the run: the numbers in [`SHAPE_INDEX`] lie where the hash says.
+#[inline]
+fn shape_slim() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !std::env::var("LARP_SHAPE_SLIM").is_ok_and(|v| v.trim() == "0")
+                && std::arch::is_x86_feature_detected!("aes")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// 128 bits that tell a shape from others by AES rounds, all parts side by
+/// side: each 16 bytes take two rounds of their own, so that a small
+/// difference has reached every byte before the parts meet. Different shapes
+/// have the same bits with a chance of about one in 2^128 (no defence against
+/// shapes made to collide).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+fn shape_mark(shape: &Shape) -> [u64; 2] {
+    use std::arch::x86_64::*;
+    // SAFETY: each load lies in its array of 56 bytes (the last two of an
+    // array overlap).
+    let at = |words: &[u32; 14], byte: usize| unsafe {
+        _mm_loadu_si128(words.as_ptr().cast::<u8>().add(byte).cast())
+    };
+    let key = |n: i64| _mm_set_epi64x((0x9E37_79B9_7F4A_7C15u64 as i64).wrapping_mul(2 * n + 1), 0xD6E8_FEB8_6659_FD93u64 as i64 ^ n);
+    let part = |b, n| _mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(b, key(n)), key(n + 8)), key(n + 16));
+    let pair = |a, b| _mm_aesenc_si128(a, b);
+    let (w, d) = (&shape.1, &shape.2);
+    let a = pair(part(at(w, 0), 0), part(at(w, 16), 1));
+    let b = pair(part(at(w, 32), 2), part(at(w, 40), 3));
+    let c = pair(part(at(d, 0), 4), part(at(d, 16), 5));
+    let e = pair(part(at(d, 32), 6), part(at(d, 40), 7));
+    let h = pair(pair(a, b), pair(c, e));
+    let h = _mm_aesenc_si128(h, _mm_xor_si128(key(24), _mm_set_epi64x(0, i64::from(shape.0))));
+    let h = _mm_aesenc_si128(_mm_aesenc_si128(h, key(25)), key(26));
+    let mut out = [0u64; 2];
+    // SAFETY: 16 bytes of `out`.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), h) };
+    out
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
@@ -985,6 +1468,52 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A shape's mark, and its number and one (0: none). Two to a line of memory.
+#[derive(Clone, Copy, Default)]
+#[repr(align(32))]
+struct SlimShape {
+    mark: [u64; 2],
+    number: u32,
+}
+
+/// The two ways of a set, on one line.
+#[derive(Clone, Copy, Default)]
+#[repr(align(64))]
+struct SlimSet([SlimShape; 2]);
+
+thread_local! {
+    /// As [`SHAPE_NUMBERS`] with [`shape_slim`], a quarter of its size and one
+    /// line of memory a look-up.
+    static SHAPE_SLIM: std::cell::RefCell<Vec<SlimSet>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn slim_lookup(mark: [u64; 2]) -> Option<u32> {
+    let set = (mark[0] as usize) & (SHAPE_NUMBERS_SETS - 1);
+    SHAPE_SLIM.with_borrow(|kept| {
+        let SlimSet([a, b]) = kept.get(set)?;
+        if a.mark == mark {
+            a.number.checked_sub(1)
+        } else if b.mark == mark {
+            b.number.checked_sub(1)
+        } else {
+            None
+        }
+    })
+}
+
+fn slim_keep(mark: [u64; 2], n: u32) {
+    let set = (mark[0] as usize) & (SHAPE_NUMBERS_SETS - 1);
+    SHAPE_SLIM.with_borrow_mut(|kept| {
+        if kept.is_empty() {
+            kept.resize(SHAPE_NUMBERS_SETS, SlimSet::default());
+        }
+        let SlimSet(ways) = &mut kept[set];
+        ways[1] = ways[0];
+        ways[0] = SlimShape { mark, number: n + 1 };
+    });
+}
+
 #[cfg(test)]
 thread_local! {
     static HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1008,6 +1537,21 @@ fn shape_number(shape: Shape) -> Option<u32> {
 // Only append-only permanent numbers enter the cache. A hit also rules
 // out a ring name, without probing the global index.
 fn shape_lookup(shape: &Shape) -> ShapeFound {
+    #[cfg(target_arch = "x86_64")]
+    if shape_slim() {
+        #[cfg(test)]
+        HASH_CALLS.set(HASH_CALLS.get() + 1);
+        // SAFETY: `shape_slim` is on only where the processor has AES.
+        let mark = unsafe { shape_mark(shape) };
+        if let Some(n) = slim_lookup(mark) {
+            return ShapeFound::Number(n);
+        }
+        let Ok(n) = shape_indexed(shape, mark[0]) else {
+            return ShapeFound::Unnumbered(mark[0]);
+        };
+        slim_keep(mark, n);
+        return ShapeFound::Number(n);
+    }
     let h = shape_hash(shape);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1045,6 +1589,10 @@ fn number_new_shape(shape: Shape, h: u64) -> Option<u32> {
 }
 
 fn cache_shape(shape: Shape, h: u64, n: u32) {
+    if shape_slim() {
+        // The thread's own list takes it at its next look-up.
+        return;
+    }
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
@@ -1221,7 +1769,21 @@ impl Views {
         }
     }
 
+    fn publish_mirror(&self, i: u32, view: &View, generation: u32) {
+        let Some(page) = self.mirror.and_then(|pages| pages.get(i as usize / LIVE_PAGE)) else { return };
+        let page = page.get_or_init(|| (0..LIVE_PAGE).map(|_| ViewMirrorSlot::new()).collect());
+        page[i as usize % LIVE_PAGE].write(view, generation);
+    }
+
+    fn revoke_mirror(&self, i: u32) {
+        let Some(page) = self.mirror.and_then(|pages| pages.get(i as usize / LIVE_PAGE)).and_then(|p| p.get()) else {
+            return;
+        };
+        page[i as usize % LIVE_PAGE].revoke();
+    }
+
     fn revoke(&self, i: u32, generation: u32) {
+        self.revoke_mirror(i);
         self.mark_live(i, if generation == GENERATIONS { u32::MAX } else { 0 });
     }
 
@@ -1249,10 +1811,12 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
+                let generation = self.list[i as usize].1;
+                self.publish_mirror(i, &view, generation);
                 self.index.insert(view, i);
-                self.mark_live(i, self.list[i as usize].1);
+                self.mark_live(i, generation);
                 if ownerless {
-                    self.ownerless.push_back((i, self.list[i as usize].1));
+                    self.ownerless.push_back((i, generation));
                     if self.ownerless.len() > cap
                         && let Some((old, generation)) = self.ownerless.pop_front()
                     {
@@ -1414,16 +1978,16 @@ impl View {
 /// view's write if the statement stands (`host::HostHeap::mirror_by`), at
 /// the statement if slots wait (`crate::texevents` `feed`). With no
 /// statement its slots stay null, which read the zeros its copy would hold.
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static WAITING: larp_core::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Textures given their host copy since [`make_waiting`] last ran.
-static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static MADE_LATE: larp_core::sync::Mutex<Vec<usize>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
 /// ([`stated_late`]): the next submission makes their copies.
-static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static STATED_LATE: larp_core::sync::Mutex<Vec<usize>> = larp_core::sync::Mutex::new(Vec::new());
 
 /// A slot made inside a submission's drain holds a view of `resource`, a
 /// texture the title fills and has stated written, which has no host copy.
@@ -1876,8 +2440,8 @@ pub(crate) fn records_line(frames: f64) {
 /// slot's view reads without a draw naming the slot (`crate::draw`'s pass
 /// over the buffer views shaders pick by index): it hears of a release
 /// here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static ENDED: larp_core::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
+    larp_core::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
@@ -2002,6 +2566,17 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
+            if generation == 0 {
+                return None;
+            }
+            if let Some(slot) = VIEW_MIRROR
+                .get(i as usize / LIVE_PAGE)
+                .and_then(|page| page.get())
+                .map(|page| &page[i as usize % LIVE_PAGE])
+                && let Some(ans) = slot.read(generation)
+            {
+                return ans;
+            }
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
@@ -2172,6 +2747,38 @@ pub(crate) fn read_records_handles_uninit(handles: &[u64], out: &mut [MaybeUnini
     read_records_batch(handles, out, |&handle| handle, read_words_4u64, MaybeUninit::new);
 }
 
+/// `LARP_TABLE_READS_PLAIN` (on; `=0`: as every other record): the records of
+/// a table the title filled for a draw ([`read_records_filled`]) are read
+/// without the counts of the layer's writes.
+pub(crate) fn filled_reads_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TABLE_READS_PLAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The records at `handles`, of a table the title's fill wrote for the draw
+/// being translated: into `out`, in order, zeros for no slot.
+///
+/// Only the title's fill writes such a table, whole and with stores of its
+/// own, which the stripes never counted ([`Stripe`]); it is done before the
+/// draw is recorded, and the reader has the draw from there. The next to write
+/// here is a fill after the card is through with the list. So the stripes tell
+/// a reader nothing, and they are 512 KB that all recording threads read and
+/// the title's threads write for other descriptors meanwhile.
+#[inline]
+pub(crate) fn read_records_filled(handles: impl Iterator<Item = u64>, out: &mut Vec<[u64; 4]>) {
+    out.clear();
+    out.extend(handles.map(|handle| if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { read_words_4u64(handle) }));
+}
+
+/// [`read_records_filled`], each of `out` written.
+#[inline]
+pub(crate) fn read_records_filled_uninit(handles: &[u64], out: &mut [MaybeUninit<[u64; 4]>]) {
+    assert_eq!(handles.len(), out.len());
+    for (&handle, out) in handles.iter().zip(out) {
+        out.write(if handle == 0 || handle > u64::MAX - 31 { [0; 4] } else { read_words_4u64(handle) });
+    }
+}
+
 /// Validate each record in place, without a scratch array or a second
 /// traversal. On x86 the per-record acquire fence is a compiler barrier.
 /// Use the same aligned payload loads and retry/park protocol as a scalar
@@ -2184,7 +2791,28 @@ fn read_records_single_pass<T, O>(
     mut read: impl FnMut(u64) -> [u64; 4],
     pack: impl Fn([u64; 4]) -> O,
 ) {
-    for (entry, slot) in entries.iter().zip(out) {
+    // Each record read waits for its stripe and then its slot: both are
+    // scattered over the title's heaps. Look a few entries ahead so those
+    // cache misses overlap the validation of the current one.
+    const AHEAD: usize = 4;
+    for (i, (entry, slot)) in entries.iter().zip(out).enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(next) = entries.get(i + AHEAD) {
+            let handle = handle_of(next);
+            if handle != 0 && handle <= u64::MAX - 31 {
+                use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                let counter = stripe(handle);
+                // SAFETY: prefetch hints never fault; both addresses are
+                // inside this process's address space while the entries live.
+                unsafe {
+                    _mm_prefetch(std::ptr::from_ref(counter).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(handle as *const i8, _MM_HINT_T0);
+                    if handle & 63 == 32 {
+                        _mm_prefetch((handle + 32) as *const i8, _MM_HINT_T0);
+                    }
+                }
+            }
+        }
         let handle = handle_of(entry);
         *slot = if handle == 0 || handle > u64::MAX - 31 {
             pack([0; 4])
@@ -2319,6 +2947,20 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
+    // A buffer of a kind this thread made before, in memory the layer feeds
+    // to the card. (Texture events take textures alone.)
+    if known::on() && handle != 0 && !resource.is_null() && !desc.is_null()
+        // SAFETY: the title's descriptions.
+        && let Some(view) = unsafe { known::find(resource, desc) }
+        && let Some(carried) = view.carried()
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        write_words(handle, view.words[0], view.words[1], Some(carried));
+        // (As in [`placed_record`].)
+        remake(handle, host::By::Write);
+        return;
+    }
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
@@ -3037,6 +3679,84 @@ mod placed_view_tests {
     }
 
     #[test]
+    #[ignore = "a measurement"]
+    fn filled_table_reads_cost() {
+        // Tables of eight all over 64 MB, as a frame's are; two threads write
+        // other descriptors meanwhile, as the title's do.
+        #[repr(align(32))]
+        #[derive(Clone, Copy)]
+        struct Slot([u64; 4]);
+        let slots = vec![Slot([1, 2, 3, 4]); 64 << 15];
+        let others = vec![Slot([0; 4]); 1 << 16];
+        let (base, elsewhere) = (slots.as_ptr() as u64, others.as_ptr() as u64);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut at = 12345u64;
+        let tables: Vec<u64> = (0..8000)
+            .map(|_| {
+                at = at.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                base + (at >> 40) % (slots.len() as u64 / 8) * 256
+            })
+            .collect();
+        let entries: Vec<u32> = (0..8).collect();
+        std::thread::scope(|scope| {
+            for thread in 0..2u64 {
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut i = thread * 7919;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        i = i.wrapping_add(8);
+                        drop(writing(elsewhere + (i % (1 << 16)) * 32));
+                        // (A write each 100 ns or so, as in the game.)
+                        for _ in 0..12 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                });
+            }
+            let mut best = [f64::MAX; 2];
+            let mut out = vec![[0u64; 4]; 8];
+            for _ in 0..60 {
+                for (i, best) in best.iter_mut().enumerate() {
+                    let t = std::time::Instant::now();
+                    for &table in &tables {
+                        if i == 0 {
+                            out.resize(8, [0; 4]);
+                            read_records_single_pass(&entries, &mut out, |&e| table + u64::from(e) * 32, read_words_4u64, std::convert::identity);
+                        } else {
+                            read_records_filled(entries.iter().map(|&e| table + u64::from(e) * 32), &mut out);
+                        }
+                        std::hint::black_box(&out);
+                    }
+                    *best = best.min(t.elapsed().as_nanos() as f64 / tables.len() as f64);
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("a table of eight: {:.0} -> {:.0} ns", best[0], best[1]);
+        });
+    }
+
+    #[test]
+    fn records_of_a_filled_table_are_the_same() {
+        #[repr(align(32))]
+        struct Table([[u64; 4]; 65]);
+        let slots = Table(std::array::from_fn(|i| std::array::from_fn(|j| (4 * i + j) as u64)));
+        let table = slots.0.as_ptr() as u64;
+        let mut handles: Vec<u64> = [64u64, 0, 17, 1, 17, 12, 64].iter().map(|i| table + i * 32).collect();
+        handles.extend([0, u64::MAX - 30, u64::MAX]);
+        let mut expected = vec![[7u64; 4]; handles.len()];
+        read_records_handles(&handles, &mut expected);
+        for before in [0usize, 3, 40] {
+            let mut out = vec![[9u64; 4]; before];
+            read_records_filled(handles.iter().copied(), &mut out);
+            assert_eq!(out, expected);
+            let mut out = vec![MaybeUninit::uninit(); handles.len()];
+            read_records_filled_uninit(&handles, &mut out);
+            // SAFETY: each of them was written.
+            assert!(out.iter().zip(&expected).all(|(a, b)| unsafe { a.assume_init() } == *b));
+        }
+    }
+
+    #[test]
     fn batch_records_match_striped_reads_for_repeats_masked_indices_and_chunk_boundaries() {
         #[repr(align(32))]
         struct Table([[u64; 4]; 65]);
@@ -3538,6 +4258,93 @@ mod placed_view_tests {
         assert_eq!(compare(placed_sample(true, true, 0x10000, 21), false), 0);
     }
 
+    /// Every word and bit of a shape tells in the AES hash, and shapes that
+    /// differ little spread over the sets of a thread's list.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn aes_shape_hash_tells_shapes_apart() {
+        if !std::arch::is_x86_feature_detected!("aes") {
+            return;
+        }
+        // SAFETY: the processor has AES.
+        let hash = |s: &Shape| unsafe { shape_mark(s) }[0];
+        let mut seen = std::collections::HashSet::new();
+        for base in [(false, [0; 14], [0; 14]), (true, [7; 14], [0x1000; 14])] {
+            assert!(seen.insert(hash(&base)));
+            assert!(seen.insert(hash(&(!base.0, base.1, base.2))));
+            for word in 0..28 {
+                for bit in 0..32 {
+                    let mut s = base;
+                    if word < 14 { s.1[word] ^= 1 << bit } else { s.2[word - 14] ^= 1 << bit }
+                    assert!(seen.insert(hash(&s)), "word {word} bit {bit}");
+                }
+            }
+        }
+        // As the title's buffers: only a size and a count of elements move.
+        let mut sets = vec![0u32; SHAPE_NUMBERS_SETS];
+        for i in 1..=4 * SHAPE_NUMBERS_SETS as u32 {
+            let mut s: Shape = (false, [0; 14], [0; 14]);
+            (s.1[4], s.2[6]) = (i * 16, i);
+            assert!(seen.insert(hash(&s)));
+            sets[hash(&s) as usize & (SHAPE_NUMBERS_SETS - 1)] += 1;
+        }
+        assert!(*sets.iter().max().unwrap() < 20);
+    }
+
+    /// Time of a look-up in a thread's own list, 12 threads over 3000 shapes.
+    #[test]
+    #[ignore = "a measurement; run with LARP_SHAPE_SLIM=0 and 1"]
+    fn shape_lookup_time() {
+        let shapes: Vec<Shape> = (0..3000u32)
+            .map(|i| {
+                let mut s: Shape = (false, [3; 14], [9; 14]);
+                (s.1[4], s.2[6]) = (i * 64, i * 4);
+                s
+            })
+            .collect();
+        shapes.iter().for_each(|s| assert!(shape_number(*s).is_some()));
+        // Other work of the thread between two look-ups, as in a recording.
+        let ns = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..12u64)
+                .map(|t| {
+                    let shapes = &shapes;
+                    scope.spawn(move || {
+                        let mut other = vec![1u8; 256 << 10];
+                        let (mut x, mut spent, mut sum) = (t + 1, std::time::Duration::ZERO, 0u64);
+                        for _ in 0..4000 {
+                            for i in (0..other.len()).step_by(64) {
+                                other[i] = other[i].wrapping_add(1);
+                            }
+                            let at = std::time::Instant::now();
+                            for _ in 0..64 {
+                                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                sum += u64::from(shape_number(shapes[(x >> 33) as usize % 3000]).unwrap());
+                            }
+                            spent += at.elapsed();
+                        }
+                        std::hint::black_box((sum, &other));
+                        spent.as_nanos() as f64 / (4000.0 * 64.0)
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).sum::<f64>() / 12.0
+        });
+        println!("slim {}: {ns:.1} ns a look-up", shape_slim());
+    }
+
+    #[test]
+    fn slim_list_returns_only_the_shape_asked_for() {
+        let set = SHAPE_NUMBERS_SETS as u64;
+        slim_keep([42, 1], 5);
+        assert_eq!(slim_lookup([42, 1]), Some(5));
+        assert_eq!(slim_lookup([42, 2]), None);
+        assert_eq!(slim_lookup([42 + set, 1]), None);
+        slim_keep([42 + set, 1], 6);
+        assert_eq!((slim_lookup([42, 1]), slim_lookup([42 + set, 1])), (Some(5), Some(6)));
+        // An empty place is no shape's, even one whose mark is zero.
+        assert_eq!(slim_lookup([0, 0]), None);
+    }
+
     #[test]
     fn permanent_placed_path_hashes_once() {
         let mut view = placed_sample(false, true, 0x10000, 0xfef0);
@@ -3588,6 +4395,7 @@ mod placed_view_tests {
     fn empty_views() -> Views {
         Views {
             live: None,
+            mirror: None,
             list: Default::default(),
             index: Default::default(),
             by_resource: Default::default(),
@@ -3747,6 +4555,7 @@ mod placed_view_tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn copy_streams_uneven_zero_and_null_sized_ranges_in_order() {
         let step = u64::from(increment(VIEWS_KIND).unwrap());
         let src: [[u8; 32]; 6] = std::array::from_fn(|i| [i as u8 + 1; 32]);
@@ -3794,5 +4603,41 @@ mod placed_view_tests {
         assert_eq!(dst2[0], [3; 32]);
         assert_eq!(dst2[1], [6; 32]);
         assert_eq!(dst2[2], [0; 32]);
+=======
+    fn view_mirror_round_trips_all_variants_and_rejects_stale_or_revoked() {
+        let samples = [
+            View::Constant(0x1234_5678_9ABC, 512),
+            View::Shader(0x1000, None),
+            View::Shader(0x2000, Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])),
+            View::Unordered(0x3000, 0x4000, None),
+            View::Unordered(0x3000, 0x4000, Some([11, 12, 13, 14, 15, 16, 17, 18, 19, 20])),
+            View::Sampler([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+            View::ConsoleSampler([
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+            ]),
+            View::Placed(
+                true,
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+                [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160],
+            ),
+            View::Placed(false, [0; 14], [u32::MAX; 16]),
+        ];
+        let slot = ViewMirrorSlot::new();
+        assert_eq!(slot.read(1), None);
+        assert_eq!(slot.is_live(1), None);
+        for (idx, view) in samples.iter().enumerate() {
+            let g = (idx as u32) + 1;
+            slot.write(view, g);
+            assert_eq!(slot.is_live(g), Some(true));
+            assert_eq!(slot.is_live(g + 1), Some(false));
+            assert_eq!(slot.read(g), Some(Some(view.clone())));
+            assert_eq!(slot.read(g + 1), Some(None));
+        }
+        slot.revoke();
+        assert_eq!(slot.is_live(samples.len() as u32), Some(false));
+        assert_eq!(slot.read(samples.len() as u32), Some(None));
+        assert_eq!(slot.is_live(0), Some(false));
+        assert_eq!(slot.read(0), Some(None));
+>>>>>>> v7/latest
     }
 }

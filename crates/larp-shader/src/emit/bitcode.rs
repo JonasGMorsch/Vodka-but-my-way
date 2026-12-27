@@ -11,6 +11,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub mod loops;
 pub mod opt;
 mod pairs;
+mod tails;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -344,6 +345,10 @@ pub(crate) struct Module {
     /// A compute program for a Radeon card, whose repeated values are placed
     /// once (`opt::values`; `LARP_PLACE_VALUES`).
     pub(crate) place_shared: bool,
+    /// Whether values read again far below are made again there (`opt::remade`).
+    pub(crate) remake_far: bool,
+    /// Whether one row is read where one of several is kept (`opt::one_row`).
+    pub(crate) one_row: bool,
     /// `LARP_ABI_WIDE_LOADS` and `LARP_GFX_REG_OPT` as this module takes
     /// them (`None`: as the environment says); tests set both ways.
     abi_wide: Option<bool>,
@@ -360,6 +365,9 @@ pub(crate) struct Module {
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.
     class_inputs: Vec<V>,
+    /// The clean-up leaves `nonUniformIndex` on heap handles as the lowering made it
+    /// ([`Self::set_keep_non_uniform`]).
+    keep_non_uniform: bool,
 }
 
 impl Module {
@@ -564,6 +572,13 @@ impl Module {
     /// strictly IEEE-exact (no LLVM `fast` flags and no `FMad` contraction).
     pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
         self.strict_outputs = ids;
+    }
+
+    /// Keeps every heap handle's `nonUniformIndex` mark through the clean-up, even where it
+    /// proves the index the same in every lane: a driver workaround for the programs whose
+    /// indices the lowering keeps per lane (`shader::nonuniform::protect_marks`).
+    pub fn set_keep_non_uniform(&mut self, keep: bool) {
+        self.keep_non_uniform = keep;
     }
 
     /// `select` is the select of an exact legacy product whose factors pass
@@ -1069,6 +1084,32 @@ impl Module {
             }
             _ => false,
         }
+    }
+
+    /// The part of `v` that is `saturate(1 - max(..))`, what the largest of some values leaves of
+    /// 1: `v` itself, or where a lane guard makes a register the pick of a new value and its old
+    /// one, the new one, with the guard and the old one.
+    pub(crate) fn rest_of_max(&self, v: V) -> Option<(V, Option<(V, V)>)> {
+        let written = |v: V| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Select(guard, new, old) => (new, Some((guard, old))),
+                _ => (v, None),
+            },
+            _ => (v, None),
+        };
+        // The operands of `v` where it is operation `code` of the call `name`.
+        let call = |v: V, name: &str, code: i64| -> Option<&[V]> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            let (&op, rest) = args.split_first()?;
+            (self.funcs[*f as usize].name == name && self.int_value(op) == Some(code)).then_some(rest)
+        };
+        let (rest, guard) = written(v);
+        // 7 = Saturate, 35 = FMax
+        let &[V::Inst(whole)] = call(rest, "dx.op.unary.f32", 7)? else { return None };
+        let Op::Bin(Bin::Sub, one, max) = self.insts[whole as usize].op else { return None };
+        let max = call(written(max).0, "dx.op.binary.f32", 35);
+        (self.float_k(one) == Some(1.0) && max.is_some()).then_some((rest, guard))
     }
 
     /// Protect both the strict dataflow cone and local operations that can
@@ -2266,8 +2307,8 @@ impl Module {
         }
         w.exit();
 
-        let strict_fp = if self.fast_fp {
-            self.strict_fp_insts()
+        let strict_cone = if self.fast_fp {
+            self.strict_fp_cone()
         } else {
             Vec::new()
         };
@@ -2285,20 +2326,38 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => {
-                        // Emit LLVM 3.7 `fast` (`0x1f`) on non-position/non-depth f32
-                        // arithmetic so NVIDIA's DXIL->SASS backend can emit 1-inst
-                        // `MUFU.RCP` for `1.0 / x` and fuse `FFMA`, while keeping the
-                        // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
-                        // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
-                        // sign-bit negations strictly IEEE-exact.
-                        let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
-                        if self.fast_fp
-                            && !strict_fp[i as usize]
-                            && !is_fneg
+                        // Emit LLVM 3.7 fast-math flags outside `strict_fp_cone`:
+                        // - `arcp` (`0x10`, without `nnan`/`ninf`/`nsz`/`UnsafeAlgebra`)
+                        //   on `1.0 / x` reciprocals so backends can emit 1-inst
+                        //   `MUFU.RCP` / `v_rcp_f32` while preserving `1.0 / ±0.0 = ±Inf`
+                        //   and `1.0 / NaN = NaN` (`ShallowWaterSim`, `PS_InteractionFoam`).
+                        // - `fast` (`0x1f`) on finite `add`/`sub`/`mul` (excluding
+                        //   `fsub ±0.0, x` negations and `may_be_non_finite` operands
+                        //   such as `log2(0.0) * 0.25` in `PS_FoamIntensity`).
+                        let fmf = if self.fast_fp
+                            && !strict_cone[i as usize]
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
-                            w.record(2, &[rel(*a), rel(*b), op.code(), 0x1f]);
+                            match op {
+                                Bin::SDiv if self.f32_value(*a) == Some(1.0) => Some(FMF_ARCP),
+                                Bin::Add | Bin::Sub | Bin::Mul => {
+                                    let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                                    if !is_fneg
+                                        && !self.may_be_non_finite(*a, 2)
+                                        && !self.may_be_non_finite(*b, 2)
+                                    {
+                                        Some(FMF_FAST)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(flags) = fmf {
+                            w.record(2, &[rel(*a), rel(*b), op.code(), flags]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), op.code()]);
                         }
@@ -2368,6 +2427,11 @@ const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
+
+/// LLVM 3.7 `FastMathMap` flags for `FUNC_CODE_INST_BINOP` (record 2):
+/// `0x10` = `arcp` only; `0x1f` = `fast` (`UnsafeAlgebra | nnan | ninf | nsz | arcp`).
+const FMF_ARCP: u64 = 0x10;
+const FMF_FAST: u64 = 0x1f;
 
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
@@ -3027,6 +3091,240 @@ mod tests {
                 let Op::Phi(inputs) = &m.insts[id as usize].op else { unreachable!() };
                 assert!(inputs.iter().all(|(_, from)| preds[b].contains(from)));
             }
+        }
+    }
+
+    /// Reads unabbreviated `FUNC_CODE_INST_BINOP` (record 2) entries inside
+    /// `FUNCTION_BLOCK`, returning `(opcode, optional_fast_math_flags)` in order.
+    fn decode_function_binops(bytes: &[u8]) -> Vec<(u64, Option<u64>)> {
+        struct Reader<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+        impl Reader<'_> {
+            fn bits(&mut self, n: u32) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n as usize {
+                    let b = self.bytes[(self.pos + i) / 8];
+                    if (b >> ((self.pos + i) % 8)) & 1 != 0 {
+                        v |= 1u64 << i;
+                    }
+                }
+                self.pos += n as usize;
+                v
+            }
+            fn vbr(&mut self, w: u32) -> u64 {
+                let hi = 1u64 << (w - 1);
+                let (mut out, mut shift) = (0u64, 0u32);
+                loop {
+                    let c = self.bits(w);
+                    out |= (c & (hi - 1)) << shift;
+                    if c & hi == 0 {
+                        return out;
+                    }
+                    shift += w - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        let mut r = Reader { bytes, pos: 0 };
+        assert_eq!(r.bits(32), 0xDEC0_4342);
+        let mut stack = vec![2u32];
+        let mut in_func = false;
+        let mut out = Vec::new();
+        while r.pos < bytes.len() * 8 {
+            let w = *stack.last().unwrap();
+            match r.bits(w) {
+                0 => {
+                    r.align32();
+                    stack.pop();
+                    in_func = false;
+                    if stack.len() == 1 {
+                        break;
+                    }
+                }
+                1 => {
+                    let bid = r.vbr(8);
+                    let nw = r.vbr(4) as u32;
+                    r.align32();
+                    let _words = r.bits(32);
+                    in_func = bid == FUNCTION_BLOCK;
+                    stack.push(nw);
+                }
+                3 => {
+                    let code = r.vbr(6);
+                    let nops = r.vbr(6) as usize;
+                    let ops: Vec<u64> = (0..nops).map(|_| r.vbr(6)).collect();
+                    if in_func && code == 2 {
+                        out.push((ops[2], ops.get(3).copied()));
+                    }
+                }
+                other => panic!("unexpected abbrev {other}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fdiv_rcp_emits_arcp_only_and_preserves_strict_cones() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let b = m.new_block();
+
+        let ptr = m.global("in", f32t, 3);
+        let [x, y, k] = std::array::from_fn(|_| m.load(b, ptr));
+        let one = m.f32(1.0f32.to_bits());
+        let quarter = m.f32(0.25f32.to_bits());
+
+        // 1. `1.0 / x` outside strict_cone -> `arcp` (0x10) only.
+        let rcp_fast = m.bin(b, Bin::SDiv, one, x);
+        // 2. `fmul(fdiv(1.0, x), k)` -> may_be_non_finite -> no flags.
+        let mul_after_rcp = m.bin(b, Bin::Mul, rcp_fast, k);
+        // 3. `fmul(log2(x), 0.25)` -> may_be_non_finite -> no flags.
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary_fn = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let k23 = m.i32(23);
+        let log_x = m.call(b, unary_fn, vec![k23, x]);
+        let mul_after_log = m.bin(b, Bin::Mul, log_x, quarter);
+        // 4. `y / x` (numerator != 1.0) -> no flags.
+        let general_div = m.bin(b, Bin::SDiv, y, x);
+        // 5. `1.0 / y` inside `isSpecialFloat(IsInf)` cone -> no flags.
+        let rcp_inf = m.bin(b, Bin::SDiv, one, y);
+        let is_sp_ty = m.func_ty(i1t, vec![i32t, f32t]);
+        let is_sp_fn =
+            m.function("dx.op.isSpecialFloat.f32", is_sp_ty, Some(Attr::ReadNone), false);
+        let k9 = m.i32(9);
+        let _is_inf = m.call(b, is_sp_fn, vec![k9, rcp_inf]);
+        // 6. `1.0 / k` inside `SV_Position` (sigId 0) cone -> no flags.
+        let rcp_pos = m.bin(b, Bin::SDiv, one, k);
+        let out_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let out_fn = m.function("dx.op.storeOutput.f32", out_ty, Some(Attr::NoUnwind), false);
+        let (k5, k0, c0) = (m.i32(5), m.i32(0), m.int_const(i8t, 0));
+        m.call(b, out_fn, vec![k5, k0, k0, c0, rcp_pos]);
+        // 7. Finite `y * k` outside strict_cone -> `fast` (0x1f).
+        let finite_mul = m.bin(b, Bin::Mul, y, k);
+
+        let k1 = m.i32(1);
+        for v in [mul_after_rcp, mul_after_log, general_div, finite_mul] {
+            m.call(b, out_fn, vec![k5, k1, k0, c0, v]);
+        }
+        m.terminate(b, Term::Ret);
+
+        m.set_fast_fp(true);
+        m.set_strict_outputs(vec![0]);
+        let binops = decode_function_binops(&m.write());
+        assert_eq!(
+            binops,
+            vec![
+                (Bin::SDiv as u64, Some(FMF_ARCP)),
+                (Bin::Mul as u64, None),
+                (Bin::Mul as u64, None),
+                (Bin::SDiv as u64, None),
+                (Bin::SDiv as u64, None),
+                (Bin::SDiv as u64, None),
+                (Bin::Mul as u64, Some(FMF_FAST)),
+            ]
+        );
+    }
+
+    #[test]
+    fn fdiv_arcp_container_passes_dxil_validator() {
+        use super::super::container::SigElement;
+        use super::super::shader::Shader;
+
+        let mut s = Shader::new(true);
+        s.inputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let c0 = s.m.i8(0);
+        let undef = s.m.undef(s.t.i32);
+        let x = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, c0, undef]);
+        let one = s.m.f32(1.0f32.to_bits());
+        let rcp = s.m.bin(b, Bin::SDiv, one, x);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k0, k0, c0, rcp]);
+        s.m.terminate(b, Term::Ret);
+
+        let mut container = s.finish();
+        let parsed = crate::dxbc::Container::parse(&container).expect("DXBC parse");
+        let dxil = parsed.part(crate::dxbc::FourCC::DXIL).expect("DXIL part").data;
+        let bc_off = 8 + u32::from_le_bytes(dxil[16..20].try_into().unwrap()) as usize;
+        let bc_len = u32::from_le_bytes(dxil[20..24].try_into().unwrap()) as usize;
+        assert_eq!(
+            decode_function_binops(&dxil[bc_off..bc_off + bc_len]),
+            vec![(Bin::SDiv as u64, Some(FMF_ARCP))]
+        );
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut container).expect("dxil.dll validation failed for fdiv arcp");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_the_largest_value_is_known_by_its_form() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        let f32t = s.t.f32;
+        let ptr = s.m.global("in", f32t, 3);
+        let (x, y) = (s.m.load(e, ptr), s.m.load(e, ptr));
+        let binary = |s: &mut Shader, code, a, b| s.op(e, "binary.f32", Attr::ReadNone, f32t, code, &[a, b]);
+        let unary = |s: &mut Shader, code, a| s.op(e, "unary.f32", Attr::ReadNone, f32t, code, &[a]);
+        let (one, two) = (s.m.f32(1.0f32.to_bits()), s.m.f32(2.0f32.to_bits()));
+        let guard = s.m.cmp(e, super::pred::OLT, x, two);
+        let max = binary(&mut s, 35, x, y);
+        let guarded = s.m.select(e, guard, max, y);
+        for m in [max, guarded] {
+            let rest = s.m.bin(e, Bin::Sub, one, m);
+            assert_eq!(s.m.rest_of_max(rest), None, "it may be below 0");
+            let rest = unary(&mut s, 7, rest);
+            assert_eq!(s.m.rest_of_max(rest), Some((rest, None)));
+            let new = s.m.select(e, guard, rest, y);
+            assert_eq!(s.m.rest_of_max(new), Some((rest, Some((guard, y)))));
+            let old = s.m.select(e, guard, y, rest);
+            assert_eq!(s.m.rest_of_max(old), None);
+        }
+        // Another difference, another minuend, the other way round, a minimum.
+        let min = binary(&mut s, 36, x, y);
+        for (a, b) in [(one, x), (two, max), (max, one), (one, min)] {
+            let rest = s.m.bin(e, Bin::Sub, a, b);
+            let rest = unary(&mut s, 7, rest);
+            assert_eq!(s.m.rest_of_max(rest), None);
         }
     }
 }

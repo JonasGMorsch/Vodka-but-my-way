@@ -58,10 +58,8 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
-pub fn dump_stacks() {
+/// The ids of this process's other threads.
+fn others() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -71,7 +69,7 @@ pub fn dump_stacks() {
         )
     };
     if snapshot == INVALID_HANDLE_VALUE {
-        return;
+        return Vec::new();
     }
     let mut ids = Vec::new();
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
@@ -88,6 +86,30 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
+    ids
+}
+
+/// The other threads of this process whose name begins so.
+pub fn threads_named(begins: &str) -> Vec<u32> {
+    let is = |&id: &u32| {
+        // SAFETY: opens a thread of our own process for its name, and closes it.
+        unsafe {
+            let thread = OpenThread(THREAD_QUERY_INFORMATION, 0, id);
+            let named = !thread.is_null() && name_of(thread).starts_with(begins);
+            if !thread.is_null() {
+                CloseHandle(thread);
+            }
+            named
+        }
+    };
+    others().into_iter().filter(is).collect()
+}
+
+/// Prints every other thread's stack to stderr. Each thread is suspended
+/// only while its context is read and unwound into a buffer allocated
+/// beforehand (it may hold the heap lock).
+pub fn dump_stacks() {
+    let ids = others();
     let mut stderr = std::io::stderr();
     let _ = writeln!(stderr, "larp: stacks of {} threads", ids.len());
     let title = crate::threads::title_bounds();

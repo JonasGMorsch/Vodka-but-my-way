@@ -592,7 +592,7 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
 mod legacy_tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
 
     fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         summaries(root).into_iter().map(|v| (v.name, v.dir.parent().unwrap().to_owned())).collect()

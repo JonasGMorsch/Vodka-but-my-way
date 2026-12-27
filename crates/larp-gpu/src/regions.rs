@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, fence};
-use std::sync::{Mutex, OnceLock, RwLock};
+use larp_core::sync::{Mutex, OnceLock, RwLock};
 
 /// What is counted per reservation.
 #[derive(Clone, Copy)]
@@ -348,7 +348,9 @@ struct Predecessor {
 }
 
 thread_local! {
-    static LAST_OWNED: std::cell::Cell<Option<Predecessor>> = const { std::cell::Cell::new(None) };
+    /// By 64 MiB of the end asked for: constants, tables and buffers asked for
+    /// in turn lie far apart.
+    static LAST_OWNED: [std::cell::Cell<Option<Predecessor>>; 8] = const { [const { std::cell::Cell::new(None) }; 8] };
 }
 
 struct OwnedIndex {
@@ -377,7 +379,7 @@ impl OwnedIndex {
         // Only the process-wide table shares this TLS slot. Independent
         // indexes can have the same generation, even at a reused address.
         if std::ptr::eq(self, &OWNED) {
-            LAST_OWNED.with(|last| self.predecessor_with(seq, end, last))
+            LAST_OWNED.with(|last| self.predecessor_with(seq, end, &last[(end >> 26) & 7]))
         } else {
             self.predecessor_with(seq, end, &std::cell::Cell::new(None))
         }
@@ -422,7 +424,8 @@ impl OwnedIndex {
             }
         }
         let (&start, &(range_end, owner)) = table.map.range(..end).next_back()?;
-        let p = Predecessor { seq, start, end: range_end, through: end.max(range_end), owner };
+        let next = table.map.range(end..).next().map_or(usize::MAX, |(&next, _)| next);
+        let p = Predecessor { seq, start, end: range_end, through: next, owner };
         last.set(Some(p));
         Some(p)
     }
@@ -643,7 +646,7 @@ static EVER_TAKEN: AtomicBool = AtomicBool::new(false);
 static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame each taken buffer was taken in, by start: said with what met
 /// the buffer ([`taken_met`]). Locked after [`OWNED`], never before it.
-static TAKEN_FRAME: std::sync::Mutex<BTreeMap<usize, u64>> = std::sync::Mutex::new(BTreeMap::new());
+static TAKEN_FRAME: larp_core::sync::Mutex<BTreeMap<usize, u64>> = larp_core::sync::Mutex::new(BTreeMap::new());
 
 /// The taken buffers sharing a byte with `[at, at + len)`, for a log line:
 /// of each its start, its length and the frame it was taken in.
@@ -1855,8 +1858,8 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
 pub(crate) static STALE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`STALE`] by where in the layer the read was made.
-static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> =
-    std::sync::Mutex::new(Vec::new());
+static STALE_AT: larp_core::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> =
+    larp_core::sync::Mutex::new(Vec::new());
 
 /// A read of title memory `[at, at + len)` made at `from` met a taken
 /// buffer ([`touches_taken`]): counted, and said as an error, a reader's
@@ -2334,9 +2337,9 @@ mod tests {
             idx.fast.publish(&table);
         }
         let first = query(35).unwrap();
-        assert_eq!((first.start, first.end, first.through), (10, 20, 35));
-        // A fresh lookup at 11 would only prove the interval through 20.
-        for end in [11, 20, 21, 35] {
+        assert_eq!((first.start, first.end, first.through), (10, 20, 40));
+        // One search answers the whole gap up to the next range.
+        for end in [11, 20, 21, 35, 36, 40] {
             assert_eq!(query(end), Some(first));
         }
         let gap = query(36).unwrap();

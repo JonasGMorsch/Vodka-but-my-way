@@ -38,7 +38,7 @@
 //! top bar ([`hotkey`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use larp_overlay::{KeyHint, Limiter, Notice};
@@ -1245,11 +1245,19 @@ mod tests {
             ..Default::default()
         };
         let budget = 6900 << 20;
-        assert_eq!(cfg.estimate_mib(budget, "ampere"), 5650);
+        // The model asks which card this PC has: another pool, and other
+        // costs for the features, on an AMD one.
+        let amd = crate::vendor::vram_model_uncompacted_pool("ampere", crate::cardmem::observed_vendor());
+        let (plain, all) = if amd { (5910, 6200) } else { (5650, 6220) };
+        assert_eq!(cfg.estimate_mib(budget, "ampere"), plain);
         cfg.rr = true;
         cfg.fg = 2;
         cfg.settings.dlss_int8 = "m-perf".into();
-        assert_eq!(cfg.estimate_mib(budget, "ampere"), 6220);
+        assert_eq!(cfg.estimate_mib(budget, "ampere"), all);
+        if amd {
+            // The verdicts below are for an NVIDIA card's costs.
+            return;
+        }
         assert_eq!(cfg.fit(budget, "ampere"), "fits");
         cfg.output = (2560, 1440);
         cfg.settings.upscaler_mode = "performance".into();

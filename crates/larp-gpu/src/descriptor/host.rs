@@ -8,7 +8,7 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1843,6 +1843,13 @@ impl HostHeap {
         within(from, end)
     }
 
+    /// Says that the heap view shows `start..end`, with none made.
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn heap_view_for_test(&self, start: u64, end: u64) {
+        self.heap_view.0[0].store(start, std::sync::atomic::Ordering::Release);
+        self.heap_view.0[1].store(end, std::sync::atomic::Ordering::Release);
+    }
+
     /// The null slot that ends the title's slots in a view heap, what a
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {
@@ -2264,6 +2271,37 @@ impl HostHeap {
         }
     }
 
+    /// Gives back a batch of `(heap, first, n)` dynamic slot ranges belonging to
+    /// this heap under a single `self.next` lock acquisition, retiring all
+    /// collected kept resources after releasing the lock.
+    pub(crate) fn release_batch(&self, ranges: &[(usize, u32, u32)]) {
+        let mut old = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &(_, first, n) in ranges {
+                let Some(at) = first.checked_sub(self.dynamic_base) else {
+                    continue;
+                };
+                let start = at as usize;
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if start >= end {
+                    continue;
+                }
+                old.extend(guard.take_kept(
+                    start,
+                    end,
+                    self.dynamic_base as usize,
+                    &self.kept_dynamic,
+                    &self.kept,
+                ));
+                guard.clear_range_count(start, end);
+            }
+        }
+        for resource in old {
+            resource.retire();
+        }
+    }
+
     /// Why slot `index` reads nothing although made from a placed texture
     /// view or a buffer view, or that its buffer view is structured and
     /// read raw (`crate::nullviews`; 0: it does not, or holds no such view).
@@ -2460,7 +2498,7 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer. Returns false on refusal.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
-        self.raw_at_fast(index, buffer, offset, len, true, true)
+        self.raw_at_fast(index, buffer, offset, len, true, true, None)
     }
 
     /// For a freshly allocated dynamic view slot. A direct write leaves the
@@ -2477,6 +2515,7 @@ impl HostHeap {
         len: u64,
         write_shadow: bool,
         keep_in_slot: bool,
+        own: Option<&mut crate::ownviews::OwnViews>,
     ) -> bool {
         let Some(host) = host() else { return false };
         debug_assert!(!self.sampler && index.wrapping_sub(self.dynamic_base) < self.dynamic);
@@ -2499,7 +2538,12 @@ impl HostHeap {
         let made = write_raw_srv(
             self.cpu(index),
             self.shadow.as_ref().filter(|_| write_shadow).map(|s| s.at(index)),
-            |at| crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
+            |at| match own {
+                Some(own) if elements <= u32::MAX / 4 => {
+                    own.raw(&host.device, buffer, offset & !3, elements * 4, &desc, at)
+                }
+                _ => crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
+            },
             publish_view_descriptor,
             || self.null_raw_at(index),
         );
@@ -4411,6 +4455,15 @@ pub(super) enum NotFed {
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
+    let read = bytes_read(desc).ok_or(NotFed::Typed)?;
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    fed_read(base, width, read).ok_or(NotFed::Outside)
+}
+
+/// The bytes a shader's view of a buffer reads, from where in the buffer and
+/// how many, if it is a view of bytes: raw or of structures.
+pub(super) fn bytes_read(desc: &[u32; 16]) -> Option<(u64, u64)> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
     let desc_host = srv_desc(words);
     // SAFETY: a buffer view's union member.
@@ -4419,22 +4472,25 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let raw = desc_host.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let structured = desc_host.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0;
     if !raw && !structured {
-        return Err(NotFed::Typed);
+        return None;
     }
-    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
-    let bytes = u64::from(b.NumElements) * element;
+    Some((b.FirstElement.saturating_mul(element), u64::from(b.NumElements) * element))
+}
+
+/// The bytes `(from, bytes)` of the buffer of `width` at `base`, as address
+/// and length, if the fed heap holds them.
+pub(super) fn fed_read(base: u64, width: u64, (from, bytes): (u64, u64)) -> Option<(u64, u32)> {
+    let read = base.checked_add(from).unwrap_or(u64::MAX);
     match u32::try_from(bytes) {
         Ok(len)
             if len > 0
                 && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
                 && crate::heapfeed::holds(read, bytes) =>
         {
-            Ok((read, len))
+            Some((read, len))
         }
-        _ => Err(NotFed::Outside),
+        _ => None,
     }
 }
 
@@ -5841,32 +5897,299 @@ fn null_for_shaped(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
     write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some())
 }
 
-/// A null view of the kind `view` is, for a slot whose view the host
-/// cannot make: unordered access (to a buffer or a 2D texture) or a shader
-/// view. Writes to it are dropped, reads give zeros.
-pub(super) fn null_for(view: &View, at: StagedTarget<'_>) {
-    let write_at = at.shadow.at(at.index);
-    let shape = null_for_shaped(view, write_at);
+/// Pre-built CPU-only descriptor heap holding all 17 canonical null views so
+/// retirement (`Ended::drop` and `Kept::drop`) copies pre-built descriptors
+/// in batches via `CopyDescriptors` instead of calling `Create*View` per slot.
+const NULL_TEMPLATE_COUNT: usize = 17;
+const NULL_TPL_CBV: usize = 0;
+const NULL_TPL_BUF_SRV: usize = 1;
+// Indices 2..=10 match `D3D12_SRV_DIMENSION(2..=10)`.
+const NULL_TPL_TEX2D_SRV: usize = 4;
+const NULL_TPL_BUF_UAV: usize = 11;
+const NULL_TPL_TEX1D_UAV: usize = 12;
+const NULL_TPL_TEX1DARRAY_UAV: usize = 13;
+const NULL_TPL_TEX2D_UAV: usize = 14;
+const NULL_TPL_TEX2DARRAY_UAV: usize = 15;
+const NULL_TPL_TEX3D_UAV: usize = 16;
+
+struct NullTemplates {
+    _heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    step: usize,
+    shapes: [u8; NULL_TEMPLATE_COUNT],
+}
+// SAFETY: read-only CPU descriptor handles valid for the process lifetime.
+unsafe impl Send for NullTemplates {}
+// SAFETY: as above.
+unsafe impl Sync for NullTemplates {}
+
+impl NullTemplates {
+    #[inline]
+    fn handle(&self, idx: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + idx * self.step }
+    }
+}
+
+fn null_templates() -> Option<&'static NullTemplates> {
+    static TEMPLATES: std::sync::OnceLock<NullTemplates> = std::sync::OnceLock::new();
+    static INIT_LOCK: larp_core::sync::Mutex<()> = larp_core::sync::Mutex::new(());
+    if let Some(tpl) = TEMPLATES.get() {
+        return Some(tpl);
+    }
+    let host = host()?;
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tpl) = TEMPLATES.get() {
+        return Some(tpl);
+    }
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: NULL_TEMPLATE_COUNT as u32,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        NodeMask: 0,
+    };
+    // SAFETY: valid CPU-only heap description on a live device.
+    let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
+    // SAFETY: live heap and device.
+    let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+    let step = unsafe {
+        host.device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    } as usize;
+    let at = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + idx * step };
+    let mut shapes = [0u8; NULL_TEMPLATE_COUNT];
+
+    // 0: Null CBV
+    let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+    // SAFETY: slot 0 of the template heap.
+    unsafe { host.device.CreateConstantBufferView(Some(&cbv), at(NULL_TPL_CBV)) };
+    shapes[NULL_TPL_CBV] = 0;
+
+    // 1: Null Raw Buffer SRV
+    null_buffer_view(at(NULL_TPL_BUF_SRV));
+    shapes[NULL_TPL_BUF_SRV] = 11;
+
+    // 2..=10: Null Texture SRVs by `D3D12_SRV_DIMENSION`
+    for dim in 2u32..=10 {
+        let mut w = [0u32; 10];
+        w[1] = dim;
+        shapes[dim as usize] = null_like(&w, at(dim as usize));
+    }
+
+    // 11..=16: Null UAVs
+    let uav_specs: [(usize, D3D12_UNORDERED_ACCESS_VIEW_DESC); 6] = [
+        (
+            NULL_TPL_BUF_UAV,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            },
+        ),
+        (NULL_TPL_TEX1D_UAV, null_uav_desc(Some(D3D12_UAV_DIMENSION_TEXTURE1D.0 as u32))),
+        (NULL_TPL_TEX1DARRAY_UAV, null_uav_desc(Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY.0 as u32))),
+        (NULL_TPL_TEX2D_UAV, null_uav_desc(Some(D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32))),
+        (NULL_TPL_TEX2DARRAY_UAV, null_uav_desc(Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32))),
+        (NULL_TPL_TEX3D_UAV, null_uav_desc(Some(D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32))),
+    ];
+    for (idx, uav_desc) in uav_specs {
+        // SAFETY: slot `idx` of the template heap; null resource is legal with desc.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&uav_desc),
+                at(idx),
+            );
+        }
+        shapes[idx] = 0;
+    }
+
+    let _ = TEMPLATES.set(NullTemplates { _heap: heap, cpu, step, shapes });
+    TEMPLATES.get()
+}
+
+/// Classifies `view` into one of the 17 canonical null templates (`0..17`) and
+/// optional UAV dimension (for test observability).
+fn classify_null_template(
+    view: &View,
+    is_buffer: impl FnOnce(&usize) -> bool,
+) -> (usize, Option<D3D12_UAV_DIMENSION>) {
+    let uav_slot = |buffer: bool, dimension: Option<u32>| -> (usize, Option<D3D12_UAV_DIMENSION>) {
+        if buffer {
+            return (NULL_TPL_BUF_UAV, Some(D3D12_UAV_DIMENSION_BUFFER));
+        }
+        match dimension.map(|d| D3D12_UAV_DIMENSION(d as i32)) {
+            Some(D3D12_UAV_DIMENSION_TEXTURE1D) => (NULL_TPL_TEX1D_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE1D)),
+            Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => {
+                (NULL_TPL_TEX1DARRAY_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY))
+            }
+            Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => {
+                (NULL_TPL_TEX2DARRAY_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY))
+            }
+            Some(D3D12_UAV_DIMENSION_TEXTURE3D) => (NULL_TPL_TEX3D_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE3D)),
+            _ => (NULL_TPL_TEX2D_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE2D)),
+        }
+    };
+    match view {
+        View::Unordered(r, _, desc) => {
+            let buffer = desc.is_some_and(|d| d[1] == 1) || is_buffer(r);
+            uav_slot(buffer, desc.map(|d| d[1]))
+        }
+        View::Placed(true, resource, desc) => uav_slot(resource[0] == 1, Some(desc[1])),
+        View::Shader(r, desc) => {
+            if desc.is_some_and(|d| d[1] == 1) || is_buffer(r) {
+                (NULL_TPL_BUF_SRV, None)
+            } else if let Some(d) = desc
+                && (2..=10).contains(&d[1])
+            {
+                (d[1] as usize, None)
+            } else {
+                (NULL_TPL_TEX2D_SRV, None)
+            }
+        }
+        View::Placed(false, resource, desc) => {
+            if resource[0] == 1 {
+                (NULL_TPL_BUF_SRV, None)
+            } else if (2..=10).contains(&desc[1]) {
+                (desc[1] as usize, None)
+            } else {
+                (NULL_TPL_TEX2D_SRV, None)
+            }
+        }
+        View::Constant(..) => (NULL_TPL_CBV, None),
+        _ => (NULL_TPL_TEX2D_SRV, None),
+    }
+}
+
+/// Neutralizes a single staged slot by copying from the pre-built null template
+/// heap when available, avoiding `Create*View` per slot.
+fn null_staged_with(
+    view: &View,
+    at: StagedTarget<'_>,
+    is_buffer: impl FnOnce(&usize) -> bool,
+) {
+    let shadow_at = at.shadow.at(at.index);
+    if let Some(tpl) = null_templates()
+        && let Some(host) = host()
+    {
+        let (idx, uav_dim) = classify_null_template(view, is_buffer);
+        let src = tpl.handle(idx);
+        // SAFETY: `src` is a live CPU-only template slot; `shadow_at` and `at.visible`
+        // are live slots in the CPU shadow and shader-visible CBV/SRV/UAV heaps.
+        // Copy separately so non-shader-visible and shader-visible destinations are
+        // never mixed in a single `CopyDescriptors` call.
+        unsafe {
+            host.device
+                .CopyDescriptorsSimple(1, shadow_at, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            host.device
+                .CopyDescriptorsSimple(1, at.visible, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        crate::shows::wrote(shadow_at, None, "null");
+        #[cfg(test)]
+        if let Some(dim) = uav_dim {
+            LAST_NULL_UAV.set(Some((at.visible.ptr, dim)));
+        }
+        #[cfg(not(test))]
+        let _ = uav_dim;
+        write_slot_shape(at.shifts, at.index, tpl.shapes[idx]);
+        return;
+    }
+    let shape = write_null(view, shadow_at, is_buffer);
     #[cfg(test)]
-    if let Some((_, dim)) = LAST_NULL_UAV.get() {
+    if let Some((ptr, dim)) = LAST_NULL_UAV.get()
+        && ptr == shadow_at.ptr
+    {
         LAST_NULL_UAV.set(Some((at.visible.ptr, dim)));
     }
     at.publish(shape);
 }
 
+/// Batched neutralization for `Ended::drop`: copies up to 128 pre-built null
+/// descriptors per `CopyDescriptors` call instead of calling `Create*View` +
+/// `CopyDescriptorsSimple(1)` per retired per-frame slot.
+pub(super) fn null_for_batch<'a>(items: impl IntoIterator<Item = (&'a View, StagedTarget<'a>)>) {
+    let Some(tpl) = null_templates() else {
+        for (view, at) in items {
+            null_for(view, at);
+        }
+        return;
+    };
+    let Some(host) = host() else { return };
+    const BATCH: usize = 128;
+    const ONES: [u32; BATCH] = [1; BATCH];
+    let mut dst_shadow = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); BATCH];
+    let mut dst_visible = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); BATCH];
+    let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); BATCH];
+    let mut n = 0usize;
+    let flush = |n: &mut usize,
+                 dst_shadow: &[D3D12_CPU_DESCRIPTOR_HANDLE; BATCH],
+                 dst_visible: &[D3D12_CPU_DESCRIPTOR_HANDLE; BATCH],
+                 src_handles: &[D3D12_CPU_DESCRIPTOR_HANDLE; BATCH]| {
+        let count = *n;
+        if count == 0 {
+            return;
+        }
+        // SAFETY: `src_handles[..count]` point to live CPU-only template slots,
+        // and `dst_shadow`/`dst_visible` point to live CBV/SRV/UAV heap slots.
+        unsafe {
+            host.device.CopyDescriptors(
+                count as u32,
+                dst_shadow.as_ptr(),
+                Some(ONES.as_ptr()),
+                count as u32,
+                src_handles.as_ptr(),
+                Some(ONES.as_ptr()),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+            host.device.CopyDescriptors(
+                count as u32,
+                dst_visible.as_ptr(),
+                Some(ONES.as_ptr()),
+                count as u32,
+                src_handles.as_ptr(),
+                Some(ONES.as_ptr()),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        *n = 0;
+    };
+    for (view, at) in items {
+        let (idx, uav_dim) =
+            classify_null_template(view, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
+        let shadow_at = at.shadow.at(at.index);
+        dst_shadow[n] = shadow_at;
+        dst_visible[n] = at.visible;
+        src_handles[n] = tpl.handle(idx);
+        crate::shows::wrote(shadow_at, None, "null");
+        #[cfg(test)]
+        if let Some(dim) = uav_dim {
+            LAST_NULL_UAV.set(Some((at.visible.ptr, dim)));
+        }
+        #[cfg(not(test))]
+        let _ = uav_dim;
+        write_slot_shape(at.shifts, at.index, tpl.shapes[idx]);
+        n += 1;
+        if n == BATCH {
+            flush(&mut n, &dst_shadow, &dst_visible, &src_handles);
+        }
+    }
+    flush(&mut n, &dst_shadow, &dst_visible, &src_handles);
+}
+
+/// A null view of the kind `view` is, for a slot whose view the host
+/// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+/// view. Writes to it are dropped, reads give zeros.
+pub(super) fn null_for(view: &View, at: StagedTarget<'_>) {
+    null_staged_with(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
+}
+
 /// [`null_for`] for a slot whose title object may already have been freed:
 /// the host resource the slot still holds says whether its view is a buffer.
 pub(super) fn null_for_retired(view: &View, at: StagedTarget<'_>, resource: &ID3D12Resource) {
-    let write_at = at.shadow.at(at.index);
-    let shape = write_null(view, write_at, |_| {
+    null_staged_with(view, at, |_| {
         // SAFETY: the staging slot retains this host reference through the descriptor write.
         unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
     });
-    #[cfg(test)]
-    if let Some((_, dim)) = LAST_NULL_UAV.get() {
-        LAST_NULL_UAV.set(Some((at.visible.ptr, dim)));
-    }
-    at.publish(shape);
 }
 
 // D3D12 descriptors are opaque. Observe the actual null UAV written by this thread.
@@ -5876,7 +6199,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) -> u8 {
+fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl FnOnce(&usize) -> bool) -> u8 {
     let Some(host) = host() else { return 0 };
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
@@ -6236,8 +6559,8 @@ mod tests {
             assert_eq!(marked, kept.is_some());
             kept.as_ref().is_some_and(|k| k.matches(buffer, None))
         };
-        host.raw_at_fast(first, buffer, 0, 16, false, false);
-        host.raw_at_fast(first + 1, buffer, 16, 16, true, false);
+        host.raw_at_fast(first, buffer, 0, 16, false, false, None);
+        host.raw_at_fast(first + 1, buffer, 16, 16, true, false, None);
         assert!(host.raw_at(first + 2, buffer, 32, 16));
         assert!(!held(first) && !held(first + 1) && held(first + 2));
         host.copy_bundle(first + 3, &[first + 1, first + 2]);

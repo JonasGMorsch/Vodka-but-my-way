@@ -9,7 +9,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use larp_core::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use larp_formats::texture;
 
@@ -500,7 +500,12 @@ impl Twin {
             }
             let texture = texture?;
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::residency::committed_target(&host.device, &texture);
+            crate::residency_priority::set_resource(
+                &host.device,
+                &texture,
+                crate::residency_priority::Priority::Critical,
+            );
+
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -633,7 +638,8 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-    crate::residency::committed_target(&host.device, &texture);
+    crate::residency_priority::set_resource(&host.device, &texture, crate::residency_priority::Priority::Critical);
+
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -1342,7 +1348,7 @@ pub(crate) struct HostTexture {
     /// `HostList::layouts_submitted`, under the submission lock). What the
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
-    layouts: std::sync::Mutex<Layouts>,
+    layouts: larp_core::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// The bytes the host gives it.
@@ -1499,12 +1505,44 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// frame, of which a frame's lists name some hundreds, on a card
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
+/// Immutable descriptor key for [`Hosted::alias_plan`] / `alias_plan_extra`,
+/// preventing pointer-ABA bugs and unbounded staging-buffer growth when pooled
+/// target resources are destroyed and recreated at recycled addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AliasSourceKey {
+    format: u32,
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    sample_count: u32,
+    sample_quality: u32,
+}
+
+impl AliasSourceKey {
+    #[inline]
+    fn from_desc(desc: &ResourceDesc) -> Self {
+        let hd = host_desc(desc);
+        Self {
+            format: hd.format,
+            dimension: hd.dimension,
+            width: hd.width,
+            height: hd.height,
+            depth_or_array_size: hd.depth_or_array_size,
+            mip_levels: hd.mip_levels,
+            sample_count: hd.sample_count,
+            sample_quality: hd.sample_quality,
+        }
+    }
+}
+
 struct Hosted {
     /// The host copy (and twin) once made (write-once; lock-free reads).
     /// Taken out again only when the title releases the resource.
     made: std::sync::OnceLock<Made>,
     /// Serializes one-time creation of `made` (never acquired on hot steady-state reads).
-    make_lock: std::sync::Mutex<()>,
+    make_lock: larp_core::sync::Mutex<()>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1518,6 +1556,12 @@ struct Hosted {
     /// view owns any synthetic targets it aliases until its own release.
     /// A target cannot itself be such a view (fills), so there is no cycle.
     placed_aliases: OnceLock<Mutex<Vec<Arc<Placed>>>>,
+    /// Copy plan cached for [`crate::texture::alias`] paired with the source
+    /// texture's immutable host descriptor key (write-once fast path; lock-free
+    /// reads, GPU staging buffers retired on drop).
+    alias_plan: OnceLock<(AliasSourceKey, Arc<crate::texture::AliasPlan>)>,
+    /// Bounded fallback if the same placed view aliases multiple distinct source formats.
+    alias_plan_extra: OnceLock<Mutex<Vec<(AliasSourceKey, Arc<crate::texture::AliasPlan>)>>>,
     /// Its contents come from the title's events (`crate::texevents`). Its
     /// host copy is filled whole from title memory when it is made (the
     /// last event left the memory as it is) and again at each event (an
@@ -1671,8 +1715,8 @@ fn textures() -> std::sync::MutexGuard<'static, Textures> {
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: larp_core::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A placed target may still be registered while a fence or staged view
 /// holds it. Only the current mapping can answer a new alias or cast query.
@@ -2267,7 +2311,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: larp_core::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -2544,6 +2588,52 @@ pub(crate) fn host_wrote(this: This) -> bool {
 /// before.
 pub(crate) fn note_host_written(this: This) -> bool {
     !this.is_null() && !resource(this).host.host_written.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Returns the cached alias copy plan for `(placed, source)`, keyed by
+/// `source`'s immutable host descriptor (`AliasSourceKey`) rather than raw
+/// pointer address so recreated pooled targets hit the lock-free `OnceLock`
+/// fast path without pointer-ABA or unbounded VRAM growth.
+pub(crate) fn get_or_init_alias_plan(
+    placed: This,
+    source: This,
+    build: impl FnOnce() -> Option<crate::texture::AliasPlan>,
+) -> Option<Arc<crate::texture::AliasPlan>> {
+    if placed.is_null() || source.is_null() {
+        return None;
+    }
+    let src_key = AliasSourceKey::from_desc(&resource(source).desc);
+    let host = &resource(placed).host;
+    if let Some((cached_src, plan)) = host.alias_plan.get() {
+        if *cached_src == src_key {
+            return Some(Arc::clone(plan));
+        }
+        let extra = host.alias_plan_extra.get_or_init(|| Mutex::new(Vec::new()));
+        let mut list = extra.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, plan)) = list.iter().find(|(k, _)| *k == src_key) {
+            return Some(Arc::clone(plan));
+        }
+        let plan = Arc::new(build()?);
+        list.push((src_key, Arc::clone(&plan)));
+        return Some(plan);
+    }
+    let _guard = host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_src, plan)) = host.alias_plan.get() {
+        if *cached_src == src_key {
+            return Some(Arc::clone(plan));
+        }
+        let extra = host.alias_plan_extra.get_or_init(|| Mutex::new(Vec::new()));
+        let mut list = extra.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, plan)) = list.iter().find(|(k, _)| *k == src_key) {
+            return Some(Arc::clone(plan));
+        }
+        let plan = Arc::new(build()?);
+        list.push((src_key, Arc::clone(&plan)));
+        return Some(plan);
+    }
+    let plan = Arc::new(build()?);
+    let _ = host.alias_plan.set((src_key, Arc::clone(&plan)));
+    Some(plan)
 }
 
 /// Diagnostics: whether a title texture's host copy is fed by the title's
@@ -2842,8 +2932,9 @@ fn host_texture(
             let committed = !pooled.get();
             if committed {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
-                if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
-                    crate::residency::committed_target(&host.device, &t);
+                if let Some(priority) = crate::residency_priority::for_texture_flags(d.flags) {
+                    crate::residency_priority::set_resource(&host.device, &t, priority);
+
                 }
             }
             name(&t, !casts.is_empty());
@@ -2967,7 +3058,7 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
-            make_lock: std::sync::Mutex::new(()),
+            make_lock: larp_core::sync::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2975,6 +3066,8 @@ fn new_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             placed_aliases: OnceLock::new(),
+            alias_plan: OnceLock::new(),
+            alias_plan_extra: OnceLock::new(),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
@@ -3068,7 +3161,25 @@ impl Drop for Resource {
             _ => None,
         };
         crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, address, target);
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // Retire only GPU-backed alias staging buffers (`Through`) until in-flight lists finish.
+        if let Some((_, plan)) = self.host.alias_plan.take()
+            && plan.has_gpu_resource()
+        {
+            crate::host::retire(plan);
+        }
+        if let Some(extra) = self.host.alias_plan_extra.take() {
+            let list = extra.into_inner().unwrap_or_else(|e| e.into_inner());
+            for (_, plan) in list {
+                if plan.has_gpu_resource() {
+                    crate::host::retire(plan);
+                }
+            }
+        }
+        crate::texture::forget(
+            std::ptr::from_ref::<Resource>(self) as usize,
+            self.host.host_written.load(std::sync::atomic::Ordering::Relaxed),
+        );
+
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
@@ -3333,8 +3444,8 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ADDRESSED: larp_core::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A title texture whose memory starts at an address ([`with_textures_at`]).
 pub(crate) struct AtAddress {
@@ -3784,8 +3895,8 @@ impl Drop for PlacedEvicted {
 /// The placed textures asked for with filler words set, as asked
 /// (address and description), counted only in diagnostics builds.
 #[cfg(feature = "diagnostics")]
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static PLACED_RAW: larp_core::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
+    larp_core::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the

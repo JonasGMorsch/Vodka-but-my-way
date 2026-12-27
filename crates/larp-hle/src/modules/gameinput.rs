@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use larp_core::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -1536,11 +1536,27 @@ impl AutoHid {
 
 fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> PadState {
     let physical = merged(pads);
-    match (mode, hid) {
+    let mut joined = match (mode, hid) {
         (_, None) => physical,
         (playstation::Mode::Auto, Some(ps)) => merged(&[Some(physical), Some(ps)]),
         (_, Some(ps)) => with_keys(physical, &ps),
+    };
+    joined.buttons |= auto_enter();
+    joined
+}
+
+/// `LARP_AUTO_ENTER=1` (test runs): A held for 0.4 s, 2 s after the launch's pipeline compile ends,
+/// without the window needing focus or keys sent to it.
+fn auto_enter() -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_AUTO_ENTER").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))) {
+        return 0;
     }
+    // After the startup queue drains (the menu waits for the press with a warm cache) and after the
+    // render phases are built (the press that loads the world after a compile).
+    let due = |at: &std::sync::OnceLock<std::time::Instant>| at.get().is_some_and(|t| (2000..2400).contains(&t.elapsed().as_millis()));
+    let direct = larp_core::start_menu::pressed();
+    if direct || due(&larp_gpu::pipeline::STARTUP_DRAINED) || due(&larp_gpu::pipeline::RENDER_PHASES_BUILT) { A } else { 0 }
 }
 
 /// The current physical-pad aircraft actions for the title's input-update thread.

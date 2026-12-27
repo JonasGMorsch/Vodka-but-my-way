@@ -28,7 +28,7 @@
 //! [`crate::hostmem::Place::Pc`]) cannot be paged out while the card may use
 //! them, which is why their spares are part of the order.
 
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 const GIB: u64 = 1 << 30;

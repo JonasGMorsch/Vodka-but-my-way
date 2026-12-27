@@ -14,6 +14,7 @@
 pub mod beer;
 pub mod firstperson;
 mod host;
+pub mod joinwake;
 pub mod mapmark;
 pub mod modules;
 pub mod mouselook;
@@ -35,6 +36,7 @@ mod title_image;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
+pub use larp_gpu::later;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;

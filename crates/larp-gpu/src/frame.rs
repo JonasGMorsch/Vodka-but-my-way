@@ -10,7 +10,7 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::{Arc, Mutex, OnceLock};
+use larp_core::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -499,6 +499,14 @@ pub(crate) extern "system" fn schedule(
     _flags: u32,
 ) -> HRESULT {
     S_OK
+}
+
+/// A frame of the direct renderer's begins (`LARP_DIRECT`): the count goes on,
+/// and so does how long the world has been drawn.
+pub fn begun_by_direct(world: bool) {
+    FRAME.fetch_add(1, Ordering::Relaxed);
+    crate::draw::direct_frame(world);
+    crate::overlay::direct::frame();
 }
 
 /// Frames begun so far (frame waits that ended).

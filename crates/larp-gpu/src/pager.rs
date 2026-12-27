@@ -90,9 +90,11 @@
 //! slots all handed out), and one that does not match is refused and said
 //! loudly ([`breach`]).
 
+mod lives;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
-use std::sync::{Condvar, Mutex, OnceLock};
+use larp_core::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The pager's page and a small page's slot.
@@ -843,6 +845,27 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
     Some(categories)
 }
 
+/// `LARP_STREAM_CATEGORIES=<percent>`: the texture categories' budgets raised
+/// to that share of the console's (over 100, at most 400), for a PC whose card
+/// has room for more than the console's memory. Off: as the title set them.
+fn raise_categories() {
+    let asked = std::env::var("LARP_STREAM_CATEGORIES").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let Some(percent) = asked.filter(|p| (101..=400).contains(p)) else { return };
+    let t = title();
+    let mut now = Vec::with_capacity(CATEGORIES);
+    for i in 0..CATEGORIES {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: init is paused in the pager's open; the category's budget
+        // is live title memory.
+        unsafe {
+            let raised = (at.read_volatile().saturating_mul(percent) / 100) & !0xFFFF;
+            at.write_volatile(raised.max(at.read_volatile()));
+            now.push(at.read_volatile() >> 20);
+        }
+    }
+    tracing::info!(percent, mb = ?now, "streamed memory: the texture categories' budgets raised (LARP_STREAM_CATEGORIES)");
+}
+
 /// Whole 64 KiB pages for a non-empty arena reservation that fits `u32` page indices.
 fn arena_pages(len: usize) -> Option<u32> {
     let pages = u32::try_from(len / PAGE).ok()?;
@@ -888,6 +911,8 @@ pub fn open(base: usize, len: usize) {
     }
     drop(lifecycle);
     lower_categories();
+    raise_categories();
+    lives::watch();
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -1211,6 +1236,14 @@ pub fn install_reclaim_probe(may_write: fn(usize, usize) -> bool) {
 pub(crate) fn kept_bytes() -> Option<u64> {
     let guard = STATE.try_lock().ok()?;
     Some(guard.as_ref().map_or(0, State::kept))
+}
+
+static RECLAIM_PROBE: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+
+/// Storage's nonblocking version of the pager's in-flight check. Report
+/// true for a possible writer, including when a queue cannot be inspected.
+pub fn install_reclaim_probe(may_write: fn(usize, usize) -> bool) {
+    let _ = RECLAIM_PROBE.set(may_write);
 }
 
 /// Gives back what is kept for reuse while the PC is short of memory, on a
@@ -1590,9 +1623,23 @@ impl State {
     /// The first page of a block of 2^`order` with `needed` pages committed,
     /// and the committed pages it keeps after those.
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<(u32, u32), TakeError> {
-        // A matching block can be reused immediately even on a cap step-down.
-        self.settle_for_take();
-        let hit = if keep_commit() { self.warm.pop_fitting(order, needed) } else { self.warm.pop_for(order) };
+        // Fast path: under healthy headroom with no inherited pages, check the
+        // warm pool before walking DirectStorage in-flight queues
+        // (`settle_for_take`), avoiding scheduler lock contention on warm hits.
+        // Under critical headroom (`warm_cap == 0`) or with inherited pages,
+        // always settle first so resting blocks are reclaimed promptly.
+        let pop_warm = |w: &mut WarmPool| {
+            if keep_commit() { w.pop_fitting(order, needed) } else { w.pop_for(order) }
+        };
+        let hit = if self.warm_cap == 0 || !self.inherited.is_empty() {
+            self.settle_for_take();
+            pop_warm(&mut self.warm)
+        } else {
+            pop_warm(&mut self.warm).or_else(|| {
+                self.settle_for_take();
+                pop_warm(&mut self.warm)
+            })
+        };
         self.enforce_cap(self.warm_cap);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -2243,10 +2290,21 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 st.warm.evict_over(0, &mut st.pending_decommits);
             }
         }
-        let pending = st.take_pending();
+        // Bound synchronous VirtualFree(MEM_DECOMMIT) bursts on normal calls so
+        // warm-cap step-downs do not stall title streaming threads for 50-200 ms;
+        // critical headroom (`cap == 0`) and `ReclaimAndRetry` drain everything.
+        let pending = if cap == 0 || matches!(result, Handed::ReclaimAndRetry(_)) {
+            st.take_pending()
+        } else {
+            st.take_pending_up_to(16)
+        };
         drop(g);
         drop(t);
         finish_decommits(pending);
+        if !matches!(result, Handed::ReclaimAndRetry(_)) {
+            // SAFETY: the caller's map.
+            unsafe { lives::handed(map, matches!(result, Handed::Done)) };
+        }
         match result {
             Handed::Done => {
                 reset_refusal_spin();
@@ -2386,6 +2444,8 @@ pub unsafe fn free_map(map: *mut u8) {
     // warm reuse, notify staged views and retire only after both unlocks.
     let mut placed = crate::resource::PlacedEvicted::new();
     let caps = cached_caps();
+    // SAFETY: the caller's map.
+    unsafe { lives::given_back(map) };
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -2442,7 +2502,8 @@ pub unsafe fn free_map(map: *mut u8) {
     placed.take_batch(&ranges);
     let freed_budget = t.used() < used_before;
     st.enforce_cap(caps.keep);
-    let pending = st.take_pending();
+    let pending = if caps.keep == 0 { st.take_pending() } else { st.take_pending_up_to(16) };
+
     drop(g);
     drop(t);
     drop(placed);
@@ -2591,6 +2652,35 @@ fn title_use() -> (u64, u64) {
     let t = title();
     // SAFETY: the title's counters, eight bytes each in its image.
     unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) }
+}
+
+/// Copies title memory at `from`, which need not be there: whether it was.
+pub fn try_read(from: usize, to: &mut [u8]) -> bool {
+    from >= 1 << 16 && crate::safecopy::read(from as *const u8, to.as_mut_ptr(), to.len())
+}
+
+/// Bytes in use and all there may be, of the title's streamed memory and of the card's, from a renderer that keeps both itself.
+static ROOM: OnceLock<fn() -> Option<[[u64; 2]; 2]>> = OnceLock::new();
+pub fn room_from(of: fn() -> Option<[[u64; 2]; 2]>) {
+    let _ = ROOM.set(of);
+}
+
+/// How much room there is for keeping what the title no longer uses: 1 with
+/// the pool (of the title's own budget) under 60% and the card under 80%, 0
+/// from 85% and 92% on, or while the PC is short of memory.
+pub fn spare() -> f64 {
+    let left = |used: u64, of: u64, from: f64, to: f64| ((to - used as f64 / of.max(1) as f64) / (to - from)).clamp(0.0, 1.0);
+    if let Some(of) = ROOM.get() {
+        // The direct renderer keeps the title's streamed memory and the card's.
+        let Some([[used, budget], [card, most]]) = of().filter(|_| !crate::heaps::low_ram()) else { return 0.0 };
+        return left(used, budget, 0.60, 0.85).min(left(card, most, 0.80, 0.92));
+    }
+    let base = ELASTIC_BASE.load(Relaxed);
+    if base == 0 || ARENA.arena().1 == 0 || crate::heaps::low_ram() {
+        return 0.0;
+    }
+    let card = crate::cardmem::figures().map_or(1.0, |f| left(f.used, f.budget, 0.80, 0.92));
+    left(title_use().0, base, 0.60, 0.85).min(card)
 }
 
 pub(crate) fn total_refusals() -> u64 {
@@ -3428,6 +3518,12 @@ mod tests {
     /// Everything kept, at most 16 blocks a call, with the cap left as it is.
     fn sweep_all() {
         sweep_to(|_| 0);
+    }
+
+    /// One step of what [`super::reclaim_kept`] has its own thread do while
+    /// memory is short, done here.
+    fn reclaim_kept() {
+        sweep_kept(cached_caps());
     }
 
     #[test]

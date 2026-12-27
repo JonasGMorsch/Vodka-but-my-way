@@ -40,6 +40,45 @@
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
+/// One block of [`larp_marks_in_place`] at `$at` bytes past `rdx`: its mark in `rax`.
+#[cfg(target_arch = "x86_64")]
+macro_rules! mark_block {
+    ($at:literal) => {
+        concat!(
+            "vpxor xmm0, xmm5, [rdx + ", $at, "]\n",
+            "vpshufd xmm1, xmm5, 0x4e\n",
+            "vpxor xmm1, xmm1, [rdx + ", $at, " + 16]\n",
+            "vpshufd xmm2, xmm5, 0xb1\n",
+            "vpxor xmm2, xmm2, [rdx + ", $at, " + 32]\n",
+            "vpshufd xmm3, xmm5, 0x1b\n",
+            "vpxor xmm3, xmm3, [rdx + ", $at, " + 48]\n",
+            "vaesenc xmm0, xmm0, [rdx + ", $at, " + 64]\n",
+            "vaesenc xmm1, xmm1, [rdx + ", $at, " + 80]\n",
+            "vaesenc xmm2, xmm2, [rdx + ", $at, " + 96]\n",
+            "vaesenc xmm3, xmm3, [rdx + ", $at, " + 112]\n",
+            "vaesenc xmm0, xmm0, [rdx + ", $at, " + 128]\n",
+            "vaesenc xmm1, xmm1, [rdx + ", $at, " + 144]\n",
+            "vaesenc xmm2, xmm2, [rdx + ", $at, " + 160]\n",
+            "vaesenc xmm3, xmm3, [rdx + ", $at, " + 176]\n",
+            "vaesenc xmm0, xmm0, [rdx + ", $at, " + 192]\n",
+            "vaesenc xmm1, xmm1, [rdx + ", $at, " + 208]\n",
+            "vaesenc xmm2, xmm2, [rdx + ", $at, " + 224]\n",
+            "vaesenc xmm3, xmm3, [rdx + ", $at, " + 240]\n",
+            "vaesenc xmm0, xmm0, xmm5\n",
+            "vaesenc xmm1, xmm1, xmm5\n",
+            "vaesenc xmm2, xmm2, xmm5\n",
+            "vaesenc xmm3, xmm3, xmm5\n",
+            "vaesenc xmm0, xmm0, xmm1\n",
+            "vaesenc xmm2, xmm2, xmm3\n",
+            "vaesenc xmm0, xmm0, xmm2\n",
+            "vaesenc xmm0, xmm0, xmm5\n",
+            "vaesenc xmm0, xmm0, xmm5\n",
+            "vmovq rax, xmm0\n",
+            "or rax, 1\n",
+        )
+    };
+}
+
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     ".section .text,\"xr\"",
@@ -259,6 +298,99 @@ std::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".seh_endproc",
+    // The marks of whole blocks of 256 bytes ([`marks_known`]): four lanes
+    // of AES rounds with the block's own bytes as the round keys, folded.
+    // rcx: marks, rdx: bytes, r8: blocks (one at least). Volatile registers
+    // only; nothing wider than 128 bits, so no vzeroupper.
+    ".p2align 4",
+    ".globl larp_marks_in_place",
+    ".def larp_marks_in_place; .scl 2; .type 32; .endef",
+    ".seh_proc larp_marks_in_place",
+    "larp_marks_in_place:",
+    ".seh_endprologue",
+    "movabs rax, 0x8bb84b93962eacc9",
+    "vmovq xmm5, rax",
+    "movabs rax, 0x2d358dccaa6c78a5",
+    "vpinsrq xmm5, xmm5, rax, 1",
+    ".p2align 4",
+    ".globl larp_marks_in_place_at",
+    "larp_marks_in_place_at:",
+    // Four pages side by side (r9 not 0): the processor fetches ahead only
+    // within a page, so one page at a time waits for memory more than it reads.
+    "test r9, r9",
+    "jz 2f",
+    "mov r9, r8",
+    "shr r9, 6",
+    "jz 2f",
+    "and r8, 63",
+    "4:",
+    "mov r10d, 16",
+    "3:",
+    mark_block!(0),
+    "mov [rcx], rax",
+    mark_block!(4096),
+    "mov [rcx + 128], rax",
+    mark_block!(8192),
+    "mov [rcx + 256], rax",
+    mark_block!(12288),
+    "mov [rcx + 384], rax",
+    "add rcx, 8",
+    "add rdx, 256",
+    "dec r10d",
+    "jnz 3b",
+    "add rcx, 384",
+    "add rdx, 12288",
+    "dec r9",
+    "jnz 4b",
+    "test r8, r8",
+    "jz 5f",
+    "2:",
+    "vpxor xmm0, xmm5, [rdx]",
+    "vpshufd xmm1, xmm5, 0x4e",
+    "vpxor xmm1, xmm1, [rdx + 16]",
+    "vpshufd xmm2, xmm5, 0xb1",
+    "vpxor xmm2, xmm2, [rdx + 32]",
+    "vpshufd xmm3, xmm5, 0x1b",
+    "vpxor xmm3, xmm3, [rdx + 48]",
+    "vaesenc xmm0, xmm0, [rdx + 64]",
+    "vaesenc xmm1, xmm1, [rdx + 80]",
+    "vaesenc xmm2, xmm2, [rdx + 96]",
+    "vaesenc xmm3, xmm3, [rdx + 112]",
+    "vaesenc xmm0, xmm0, [rdx + 128]",
+    "vaesenc xmm1, xmm1, [rdx + 144]",
+    "vaesenc xmm2, xmm2, [rdx + 160]",
+    "vaesenc xmm3, xmm3, [rdx + 176]",
+    "vaesenc xmm0, xmm0, [rdx + 192]",
+    "vaesenc xmm1, xmm1, [rdx + 208]",
+    "vaesenc xmm2, xmm2, [rdx + 224]",
+    "vaesenc xmm3, xmm3, [rdx + 240]",
+    "vaesenc xmm0, xmm0, xmm5",
+    "vaesenc xmm1, xmm1, xmm5",
+    "vaesenc xmm2, xmm2, xmm5",
+    "vaesenc xmm3, xmm3, xmm5",
+    "vaesenc xmm0, xmm0, xmm1",
+    "vaesenc xmm2, xmm2, xmm3",
+    "vaesenc xmm0, xmm0, xmm2",
+    "vaesenc xmm0, xmm0, xmm5",
+    "vaesenc xmm0, xmm0, xmm5",
+    "vmovq rax, xmm0",
+    // Never 0, which callers keep for "not known".
+    "or rax, 1",
+    "mov [rcx], rax",
+    "add rcx, 8",
+    "add rdx, 256",
+    "dec r8",
+    "jnz 2b",
+    ".globl larp_marks_in_place_end",
+    "larp_marks_in_place_end:",
+    "5:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_marks_in_place_fault",
+    "larp_marks_in_place_fault:",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -278,6 +410,60 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_at: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    /// Writes the marks of `blocks` (one at least) blocks of 256 bytes at
+    /// `src`; 0 if done, 1 if a page faulted.
+    fn larp_marks_in_place(marks: *mut u64, src: *const u8, blocks: usize, pages: usize) -> u32;
+    static larp_marks_in_place_at: u8;
+    static larp_marks_in_place_end: u8;
+    static larp_marks_in_place_fault: u8;
+}
+
+/// The bytes one mark stands for.
+pub(crate) const MARKED: usize = 256;
+
+/// Whether this processor makes marks ([`marks_known`]).
+pub(crate) fn marks_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CAN.get_or_init(|| std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("avx"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// `LARP_MARKS_PAGES` (on; `=0`: one page after the other): marks are made of four pages side by
+/// side. 25 MB from memory with 12 other threads reading: 6.2 -> 4.3 ms.
+pub(crate) fn marks_by_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MARKS_PAGES").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// For each [`MARKED`] bytes from `src` on, 64 bits that tell those bytes
+/// from others: equal bytes have equal marks, and others the same one with a
+/// chance of one in 2^63 (no defence against bytes made to collide). Never
+/// 0. Says of a buffer what changed since its marks were taken without a
+/// copy of what it was. Read as [`copy_known`] reads: false if a page
+/// faulted, `marks` being written in part, or without the instructions.
+pub(crate) fn marks_known(src: *const u8, marks: &mut [u64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if marks.is_empty() {
+            return true;
+        }
+        if !marks_supported() {
+            return false;
+        }
+        install();
+        // SAFETY: room for as many marks as blocks; a fault reading the
+        // source goes to the failure return.
+        unsafe { larp_marks_in_place(marks.as_mut_ptr(), src, marks.len(), usize::from(marks_by_pages())) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, marks);
+        false
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -337,6 +523,11 @@ fn install() {
             }
             if rip >= avx2_at && rip < avx2_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let marks = std::ptr::addr_of!(larp_marks_in_place_at) as usize..std::ptr::addr_of!(larp_marks_in_place_end) as usize;
+            if marks.contains(&rip) {
+                context.Rip = std::ptr::addr_of!(larp_marks_in_place_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -627,6 +818,104 @@ mod tests {
         assert_eq!(sse2_cutoff(Some("0"), true), 64);
         assert_eq!(sse2_cutoff(Some("513"), true), 513);
         assert_eq!(sse2_cutoff(Some("64"), false), usize::MAX);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    /// Four pages side by side give the marks of one after the other, write
+    /// nothing past them, and come back from a page that is not there.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn marks_of_four_pages_at_once_are_the_same_marks() {
+        use windows_sys::Win32::System::Memory::*;
+        if !super::marks_supported() {
+            return;
+        }
+        super::install();
+        const PAGE: usize = 4096;
+        const PAGES: usize = 20;
+        // SAFETY: memory of this test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..PAGES * PAGE / 8 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // SAFETY: inside the memory made above.
+            unsafe { base.cast::<u64>().add(i).write(x) };
+        }
+        let make = |from: usize, blocks: usize, pages: usize| {
+            let mut out = vec![0u64; blocks + 1];
+            // SAFETY: room for the marks; a fault goes to the failure return.
+            let failed = unsafe { super::larp_marks_in_place(out.as_mut_ptr(), base.add(from), blocks, pages) };
+            assert_eq!(out.pop(), Some(0), "written past the end");
+            (failed, out)
+        };
+        for blocks in (1..200).chain([255, 256, 257, 300]) {
+            for from in [0, 8, 64, 2048 + 16] {
+                let one = make(from, blocks, 0);
+                assert_eq!(one.0, 0);
+                assert_eq!(one, make(from, blocks, 1), "{blocks} blocks from {from}");
+            }
+        }
+        for missing in [0, 2, 3, 4, 7, 9] {
+            let mut old = 0;
+            // SAFETY: a page of the memory made above.
+            assert_ne!(unsafe { VirtualProtect(base.add(missing * PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old) }, 0);
+            assert_eq!(make(0, 160, 1).0, 1, "page {missing} is not there");
+            // SAFETY: as above.
+            assert_ne!(unsafe { VirtualProtect(base.add(missing * PAGE).cast(), PAGE, PAGE_READWRITE, &mut old) }, 0);
+        }
+        assert_eq!(make(0, 160, 1), make(0, 160, 0));
+        // SAFETY: made above, nothing points into it any more.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn marks_tell_blocks_apart_and_come_back_from_a_missing_page() {
+        if !marks_supported() {
+            return;
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let bytes: Vec<u8> = (0..MARKED * 4 + 8)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let one = |bytes: &[u8]| {
+            let mut m = [0u64];
+            assert!(marks_known(bytes.as_ptr(), &mut m));
+            m[0]
+        };
+        // Several at once, at an odd address, are those of one at a time.
+        let mut four = [0u64; 4];
+        assert!(marks_known(bytes[3..].as_ptr(), &mut four));
+        for (i, &mark) in four.iter().enumerate() {
+            assert_eq!(mark, one(&bytes[3 + i * MARKED..]));
+            assert_ne!(mark, 0);
+        }
+        // Every bit counts, and so does where a part lies.
+        let block = &bytes[..MARKED];
+        let mut seen = std::collections::HashSet::from([one(block)]);
+        for bit in 0..MARKED * 8 {
+            let mut other = block.to_vec();
+            other[bit / 8] ^= 1 << (bit % 8);
+            assert!(seen.insert(one(&other)), "bit {bit}");
+        }
+        for a in 0..16 {
+            for b in a + 1..16 {
+                let mut other = block.to_vec();
+                for k in 0..16 {
+                    other.swap(a * 16 + k, b * 16 + k);
+                }
+                assert!(seen.insert(one(&other)), "parts {a} and {b}");
+            }
+        }
+        // A page that is not there: false, no crash.
+        assert!(!marks_known(0x10 as *const u8, &mut four));
     }
 
     #[cfg(target_arch = "x86_64")]

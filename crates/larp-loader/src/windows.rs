@@ -86,6 +86,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     }
     // SAFETY: just mapped, and no title code has run.
     unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+    if !loaded.info.is_dll() && let Some(what) = crate::large_code::wanted() {
+        // After the two steps above, which protect all of the code in one call.
+        // SAFETY: no title code has run, and nothing else knows the image yet.
+        unsafe { crate::large_code::move_image(loaded.base(), &loaded.info, what) }?;
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -321,6 +326,14 @@ impl LoadedImage {
                 rva >= section.rva && section_end.is_some_and(|section_end| end <= section_end)
             })
             .map(|section| section.characteristics & SCN_MEM_EXECUTE != 0)
+    }
+
+    /// Whether the `len` bytes at the address `at` lie in one of the image's
+    /// code sections.
+    pub(crate) fn holds_code(&self, at: usize, len: u32) -> bool {
+        at.checked_sub(self.base())
+            .and_then(|rva| u32::try_from(rva).ok())
+            .is_some_and(|rva| self.in_code(rva, len) == Some(true))
     }
 
     fn pointer_slot(&self, rva: u32) -> Result<*mut usize, SlotError> {

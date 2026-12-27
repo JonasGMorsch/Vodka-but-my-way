@@ -10,7 +10,7 @@
 //! ([`views`], [`note_entries`]). Subsequent uploads to any of them are read
 //! at recording in `crate::list`.
 
-use std::sync::Mutex;
+use larp_core::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use crate::descriptor::View;

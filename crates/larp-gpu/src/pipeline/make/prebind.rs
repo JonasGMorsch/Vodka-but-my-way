@@ -2,7 +2,7 @@
 //! private direct list. Nothing here is submitted or shared with gameplay.
 
 use std::sync::atomic::Ordering;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use larp_core::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};

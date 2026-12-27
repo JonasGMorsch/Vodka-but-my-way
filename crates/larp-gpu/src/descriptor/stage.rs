@@ -133,7 +133,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use larp_core::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -745,9 +745,8 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            super::host::null_for_batch(framed.iter().map(|f| (&f.view, target(heap, f.slot))));
             for f in &framed {
-                // Per-frame views describe placed memory inline. Their title object is never needed.
-                super::host::null_for(&f.view, target(heap, f.slot));
                 super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
                 heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
@@ -1251,7 +1250,21 @@ impl Hasher for KeyHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        // Byte-view records and texture descriptions reach us as byte
+        // slices. Mix a word at a time, even when the slice is unaligned.
+        let (words, mut tail) = bytes.as_chunks::<8>();
+        if !words.is_empty() {
+            self.write_usize(bytes.len());
+            for &word in words {
+                self.write_u64(u64::from_ne_bytes(word));
+            }
+            // An odd number of u32s leaves one more word to mix.
+            if let Some((word, rest)) = tail.split_first_chunk::<4>() {
+                self.write_u32(u32::from_ne_bytes(*word));
+                tail = rest;
+            }
+        }
+        for &b in tail {
             self.write_u64(u64::from(b));
         }
     }
@@ -1532,6 +1545,26 @@ pub(crate) fn prefetch_entry(r: &Record) {
         // SAFETY: made() bounds-checks both indices and acquires a published,
         // permanently owned page. The hint addresses the 64-byte Entry itself.
         unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+    }
+}
+
+/// What a first use in a list looks at of the kept view itself: what it is
+/// of, its copy, its texture. For a record whose entry was asked for some
+/// records ago ([`prefetch_entry`]), so that its pointer is here by now.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_view(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    let Some(kept) = entry.map(|e| e.view.load(Relaxed)).filter(|p| !p.is_null()) else { return };
+    for field in [std::mem::offset_of!(Kept, view), std::mem::offset_of!(Kept, resolved), std::mem::offset_of!(Kept, texture)] {
+        // SAFETY: hints alone. The view may be let go by now: nothing of it
+        // is read, and a hint to memory given back does not fault.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(kept.cast::<i8>().wrapping_add(field)) };
     }
 }
 
@@ -1958,13 +1991,21 @@ fn carried_entry(r: &Record) -> Option<(u32, u32)> {
 
 /// The place a record carries for bytes of the fed heap in place of a
 /// slot: the words before it are their length and their address.
-const BYTES: u32 = 0xFFFF_FD00;
+pub(crate) const BYTES: u32 = 0xFFFF_FD00;
 
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
 fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     let (lo, hi) = (at as u32, (at >> 32) as u32);
     [len, lo, hi, BYTES, carried_check(r, len, lo, hi, BYTES)]
+}
+
+/// The eight words of a record of view `[i, generation]` that carries the
+/// `len` bytes at `at`.
+#[cfg(any(test, feature = "replay"))]
+pub(crate) fn bytes_record([i, generation]: [u32; 2], at: u64, len: u32) -> [u32; 8] {
+    let [a, b, c, d, e] = bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
+    [crate::descriptor::VIEW_TAG, i, generation, a, b, c, d, e]
 }
 
 /// The bytes of the fed heap record `r` carries, their address and length,
@@ -2571,7 +2612,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     }
     // Its resource released while it was made (`forgot` found its key
     // not yet there): forgotten here.
-    if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
+    if !super::view_slot_alive(i, generation) && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
         moved_now();
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
@@ -2982,6 +3023,19 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
             &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
         )
     })
+}
+
+/// As [`carry`] for a view of a buffer at `address`, `width` bytes long, that
+/// reads `(from, bytes)` of it as bytes (`super::host::bytes_read`), with the
+/// record words `words` of a placed view: the words that name them in the fed
+/// heap; `None` where they are not in it, or in a piece.
+pub(crate) fn carry_fed(address: u64, width: u64, read: (u64, u64), [i, generation]: [u32; 2]) -> Option<[u32; 5]> {
+    if crate::pieces::holds(address, 1) {
+        return None;
+    }
+    let (at, len) = super::host::fed_read(address, width, read)?;
+    ways::add(Way::Bytes);
+    Some(bytes_words(&Record { i, generation, carried: [0; 5] }, at, len))
 }
 
 /// A thread's own: the staging slots it took and has not used, its set of
@@ -3465,7 +3519,7 @@ pub(crate) enum Way {
 /// `crate::tablefill` counts.
 pub(crate) mod ways {
     use std::cell::Cell;
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::Way;
@@ -4359,6 +4413,58 @@ pub(super) mod tests {
         sweep_mines(&registry, idle, |slots| free.append(slots));
         assert_eq!(free, [5]);
         assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn key_hasher_mixes_each_word_and_trailing_byte() {
+        let hash = |bytes: &[u8]| {
+            let mut h = KeyHasher::default();
+            h.write_usize(0x1234);
+            h.write(bytes);
+            h.finish()
+        };
+        let mut data: [u8; 65] = std::array::from_fn(|i| i as u8);
+        let mut expected = KeyHasher::default();
+        expected.write_usize(0x1234);
+        expected.write_usize(12);
+        expected.write_u64(u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8]));
+        expected.write_u32(u32::from_ne_bytes([9, 10, 11, 12]));
+        assert_eq!(hash(&data[1..13]), expected.finish());
+
+        for len in 0..=64 {
+            let bytes = &mut data[1..1 + len];
+            let original = hash(bytes);
+            for i in 0..len {
+                bytes[i] ^= 0x80;
+                assert_ne!(hash(bytes), original, "length {len}, byte {i}");
+                bytes[i] ^= 0x80;
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_keys_survive_growth_and_borrowed_lookups() {
+        let mut views = crate::host::FastMap::default();
+        let mut descriptions = crate::host::FastMap::default();
+        for i in 0..128u32 {
+            views.insert((7usize, [1, 2, 3, u64::from(i)], 1u8), i);
+            let mut words = [0u32; 14];
+            words[13] = i;
+            descriptions.insert(words, i);
+        }
+        for i in 0..128u32 {
+            let record = [1, 2, 3, u64::from(i)];
+            assert_eq!(views.get(&(7, record, 1)), Some(&i));
+            assert_eq!(views.get(&(7, record, 0)), None);
+            assert_eq!(views.get(&(8, record, 1)), None);
+
+            let mut words = [0u32; 14];
+            words[13] = i;
+            assert_eq!(descriptions.get(words.as_slice()), Some(&i));
+            assert_eq!(descriptions.get(&words[..13]), None);
+            words[0] = 1;
+            assert_eq!(descriptions.get(words.as_slice()), None);
+        }
     }
 
     #[test]

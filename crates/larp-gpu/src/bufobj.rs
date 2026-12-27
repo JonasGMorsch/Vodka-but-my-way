@@ -56,7 +56,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use larp_core::sync::{Arc, RwLock};
 
 /// Every creation seen in the two heaps and the misses named by them.
 #[cfg(feature = "diagnostics")]
@@ -177,7 +177,7 @@ pub(crate) struct Object {
     /// The check's hash of its title bytes and the events it was taken at;
     /// `None` inside when its bytes could not be read.
     #[cfg(feature = "diagnostics")]
-    check: std::sync::Mutex<Option<(u64, Option<u64>)>>,
+    check: larp_core::sync::Mutex<Option<(u64, Option<u64>)>>,
 }
 
 impl Object {
@@ -209,7 +209,7 @@ impl Object {
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
             #[cfg(feature = "diagnostics")]
-            check: std::sync::Mutex::new(None),
+            check: larp_core::sync::Mutex::new(None),
         })
     }
 
@@ -235,7 +235,7 @@ impl Object {
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
         #[cfg(feature = "diagnostics")]
         {
-            static SAID: std::sync::Mutex<Vec<(u8, [u64; crate::writers::DEPTH])>> = std::sync::Mutex::new(Vec::new());
+            static SAID: larp_core::sync::Mutex<Vec<(u8, [u64; crate::writers::DEPTH])>> = larp_core::sync::Mutex::new(Vec::new());
             let first = {
                 let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
                 let key = (why as u8, self.chain);
@@ -696,8 +696,8 @@ const MISS_WORDS: [&str; MISSES] = ["begun inside a registered buffer and ending
 
 /// The misses since the start by who asked and what the address was.
 #[cfg(feature = "diagnostics")]
-static MISSED: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, [u64; MISSES])>> =
-    std::sync::Mutex::new(Vec::new());
+static MISSED: larp_core::sync::Mutex<Vec<(&'static std::panic::Location<'static>, [u64; MISSES])>> =
+    larp_core::sync::Mutex::new(Vec::new());
 
 /// Whether `[address, address + len)` is an ask the miss count takes: the
 /// address in one of the two heaps.
@@ -747,8 +747,8 @@ pub(crate) fn missed(address: usize, len: usize, who: &'static std::panic::Locat
 /// used it recorded while a write lock on it was open, of them submitted
 /// with it still open, its creation chain).
 #[cfg(feature = "diagnostics")]
-static OPEN_USES: std::sync::Mutex<BTreeMap<usize, (usize, u16, u64, u64, [u64; crate::writers::DEPTH])>> =
-    std::sync::Mutex::new(BTreeMap::new());
+static OPEN_USES: larp_core::sync::Mutex<BTreeMap<usize, (usize, u16, u64, u64, [u64; crate::writers::DEPTH])>> =
+    larp_core::sync::Mutex::new(BTreeMap::new());
 
 /// A list used `object` while a write lock on it was open (once per list
 /// and object: `crate::host::HostList::note_open_use`).
@@ -793,7 +793,7 @@ pub(crate) fn submitting(objects: Vec<Arc<Object>>) {
 #[cfg(feature = "diagnostics")]
 pub(crate) mod check {
     use std::sync::atomic::Ordering::Relaxed;
-    use std::sync::{Arc, Mutex};
+    use larp_core::sync::{Arc, Mutex};
 
     use super::{CHANGED, CHECK_BYTES, CHECKS, Object, UNREADABLE, add, objects};
 
@@ -938,7 +938,7 @@ pub(crate) mod check {
 /// The frame lines (diagnostics; `crate::wcheap::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     static LAST: Mutex<[u64; N]> = Mutex::new([0; N]);
     let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
     let d: [u64; N] = {

@@ -5,7 +5,7 @@
 //! A reflected edge supplies texture where the warp would repeat a single
 //! scanline. It cannot recover the scene beyond the camera's field of view.
 
-use std::sync::{Arc, Mutex};
+use larp_core::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;

@@ -413,6 +413,11 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Whether all of `texture` is in the common layout behind the lists submitted.
+pub(crate) fn rests_in_common(texture: &crate::resource::HostTexture) -> bool {
+    texture.layouts().iter().all(|(_, layout)| *layout == LAYOUT_COMMON)
+}
+
 /// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
 /// Keep the experiment outside the pipeline manifest's LARP_/VKD3D_ inputs.
 pub(crate) fn scoped_barriers() -> bool {
@@ -742,6 +747,9 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
+/// The number of distinct copies to scan before indexing a wide title call.
+const TEXTURE_COPY_LINEAR_LIMIT: usize = 64;
+
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
@@ -763,6 +771,9 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// Only populated for a wide call. The keys are identities of Arcs in
+    /// copies, which owns them and determines their first-occurrence order.
+    copy_indices: crate::host::FastMap<usize, usize>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
@@ -799,7 +810,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.textures.clear();
-    read.copies.clear();
+    read.clear_copies();
     read.says.clear();
     read.twins.clear();
     read.twin_waits.clear();
@@ -1152,6 +1163,45 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    #[inline]
+    fn copy_index(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> usize {
+        let next = self.copies.len();
+        if next >= TEXTURE_COPY_LINEAR_LIMIT {
+            return self.indexed_copy(copy, next);
+        }
+        if let Some(at) = self.copies.iter().position(|held| std::sync::Arc::ptr_eq(held, copy)) {
+            return at;
+        }
+        self.copies.push(copy.clone());
+        next
+    }
+
+    #[inline(never)]
+    fn indexed_copy(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>, next: usize) -> usize {
+        use std::{collections::hash_map::Entry, sync::Arc};
+        if self.copy_indices.is_empty() {
+            self.copy_indices.extend(
+                self.copies.iter().enumerate().map(|(at, held)| (Arc::as_ptr(held) as usize, at)),
+            );
+        }
+        match self.copy_indices.entry(Arc::as_ptr(copy) as usize) {
+            Entry::Occupied(at) => *at.get(),
+            Entry::Vacant(at) => {
+                at.insert(next);
+                self.copies.push(copy.clone());
+                next
+            }
+        }
+    }
+
+    fn clear_copies(&mut self) {
+        use crate::host::Reuse;
+        if !self.copy_indices.is_empty() {
+            self.copy_indices.reuse();
+        }
+        self.copies.clear();
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1170,14 +1220,9 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let resource = copy.texture.as_raw();
-        // Indices are only handles into this call's keep-alive list. Reuse
-        // the last one for mip runs. Searching all prior textures makes a
-        // group of distinct resources quadratic, and host_side already gave
-        // us an owned reference for every entry.
-        if !self.copies.last().is_some_and(|last| std::sync::Arc::ptr_eq(last, &copy)) {
-            self.copies.push(copy);
-        }
-        let at = self.copies.len() - 1;
+        // Indices are handles into this call's keep-alive list. Reuse a
+        // prior entry for mip runs and wide calls with repeated textures.
+        let at = self.copy_index(&copy);
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
@@ -1660,6 +1705,15 @@ impl Capture {
 
 type SnapshotBarriers = smallvec::SmallVec<[Buffer; 8]>;
 
+/// A fed frame-heap constant snapshot reads a CPU-written range: its shadow
+/// buffer is written by the copy queue and the submission waits for that
+/// fence before the graphics/compute queue starts, so no write to the source
+/// is in flight on this queue (`FedCbvCopy::FrameSnapshot` only). Reading it
+/// needs no access transition: a buffer starts in COMMON after each
+/// ExecuteCommandLists and both shader reads and the copy read are reads.
+/// The earlier source transition waited for prior COPY/CLEAR work on the
+/// shared fed-heap shadow buffer and cost ~0.85 ms/frame on fast-drive.
+/// Only the private slabs need a barrier from COPY_DEST to shader reads.
 fn snapshot_barriers(
     by: Capture,
     compute: bool,
@@ -1708,6 +1762,58 @@ pub(crate) fn fed_snapshots<'a>(
     }
     copy();
     record_buffers_on(list, &after);
+}
+
+/// Before the fed-snapshot gather dispatches: slabs the dispatches write move
+/// from COPY_DEST (the zeroing/copy work before them) to UNORDERED_ACCESS;
+/// slabs only copied into move straight to shader reads.
+pub(crate) fn fed_snapshot_compute_before(
+    list: &ID3D12GraphicsCommandList7,
+    compute: bool,
+    dispatched: &[&ID3D12Resource],
+    copied_only: &[&ID3D12Resource],
+) {
+    use windows::core::Interface;
+    let mut barriers: smallvec::SmallVec<[Buffer; 8]> = smallvec::SmallVec::new();
+    for resource in dispatched {
+        barriers.push(Buffer {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        });
+    }
+    for resource in copied_only {
+        barriers.push(card_destination(compute, resource.as_raw()));
+    }
+    if !barriers.is_empty() {
+        record_buffers_on(list, &barriers);
+    }
+}
+
+/// After the gather dispatches: slabs written by them move from
+/// UNORDERED_ACCESS to shader reads.
+pub(crate) fn fed_snapshot_compute_after(
+    list: &ID3D12GraphicsCommandList7,
+    compute: bool,
+    dispatched: &[&ID3D12Resource],
+) {
+    use windows::core::Interface;
+    let read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let barriers: smallvec::SmallVec<[Buffer; 8]> = dispatched
+        .iter()
+        .map(|resource| Buffer {
+            sync: [SYNC_COMPUTE_SHADING, read_sync],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        })
+        .collect();
+    if !barriers.is_empty() {
+        record_buffers_on(list, &barriers);
+    }
 }
 
 /// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
@@ -2101,6 +2207,49 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     });
 }
 
+/// With `LARP_CARD_TIMES`: the barrier calls recorded, by what they wait for
+/// and what they hold back.
+pub(crate) mod tally {
+    use super::{Global, Texture};
+
+    type Key = ([u32; 2], [u32; 2], bool);
+    static CALLS: larp_core::sync::Mutex<Option<std::collections::HashMap<Key, (u64, u64)>>> = larp_core::sync::Mutex::new(None);
+
+    pub(super) fn add(globals: &[Global], textures: &[Texture]) {
+        let (mut sync, mut access) = ([0; 2], [0; 2]);
+        let each = globals.iter().map(|g| (g.sync, g.access)).chain(textures.iter().map(|t| (t.sync, t.access)));
+        for (s, a) in each {
+            for i in 0..2 {
+                sync[i] |= s[i];
+                access[i] |= a[i];
+            }
+        }
+        let key = (sync, access, !globals.is_empty());
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let sum = calls.get_or_insert_with(Default::default).entry(key).or_default();
+        sum.0 += 1;
+        sum.1 += textures.len() as u64;
+    }
+
+    pub(crate) fn report(frames: f64) {
+        let Some(calls) = CALLS.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let mut calls: Vec<_> = calls.into_iter().collect();
+        calls.sort_by_key(|(_, n)| std::cmp::Reverse(n.0));
+        let total: u64 = calls.iter().map(|(_, n)| n.0).sum();
+        let text: Vec<String> = calls
+            .iter()
+            .take(30)
+            .map(|((s, a, global), (n, textures))| {
+                format!(
+                    "{:.1} sync {:#x}>{:#x} access {:#x}>{:#x}{} ({:.1} textures)",
+                    *n as f64 / frames, s[0], s[1], a[0], a[1], if *global { " global" } else { "" }, *textures as f64 / frames
+                )
+            })
+            .collect();
+        tracing::info!("barrier calls recorded, per frame: {:.1} in {} kinds; the most: {}", total as f64 / frames, calls.len(), text.join("; "));
+    }
+}
+
 /// D3D12 Enhanced Barriers, "Barrier Ordering": group indices are part of
 /// queue order. Keep a texture prefix *before* a subsequent global, even
 /// when both calls can share one Barrier. Compact each texture run alone.
@@ -2132,6 +2281,9 @@ fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit:
     if !after.is_empty() {
         groups[count] = texture_group(&after);
         count += 1;
+    }
+    if crate::cardzones::times() {
+        tally::add(globals, textures);
     }
     // Global and Texture have the native layouts. Both runs live through emit.
     emit(&groups[..count]);
@@ -2341,6 +2493,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
             list.stated(&read.copies[at], sub, layout, written);
+            // Draws may write it from here without naming it once more.
+            if written && layout != LAYOUT_UNORDERED_ACCESS {
+                list.stencil_changed();
+            }
         });
         if invalidates_twin {
             list.invalidate_twin_contents();
@@ -2387,7 +2543,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
-        read.copies.clear();
+        read.clear_copies();
         read.twins.clear();
         read.twin_waits.clear();
         read.orders_indirect
@@ -2740,7 +2896,7 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::Global;

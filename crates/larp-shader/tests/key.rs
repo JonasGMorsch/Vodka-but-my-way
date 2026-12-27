@@ -419,7 +419,7 @@ fn signature_separates_real_differences() {
     );
     macro_rules! bump {($($field:ident),*)=>{$({let mut t=s.clone();t.$field^=1;different(t);})*}}
     bump!(max_wave, float_bits, view_heap, view_title, loop_limit, shader_opt);
-    for field in 0..7 {
+    for field in 0..8 {
         let mut t = s.clone();
         match field {
             0 => t.facts.wine = true,
@@ -427,7 +427,9 @@ fn signature_separates_real_differences() {
             2 => t.facts.loop_exit = true,
             3 => t.facts.uniform_first_lane = true,
             4 => t.facts.promoted_cbv_shift = true,
-            5 => t.facts.rdna3 = !t.facts.rdna3,
+            5 => t.facts.loop_tails = true,
+            6 => t.facts.rdna2_tuning = true,
+            7 => t.facts.rdna3 = !t.facts.rdna3,
             _ => t.facts.kill_exclusions = &[2, 1, 2],
         }
         different(t);
@@ -619,6 +621,13 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/by_hash.rs", "rounded_point_samples_on", "ON", EnvCache("LARP_ROUNDED_POINT_SAMPLES")),
     ("emit/by_hash.rs", "submerged_volume_columns_on", "ON", EnvCache("LARP_SUBMERGED_VOLUME_COLUMNS")),
     ("emit/by_hash.rs", "sun_tile_pack", "ON", EnvCache("LARP_SUN_TILE_PACK")),
+    ("emit/by_hash.rs", "dead_old_of", "SET", EnvCache("LARP_DEAD_OLD")),
+    ("emit/by_hash.rs", "narrow_of", "SET", EnvCache("LARP_NARROW")),
+    ("emit/lower.rs", "wave_or_loop", "SET", EnvCache("LARP_WAVE_OR_LOOP")),
+    ("emit/lower.rs", "remake_far", "SET", EnvCache("LARP_REMAKE_FAR")),
+    ("emit/lower.rs", "one_row", "SET", EnvCache("LARP_ONE_ROW")),
+    ("emit/lower.rs", "finite_mirror", "ON", EnvCache("LARP_FINITE_MIRROR")),
+    ("emit/bitcode/opt.rs", "cse_local_mode", "MODE", EnvCache("LARP_CSE_LOCAL")),
     (
         "emit/by_hash.rs",
         "water_taps_enabled",
@@ -771,6 +780,8 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/mod.rs", "shader_opt", "PASSES", EnvCache("LARP_SHADER_OPT")),
     ("emit/mod.rs", "kills_go_on_read", "ASKED", EnvCache("LARP_KILLS_GO_ON")),
     ("emit/mod.rs", "tls", "FELL_BACK", ThreadScope),
+    // (the pack maker alone sets it)
+    ("emit/mod.rs", "tls", "EXACT_PRODUCTS", ThreadScope),
     ("emit/mod.rs", "tls", "PLACEMENT_SKIP", Diagnostics),
     ("emit/mod.rs", "tls", "PLACEMENT_AUDIT", Diagnostics),
     ("emit/mod.rs", "kept_text", "KEPT", Memo),
@@ -783,7 +794,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/postfx.rs", "tls", "STRIPS", ThreadScope),
     (
         "emit/shader/nonuniform.rs",
-        "for_index",
+        "policy",
         "POLICY",
         EnvCache("LARP_HEAP_NONUNIFORM"),
     ),

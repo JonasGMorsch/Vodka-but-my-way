@@ -64,6 +64,8 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod one_row;
+mod remade;
 mod values;
 use amd_branches::AmdBranches;
 
@@ -1840,6 +1842,26 @@ impl Module {
             && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1))
     }
 
+    /// `LARP_CSE_LOCAL` (test switch, 12/18): kinds of pure values kept block-local in every
+    /// profile: `handles` (binding handles and their annotations), `bools` (and/or/xor of
+    /// lane bits), `both`. Unset: none.
+    fn cse_local_extra(&self, i: u32) -> bool {
+        let mode = cse_local_mode();
+        if mode == 0 {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Call(f, _) if mode & 1 != 0 => {
+                let name = self.funcs[*f as usize].name.as_str();
+                name == "dx.op.createHandleFromBinding" || name == "dx.op.annotateHandle"
+            }
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, _, _) if mode & 2 != 0 => {
+                matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Int(1))
+            }
+            _ => false,
+        }
+    }
+
     fn is_pressure_local_op(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Call(f, args) => {
@@ -2323,6 +2345,9 @@ impl Module {
             self.place_shared && self.place_shared_values(passes, cfg, least_merged, least_share);
         self.finish_control_flow(passes, branches);
         if passes & DEAD != 0 {
+            if self.one_row && passes & REUSE != 0 && self.one_row() != 0 {
+                self.drop_dead();
+            }
             if passes & REUSE != 0
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
@@ -2341,6 +2366,9 @@ impl Module {
                 if remat || schedule {
                     self.relieve_pressure(remat, schedule);
                 }
+            }
+            if self.remake_far && passes & REUSE != 0 && self.remake_far(remade::GAP, remade::PRESSURE) != 0 {
+                self.drop_dead();
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
@@ -7398,7 +7426,7 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    let keep_local = match cfg.cse {
+                    let keep_local = self.cse_local_extra(i) || match cfg.cse {
                         CseScope::AllCrossBlock => false,
                         CseScope::LocalLaneMasks => self.is_lane_mask(i),
                         CseScope::NoFixedCrossBlock => {
@@ -10885,18 +10913,23 @@ impl Module {
             }
         }
         let mut fmad_decl: Option<(u32, V)> = None;
+        let f32t = self.float();
+        let neg_zero = self.f32((-0.0f32).to_bits());
         let num_blocks = self.blocks.len();
         for b in 0..num_blocks {
             if !reached[b] {
                 continue;
             }
-            for pos in 0..self.blocks[b].body.len() {
-                let i = self.blocks[b].body[pos];
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(body.len());
+            for i in body {
                 if strict_fp[i as usize]
                     || !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
                 {
+                    new_body.push(i);
                     continue;
                 }
+                let mut pre_inst: Option<u32> = None;
                 let fmad_operands = match self.insts[i as usize].op {
                     Op::Bin(Bin::Add, a, b_op) => {
                         let single_mul = |v: V| -> Option<(V, V)> {
@@ -10934,17 +10967,31 @@ impl Module {
                                 _ => None,
                             }
                         };
-                        if let Some((x, y)) = single_mul(a)
-                            && let Some(kb) = self.f32_value(b_op).filter(|v| v.is_finite())
-                        {
-                            Some((x, y, self.f32((-kb).to_bits())))
+                        if let Some((x, y)) = single_mul(a) {
+                            if let Some(kb) = self.f32_value(b_op).filter(|v| v.is_finite()) {
+                                Some((x, y, self.f32((-kb).to_bits())))
+                            } else {
+                                let neg_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: f32t,
+                                    op: Op::Bin(Bin::Sub, neg_zero, b_op),
+                                });
+                                pre_inst = Some(neg_id);
+                                Some((x, y, V::Inst(neg_id)))
+                            }
                         } else if let Some((x, y)) = single_mul(b_op) {
                             if let Some(kx) = self.f32_value(x).filter(|v| v.is_finite()) {
                                 Some((self.f32((-kx).to_bits()), y, a))
                             } else if let Some(ky) = self.f32_value(y).filter(|v| v.is_finite()) {
                                 Some((x, self.f32((-ky).to_bits()), a))
                             } else {
-                                None
+                                let neg_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: f32t,
+                                    op: Op::Bin(Bin::Sub, neg_zero, x),
+                                });
+                                pre_inst = Some(neg_id);
+                                Some((V::Inst(neg_id), y, a))
                             }
                         } else {
                             None
@@ -10954,7 +11001,6 @@ impl Module {
                 };
                 if let Some((x, y, z)) = fmad_operands {
                     let (fmad_fn, k46) = *fmad_decl.get_or_insert_with(|| {
-                        let f32t = self.float();
                         let i32t = self.int(32);
                         let sig = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
                         let V::Func(f) =
@@ -10964,9 +11010,14 @@ impl Module {
                         };
                         (f, self.i32(46))
                     });
+                    if let Some(neg_id) = pre_inst {
+                        new_body.push(neg_id);
+                    }
                     self.insts[i as usize].op = Op::Call(fmad_fn, vec![k46, x, y, z]);
                 }
+                new_body.push(i);
             }
+            self.blocks[b].body = new_body;
         }
     }
 
@@ -11800,6 +11851,7 @@ impl Module {
                 repl[id] = Some(arg);
                 any_repl = true;
             } else if short == "createHandleFromHeap"
+                && !self.keep_non_uniform
                 && !keep_nu[id]
                 && let Some(&idx) = args.get(1)
                 && let Some(&nu) = args.get(3)
@@ -16999,7 +17051,7 @@ mod pr3145_tests {
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
     /// ended). Reads a value before its definition ran: a panic.
-    fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+    pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
         let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
         let mut memory = [0u64; 16];
         let mut trace = Vec::new();
@@ -17428,7 +17480,7 @@ mod pr3145_tests {
         }
     }
 
-    fn random_program(seed: u64) -> Module {
+    pub(super) fn random_program(seed: u64) -> Module {
         let mut k = kit();
         let i32t = k.m.int(32);
         let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
@@ -18438,6 +18490,21 @@ mod pr3145_tests {
 
     #[test]
     fn wave_uniform_tracks_srv_loads_and_uniform_phis_and_rejects_divergent_phis() {
+        let (uniform, divergent) = heap_marks_after_cleanup(false);
+        assert_eq!(uniform, Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
+        assert_eq!(divergent, Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+    }
+
+    /// `set_keep_non_uniform` (the decal and RDNA 2 lighting programs): the clean-up keeps
+    /// the mark even on an index it proves the same in every lane.
+    #[test]
+    fn kept_non_uniform_marks_survive_a_uniform_index() {
+        assert_eq!(heap_marks_after_cleanup(true), (Some(true), Some(true)));
+    }
+
+    /// The `nonUniformIndex` marks the clean-up leaves on a heap handle whose index is
+    /// wave-uniform and on one whose index joins a divergent branch.
+    fn heap_marks_after_cleanup(keep: bool) -> (Option<bool>, Option<bool>) {
         let Kit {
             mut m,
             b: entry,
@@ -18509,6 +18576,7 @@ mod pr3145_tests {
         let _w = m.call(d_join, writes, vec![use_u0, use_d0]);
         m.terminate(d_join, Term::Ret);
 
+        m.set_keep_non_uniform(keep);
         m.optimise(ALL);
 
         let heap_nu_flag = |b_idx: usize| -> Option<bool> {
@@ -18523,8 +18591,7 @@ mod pr3145_tests {
                 None
             })
         };
-        assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
-        assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+        (heap_nu_flag(u_join), heap_nu_flag(d_join))
     }
 
     #[test]
@@ -19264,6 +19331,59 @@ mod pr3145_tests {
                 && s.m.int_value(args[0]) == Some(46)
         ));
         let _ = i32t;
+    }
+
+    #[test]
+    fn fsub_variable_fmul_contracts_both_operands_to_fmad() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let i8t = s.m.int(8);
+        let void = s.t.void;
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let c0 = s.m.int_const(i8t, 0);
+        let c1 = s.m.int_const(i8t, 1);
+        let c2 = s.m.int_const(i8t, 2);
+        let x = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c0, k0]);
+        let y = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c1, k0]);
+        let z = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c2, k0]);
+
+        // Strict SV_Position (sigId 0): must stay unfused Bin::Sub.
+        let strict_mul = s.m.bin(b, Bin::Mul, x, y);
+        let strict_sub = s.m.bin(b, Bin::Sub, strict_mul, z);
+
+        // Non-strict lhs fmul: fsub(fmul(x, y), z) -> FMad(x, y, -z).
+        let lhs_mul = s.m.bin(b, Bin::Mul, x, y);
+        let lhs_sub = s.m.bin(b, Bin::Sub, lhs_mul, z);
+
+        // Non-strict rhs fmul: fsub(z, fmul(x, y)) -> FMad(-x, y, z).
+        let rhs_mul = s.m.bin(b, Bin::Mul, x, y);
+        let rhs_sub = s.m.bin(b, Bin::Sub, z, rhs_mul);
+
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k0, k0, c0, strict_sub]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k1, k0, c0, lhs_sub]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k2, k0, c0, rhs_sub]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(true);
+        s.m.set_strict_outputs(vec![0]);
+        s.m.set_allow_fmad_contract(true);
+        s.m.optimise(FOLD | DEAD);
+
+        let is_fmad = |v: V| {
+            let V::Inst(id) = v else { return false };
+            matches!(
+                &s.m.insts[id as usize].op,
+                Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && s.m.int_value(args[0]) == Some(46)
+            )
+        };
+        let V::Inst(ss) = strict_sub else { unreachable!() };
+        assert!(matches!(s.m.insts[ss as usize].op, Op::Bin(Bin::Sub, ..)), "strict fsub must stay unfused");
+        assert!(is_fmad(lhs_sub), "fsub(fmul(x, y), z) must contract to FMad");
+        assert!(is_fmad(rhs_sub), "fsub(z, fmul(x, y)) must contract to FMad");
     }
 
     #[test]
@@ -20125,5 +20245,71 @@ mod road_tests {
             }
             println!("OK {profile} {form}: {} bytes", dxil.len());
         }
+    }
+}
+
+/// `LARP_CSE_LOCAL`: bit 0 handles, bit 1 lane booleans ([`Module::cse_local_extra`]), for
+/// every program, or with `@<hash>[,<hash>..]` after the kind only for those programs.
+/// Unset or empty defaults to `bools` where `rdna2_tuning` is on: the AMD driver miscompiles
+/// the cross-block i1 CSE form of `5a51983c7d66607b` (ShadeVerify flags failures and shades
+/// far too much work), while both forms are equivalent SSA and `bools` behaves as intended.
+/// `0`, `off`, `none`, `false` or `no` turn it off explicitly; any other kind value is off.
+pub(crate) fn cse_local_mode() -> u8 {
+    static MODE: std::sync::OnceLock<(u8, Option<Vec<u64>>)> = std::sync::OnceLock::new();
+    let (mode, only) = MODE.get_or_init(|| {
+        let v = std::env::var("LARP_CSE_LOCAL").ok();
+        let (mode, only) = cse_local_choice(v.as_deref(), crate::emit::key::translator_facts().rdna2_tuning);
+        (mode, (!only.is_empty()).then_some(only))
+    });
+    match only {
+        Some(hs) if !hs.contains(&crate::emit::by_hash::current_hash()) => 0,
+        _ => *mode,
+    }
+}
+
+/// The `LARP_CSE_LOCAL` value as `(mode, hashes)`: unset or empty is bit 1 (`bools`) on
+/// RDNA 2 tuning, off otherwise; an explicit value is parsed as before.
+fn cse_local_choice(value: Option<&str>, rdna2_tuning: bool) -> (u8, Vec<u64>) {
+    if value.is_none_or(|v| v.trim().is_empty()) {
+        return (u8::from(rdna2_tuning) * 2, Vec::new());
+    }
+    let v = value.unwrap_or_default().trim();
+    let (kind, hashes) = v.split_once('@').unwrap_or((v, ""));
+    let mode = match kind {
+        "handles" => 1,
+        "bools" => 2,
+        "both" => 3,
+        _ => 0,
+    };
+    let only: Vec<u64> = hashes
+        .split(',')
+        .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+        .collect();
+    (mode, only)
+}
+
+#[cfg(test)]
+mod cse_local_tests {
+    use super::cse_local_choice;
+
+    #[test]
+    fn cse_local_defaults_to_bools_on_rdna2_and_keeps_explicit_overrides() {
+        assert_eq!(cse_local_choice(None, true), (2, vec![]));
+        assert_eq!(cse_local_choice(None, false), (0, vec![]));
+        assert_eq!(cse_local_choice(Some(""), true), (2, vec![]));
+        assert_eq!(cse_local_choice(Some("0"), true), (0, vec![]));
+        for off in ["off", "none", "false", "no"] {
+            assert_eq!(cse_local_choice(Some(off), true), (0, vec![]));
+        }
+        assert_eq!(cse_local_choice(Some("handles"), true), (1, vec![]));
+        assert_eq!(cse_local_choice(Some("bools"), false), (2, vec![]));
+        assert_eq!(cse_local_choice(Some("both"), true), (3, vec![]));
+        assert_eq!(cse_local_choice(Some("typo"), true), (0, vec![]));
+        let h = 0xa53a_7977_fe76_2268u64;
+        assert_eq!(cse_local_choice(Some("bools@a53a7977fe762268"), true), (2, vec![h]));
+        assert_eq!(
+            cse_local_choice(Some("bools@0xa53a7977fe762268, garbage"), true),
+            (2, vec![h])
+        );
     }
 }

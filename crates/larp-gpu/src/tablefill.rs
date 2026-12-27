@@ -29,10 +29,11 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use larp_core::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "replay")]
 pub mod replay;
+pub(crate) mod repeats;
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,9 +61,9 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 pub(crate) const INDEX: u32 = 0xFFFF;
 
 thread_local! {
-    /// The thread's last fill no bind has taken: the table's address and
-    /// its layout (0: none).
-    static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// The thread's last fill no bind has taken: the table's address,
+    /// its layout (0: none), and its slot count (0 if unknown).
+    static NOTE: Cell<(u64, u64, u16)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -79,7 +80,7 @@ thread_local! {
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
-    if layout != 0 {
+    let count = if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
         if a | b != 0 {
@@ -93,18 +94,26 @@ pub fn filled(table: u64, layout: u64) {
                 )
             });
         }
+        // SAFETY: as above, its slot count.
+        unsafe { ((layout + 8) as *const u16).read_unaligned() }
+    } else {
+        0
+    };
+    NOTE.set((table, layout, count));
+    if layout != 0 && repeats::on() {
+        repeats::filled(table, layout);
     }
-    NOTE.set((table, layout));
 }
 
 /// The layout of the calling thread's last fill, if it filled the table at
-/// `table`, which the thread binds now: the note is taken. A table with a
-/// note is a table just filled, whatever was bound at its address before.
-pub(crate) fn noted(table: u64) -> Option<u64> {
-    let (at, layout) = NOTE.get();
+/// `table`, which the thread binds now, along with the layout's slot count
+/// (`0` if empty). A table with a note is a table just filled, whatever was
+/// bound at its address before.
+pub(crate) fn noted_with_count(table: u64) -> Option<(u64, u16)> {
+    let (at, layout, count) = NOTE.get();
     (at == table && layout != 0).then(|| {
-        NOTE.set((0, 0));
-        layout
+        NOTE.set((0, 0, 0));
+        (layout, count)
     })
 }
 
@@ -186,7 +195,8 @@ impl CachedLayout {
     fn lookup(layout: u64, header: Layout, extra: [u8; 3], words: &[[u8; 4]]) -> Rc<Self> {
         // Two ways per set, most recently used first. The address selects
         // a set only. Every byte affecting decoding or eligibility must match.
-        const SETS: usize = 64;
+        // (64 sets missed 6% of the lookups on the fast drive, 500 a frame.)
+        const SETS: usize = 512;
         thread_local! {
             static SHAPES: RefCell<[[Option<Rc<CachedLayout>>; 2]; SETS]> =
                 const { RefCell::new([const { [None, None] }; SETS]) };
@@ -780,6 +790,27 @@ pub(crate) enum N {
     StagesMissedCompute,
     StagesEpochMissed,
     StagesIneligibleUav,
+    /// The same of draws' stages: found for the tables set, found by what is
+    /// in them, missed, of the missed those kept for these tables from before
+    /// an epoch moved, not taken at all; resolved but not kept, as an
+    /// argument was not steady or something moved meanwhile.
+    DrawStagesFound,
+    DrawStagesContent,
+    DrawStagesMissed,
+    DrawStagesEpochMissed,
+    DrawStagesIneligible,
+    StagesNotKept,
+    /// The cache emptied, by each part of its epoch that had moved (several
+    /// may at once).
+    EmptiedByList,
+    EmptiedByRefresh,
+    EmptiedBySeq,
+    EmptiedByMoved,
+    EmptiedByPublished,
+    EmptiedByTextures,
+    EmptiedByObjects,
+    EmptiedByLive,
+    EmptiedByHeap,
     ClampPsoResets,
     ClampHoistHits,
     IndirectSameEpoch,
@@ -829,25 +860,32 @@ pub(crate) fn add(n: N, by: u64) {
     add_slow(n, by);
 }
 
-#[cold]
-#[inline(never)]
+#[inline]
 fn add_slow(n: N, by: u64) {
     LOCAL.with(|l| {
         let c = &l.counts[n as usize];
         c.set(c.get() + by);
-        l.adds.set(l.adds.get() + 1);
-        if l.adds.get() == TOGETHER {
-            l.adds.set(0);
-            for (total, mine) in TOTAL.iter().zip(&l.counts) {
-                match mine.replace(0) {
-                    0 => {}
-                    v => {
-                        total.fetch_add(v, Relaxed);
-                    }
-                }
-            }
+        let adds = l.adds.get() + 1;
+        if adds == TOGETHER {
+            flush_local(l);
+        } else {
+            l.adds.set(adds);
         }
     });
+}
+
+#[cold]
+#[inline(never)]
+fn flush_local(l: &Local) {
+    l.adds.set(0);
+    for (total, mine) in TOTAL.iter().zip(&l.counts) {
+        match mine.replace(0) {
+            0 => {}
+            v => {
+                total.fetch_add(v, Relaxed);
+            }
+        }
+    }
 }
 
 /// The counts since the last call with `seen`, per frame.
@@ -874,7 +912,7 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}{}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}{}{}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -902,6 +940,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         bind_text(v),
+        kept_stages_text(v),
         driver_text(v),
         carry_check_text(v),
     )
@@ -944,6 +983,33 @@ fn bind_text(v: &[f64; COUNTS]) -> String {
         at(N::StagesMissedCompute),
         at(N::StagesEpochMissed),
         at(N::StagesIneligibleUav),
+    )
+}
+
+fn kept_stages_text(v: &[f64; COUNTS]) -> String {
+    if v[N::DrawStagesFound as usize..=N::EmptiedByHeap as usize].iter().all(|&n| n == 0.0) {
+        return String::new();
+    }
+    let at = |n: N| v[n as usize];
+    format!(
+        "; promoted arguments of draws' stages: {:.0} found, {:.0} found by content, {:.0} missed ({:.0} of them for an \
+         epoch that moved alone), {:.0} not taken; {:.0} stages resolved but not kept; emptied by list={:.1} refresh={:.1} \
+         seq={:.1} moved={:.1} published={:.1} textures={:.1} objects={:.1} live={:.1} heap={:.1}",
+        at(N::DrawStagesFound),
+        at(N::DrawStagesContent),
+        at(N::DrawStagesMissed),
+        at(N::DrawStagesEpochMissed),
+        at(N::DrawStagesIneligible),
+        at(N::StagesNotKept),
+        at(N::EmptiedByList),
+        at(N::EmptiedByRefresh),
+        at(N::EmptiedBySeq),
+        at(N::EmptiedByMoved),
+        at(N::EmptiedByPublished),
+        at(N::EmptiedByTextures),
+        at(N::EmptiedByObjects),
+        at(N::EmptiedByLive),
+        at(N::EmptiedByHeap),
     )
 }
 

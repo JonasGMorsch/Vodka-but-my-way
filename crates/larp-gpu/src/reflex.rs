@@ -71,7 +71,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use larp_core::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::core::Interface;
@@ -1577,6 +1577,7 @@ fn pace_now(api: &Api) -> (Option<u64>, bool) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::delay::tick();
     let Some(api) = api() else { return };
     let (activation, sleeps) = match api {
         Backend::Streamline => (frames().tick_activation(), sl_sleep_now()),
@@ -1619,6 +1620,7 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    crate::delay::built();
     if ACTIVE.load(Relaxed) && let Some(api) = api() {
         frames().built(&mut |frame, kind| mark(api, frame, kind));
     }
@@ -1629,6 +1631,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::delay::posted(token);
     // With the mode off nothing is built or posted (a change forgets both).
     if ACTIVE.load(Relaxed) {
         frames().posted(token, number);
@@ -1638,6 +1641,7 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
+    crate::delay::submitting();
     let Some(api) = api() else { return };
     frames().submit_begun(number, &mut |frame, kind| mark(api, frame, kind));
 }

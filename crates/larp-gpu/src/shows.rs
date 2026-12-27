@@ -33,7 +33,7 @@ pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resou
 
 #[cfg(feature = "diagnostics")]
 mod on {
-    use std::sync::Mutex;
+    use larp_core::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;

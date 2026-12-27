@@ -48,7 +48,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
+use larp_core::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub(super) mod bluetooth;

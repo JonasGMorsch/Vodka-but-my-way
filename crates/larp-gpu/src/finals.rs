@@ -38,7 +38,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
-use std::sync::{Arc, Mutex, RwLock};
+use larp_core::sync::{Arc, Mutex, RwLock};
 
 /// The classes of final ranges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -995,7 +995,7 @@ pub(crate) mod counts {
 #[cfg(feature = "diagnostics")]
 pub(crate) mod check {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-    use std::sync::{Mutex, OnceLock};
+    use larp_core::sync::{Mutex, OnceLock};
 
     use super::{CLASSES, Class, Final, Reader, counts};
 
