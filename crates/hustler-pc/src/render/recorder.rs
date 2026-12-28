@@ -1519,6 +1519,9 @@ impl Recorder {
                             if let Some((address, len)) = r.views.bytes_shown(record) {
                                 bytes.push_str(&format!("{letter}{slot}.{entry} at {address:#x}, {len:#x} bytes\n"));
                                 bytes.push_str(&r.bytes_at(address, len));
+                                if letter == "b" {
+                                    bytes.push_str(&r.views.named_in(address, len));
+                                }
                             }
                         }
                         for (letter, all, (first, count), values) in [("T", &stage.root_srvs, roots.shader, shader), ("U", &stage.root_uavs, roots.unordered, unordered)] {

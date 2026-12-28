@@ -144,7 +144,7 @@ pub(super) fn wanted(names: &str) -> bool {
     });
     let Some(name) = named.iter().find(|h| names.contains(h.as_str())) else { return false };
     let mut now = NOW.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(l) = now.as_mut().filter(|l| !l.seen.contains(name)) else { return false };
+    let Some(l) = now.as_mut().filter(|l| std::env::var_os("LARP_PC_FILES_DUMP").is_some() || !l.seen.contains(name)) else { return false };
     l.seen.push(name.clone());
     true
 }

@@ -1368,6 +1368,25 @@ impl Files {
         if all.is_empty() { "of nobody's".into() } else { all.join("; ") }
     }
 
+    /// Tests: the finest level the card has of what a slot shows, read back from it into the folder of [`dump`]; its name there.
+    pub(crate) fn dump_slot(&self, slot: u32) -> String {
+        let Some(to) = std::env::var_os("LARP_PC_FILES_DUMP") else { return String::new() };
+        let found: Vec<_> = {
+            let books = self.books();
+            books.all.iter().filter_map(|(_, r)| r.as_deref()).filter(|r| r.slots.contains_key(&slot)).filter_map(|r| Some((r.shown.clone()?, r.layout.clone()?))).collect()
+        };
+        let mut names = Vec::new();
+        for (tex, layout) in found {
+            let level = tex.held;
+            let Some(rows) = self.card.read(&tex, &layout, level) else { continue };
+            let r = Rows::of(&layout, level, 1);
+            let name = format!("card-{slot}-{}x{}x{}-level{level}-row{}-rows{}-f{}.raw", layout.desc.width, layout.desc.height, layout.desc.depth, r.row, r.rows, tex.format());
+            let _ = std::fs::write(std::path::Path::new(&to).join(&name), rows);
+            names.push(name);
+        }
+        names.join(", ")
+    }
+
     /// What a handle shows with these words right now, for work that is about to read it: one that is on its way is waited for.
     pub(crate) fn now(&self, handle: u64, words: Option<&[u32; 10]>, limit: Duration) -> Option<FileTexture> {
         let mut first = None;

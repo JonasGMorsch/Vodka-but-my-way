@@ -604,6 +604,31 @@ impl Views {
         Ok(v)
     }
 
+    /// Tests: what the slots show whose numbers stand in a program's constants (it takes those views by their number alone).
+    pub(crate) fn named_in(&self, address: u64, bytes: u64) -> String {
+        let mut there = vec![0u8; bytes.min(4096) as usize & !3];
+        if !super::files::copied(address, &mut there) {
+            return format!("nothing readable at {address:#x}\n");
+        }
+        let mut text = String::new();
+        for (n, w) in there.chunks_exact(4).enumerate() {
+            let slot = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & 0x7ff_ffff;
+            if slot == 0 || slot >= TITLE {
+                continue;
+            }
+            let ours = match self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&slot) {
+                Some(Keep::Ours(t)) => format!("tex{} {:?}", t.id, t.title),
+                _ => String::new(),
+            };
+            let file = self.files.said_of(slot);
+            if ours.is_empty() && file == "of nobody's" {
+                continue;
+            }
+            text.push_str(&format!("  word {n} (row {}.{}): slot {slot}: {ours} {file} -> {}\n", n / 4, n % 4, self.files.dump_slot(slot)));
+        }
+        text
+    }
+
     /// The whole texture of the files that the title has a handle of, for a list that is recorded now.
     pub(crate) fn whole_file(&self, handle: u64) -> Option<FileTexture> {
         let t = self.files.now(handle, None, bring_limit())?;
