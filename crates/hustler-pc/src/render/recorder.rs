@@ -1141,15 +1141,25 @@ impl Recorder {
             _ => {}
         }
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
+            self.say_barrier("barrier", &tex, layouts);
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
             self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
         }
     }
 
+    /// Tests: what the engine says of the pictures its ground is made of.
+    fn say_barrier(&self, what: &str, tex: &Tex, layouts: [u32; 2]) {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_PC_FILES_DUMP").is_some());
+        if *ON && matches!(tex.title.width, 330 | 1320 | 5808) {
+            tracing::info!("SAID frame {} list {} call {}: {what} tex{} ({} format {}) {layouts:?}, open {}", self.r.space.frames(), self.number, self.calls, tex.id, tex.title.width, tex.title.format, self.open.is_some());
+        }
+    }
+
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
         if let Some(tex) = self.r.texture(object, written) {
+            self.say_barrier("first use", &tex, [0, written.into()]);
             self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some());
         }
     }
@@ -1351,6 +1361,10 @@ impl Recorder {
             self.note_tables(1, bits);
             self.put(at::WORKED, 1u8);
             self.barriers();
+            static BACK: super::live::Live = super::live::Live::new("LARP_PC_TARGETS_BACK");
+            if BACK.get() == Some(1) {
+                self.tracker.unbind();
+            }
             let r = self.shared();
             let program: usize = ctx!(self, at::PROGRAM);
             // (A program whose pipeline the engine has not made yet has another number there.)

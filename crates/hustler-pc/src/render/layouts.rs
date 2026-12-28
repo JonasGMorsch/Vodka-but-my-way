@@ -358,7 +358,7 @@ impl Wait {
     /// `LARP_PC_WAIT_PROGRAMS=0`: everything for everything each time, as before.
     fn of_the_engine() -> Wait {
         static SET: Live = Live::new("LARP_PC_WAIT_PROGRAMS");
-        if SET.get() == Some(0) { Wait::Everything } else { Wait::Programs }
+        if matches!(SET.get(), Some(0 | 2)) { Wait::Everything } else { Wait::Programs }
     }
 }
 
@@ -581,10 +581,10 @@ impl Tracker {
     /// colours. So what copies did is waited for. `LARP_PC_WAIT_COPIED=0`: not, as before.
     pub(crate) fn copied(&mut self) {
         static SET: Live = Live::new("LARP_PC_WAIT_COPIED");
-        if Wait::of_the_engine() == Wait::Everything {
-            self.memory();
-        } else if SET.get() != Some(0) {
-            self.copies();
+        match SET.get() {
+            Some(0) => {}
+            Some(2) => self.memory(),
+            _ => self.copies(),
         }
     }
 
@@ -628,7 +628,6 @@ impl Tracker {
     }
 
     /// Nothing is drawn into for now: targets go back to what the engine said of them.
-    #[cfg(test)]
     pub(crate) fn unbind(&mut self) {
         for b in std::mem::take(&mut self.bound) {
             self.back(&b);
@@ -1002,6 +1001,89 @@ mod tests {
         println!("without a wait: {} old numbers behind copies, {} old texels, {} new ones too early", copies(Wait::Nothing), turns(None, [400, 0]), turns(None, [0, 400]));
         println!("with clears named beside shading: {} and {}", turns(Some(&trap), [400, 0]), turns(Some(&trap), [0, 400]));
         assert_eq!(said, Vec::<String>::new());
+    }
+
+    /// Pictures packed one after the other into the same small texture, and each copied from there into its place of a compressed one, as the engine makes
+    /// the pages of its ground: every place has the picture it was given, none a part of the next.
+    #[test]
+    fn what_was_copied_out_is_written_anew_only_behind_the_copy() {
+        const ACROSS: u32 = 4;
+        const SMALL: u32 = 256;
+        let Some(gpu) = Gpu::get() else { return };
+        let source = "#define S \"DescriptorTable(UAV(u0)), RootConstants(num32BitConstants=2, b0)\"\nRWTexture2D<uint2> to : register(u0); cbuffer c : register(b0) { uint n; uint more; }; [RootSignature(S)] [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { uint v = p.x; [loop] for (uint k = 0; k < more; k++) v = v * 1664525 + 1013904223; to[p] = v == 1 && more > 99999 ? 0 : n; }";
+        let Some(code) = crate::render::pipelines::tests::compiled("cs_6_6", source) else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let make = |size, format, flags| Arc::new(textures.make(Shape { dimension: 3, width: u64::from(size), height: size, depth: 1, mips: 1, format, samples: 1, flags }).expect("a texture"));
+        let (small, big) = (make(SMALL, 17, UNORDERED), make(4 * SMALL * ACROSS, 71, 0));
+        let row = 8 * SMALL * ACROSS;
+        let rows = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(row * SMALL * ACROSS), D3D12_RESOURCE_FLAG_NONE);
+        let part = |of: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call; the texture outlives it.
+            pResource: unsafe { std::mem::transmute_copy(of) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let mut t = Tracker::default();
+        let (mut wrong, mut n) = (0, 0u32);
+        // SAFETY: plain creations; open lists, and everything in them outlives them.
+        unsafe {
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &code).expect("a signature in the program");
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).expect("a pipeline");
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&desc).expect("a heap");
+            gpu.device.CreateUnorderedAccessView(&small.resource, None, None, heap.GetCPUDescriptorHandleForHeapStart());
+            for more in [0, 0, 20, 400] {
+                let first = n;
+                gpu.run(|l| {
+                    t.enter();
+                    l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    for place in 0..ACROSS * ACROSS {
+                        n += 1;
+                        t.state(&small, Range::whole(&small), true, true);
+                        t.emit(l);
+                        l.SetComputeRootSignature(&root);
+                        l.SetPipelineState(&pso);
+                        l.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+                        l.SetComputeRoot32BitConstants(1, 2, [n, more].as_ptr().cast(), 0);
+                        l.Dispatch(SMALL / 8, SMALL / 8, 1);
+                        // (As `Recorder::texels` does it.)
+                        t.programs();
+                        t.state(&small, Range::whole(&small), false, true);
+                        t.visit(&small, Range::whole(&small));
+                        t.fill(&big, Range::whole(&big));
+                        t.emit(l);
+                        l.CopyTextureRegion(&part(&big.resource), 4 * SMALL * (place % ACROSS), 4 * SMALL * (place / ACROSS), 0, &part(&small.resource), None);
+                        t.after_visit(&big, Range::whole(&big));
+                        t.after_visit(&small, Range::whole(&small));
+                        t.copied();
+                    }
+                    t.leave();
+                    t.emit(l);
+                    put(l, Wait::Everything, &[]);
+                    let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(71), Width: 4 * SMALL * ACROSS, Height: 4 * SMALL * ACROSS, Depth: 1, RowPitch: row };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint } },
+                        ..part(&rows)
+                    };
+                    l.CopyTextureRegion(&to, 0, 0, 0, &part(&big.resource), None);
+                });
+                let all = gpu.read_buffer(&rows, 0, u64::from(row * SMALL * ACROSS));
+                wrong += (0u32..).zip(all.as_chunks::<8>().0).filter(|&(i, block)| {
+                    let (x, y) = (i % (SMALL * ACROSS), i / (SMALL * ACROSS));
+                    let its = (first + 1 + x / SMALL + ACROSS * (y / SMALL)).to_le_bytes();
+                    block[..4] != its || block[4..] != its
+                }).count();
+            }
+        }
+        assert_eq!(wrong, 0, "blocks of another picture");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// Times for people: the kinds of wait behind dispatches that take long and that do not, alone and with a texture that changes its layout.
