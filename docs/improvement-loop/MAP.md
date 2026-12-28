@@ -36,7 +36,7 @@ Each topic has switches, so it can be turned off and measured alone. In commit t
 | "No constants" read as ones instead of zeros on AMD | `views.rs`, `records.rs` | 426715ad |
 | A texture that goes away left an empty view of the wrong kind | `views.rs` | 7a6374ec |
 
-Tested by the renderer's own tests on the card, **not in the game with `native/`**: it does not accept RX 6000. In the game the same cures run in our direct renderer.
+Tested by the renderer's own tests on the card, **not in the game with `native/`**: your launcher keeps it closed on RX 6000, the only card we have. In the game the same cures run in our direct renderer. What `native/` needs is a drive on an RTX, and on an RX 7000 or 9000.
 
 ## Not ours
 
