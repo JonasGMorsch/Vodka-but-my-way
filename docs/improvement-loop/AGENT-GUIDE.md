@@ -13,9 +13,19 @@ You are asked to make the game run better on this PC. This is the way that worke
 
 ## Look first, 5 minutes
 
-1. `python scripts/improve/loop.py check`. If it is not set up: `setup`, with the folders from the person.
+1. `.\scripts\improve\loop.ps1 check`. If it is not set up: `setup`, with the folders from the person.
 2. What is the PC? Cores, RAM, card, driver. [FLAGS.md](FLAGS.md) says where such a PC usually has its limit, and what nobody has measured yet.
-3. What is known? [FINDINGS.md](FINDINGS.md) has what was tried and **what did not help**. Then the open pull requests and issues: somebody may have done it last night.
+3. What is known? [FINDINGS.md](FINDINGS.md) has what was tried and **what did not help**, [SWITCHES.md](SWITCHES.md) every switch we tested with its default and verdict. Then the open pull requests and issues: somebody may have done it last night.
+
+## Running it as an agent
+
+- **Start it in the background, without a time limit.** One start takes about 2 minutes, a candidate 10 to 14, the first compile up to an hour. `improve -Most 1` does one candidate and ends. If your harness cuts it off all the same, nothing stays behind: the game, VIrage and the loggers end with it, and the next `improve` goes on.
+- **It never waits for a key.** `setup` takes everything as options (`setup -?`); if one is missing it says which and ends.
+- `loop.ps1 status` tells from anywhere whether a loop is at work and its last lines. Do not start a second one; it refuses (exit code 3). Exit code 1: nothing measured or something missing, and the last line says what.
+- To read by program: `improve-state.json` (each verdict with its numbers), `RESULTS.md`, `loop.log`, and in `logs` the raw figures of each start, all in the results folder.
+- A hang ends by itself after two silent minutes, a lost card or a crash after ten seconds.
+- Ask the person before `-Clock fixed` (turns the turbo off in Windows' power plan while the loop flies) and `-Elevate` (administrator rights for the sensors). Both make better numbers.
+- The game inherits priority and processor threads from you. The loop sets both back to normal; if you start the game in another way, do that too.
 
 ## The compiler: check this before you measure anything
 
@@ -44,7 +54,7 @@ measure the noise -> find what the worst frames wait for -> change that one thin
    -> look at the picture -> measure it -> keep it or write down why not -> again
 ```
 
-**1. Noise.** `loop.py noise`. Below its number nothing is a result. If it is above 1 fps, find out why before going on: something else is running, the PC is hot, or shaders are still being compiled.
+**1. Noise.** `loop.ps1 noise`. Below its number nothing is a result. If it is above 1 fps, find out why before going on: something else is running, the PC is hot, or shaders are still being compiled.
 
 **2. What do the frames wait for?** This is the step that found most of our gains. Averages did not tell us what to fix, and neither did lists of slow functions. Ask for one long frame, or one pause of the card:
 
@@ -52,7 +62,7 @@ measure the noise -> find what the worst frames wait for -> change that one thin
 - who had to finish that, and what did *that* wait for?
 - go on to the end of the chain. The cause is there, and it was often a wait of our own, not slow work.
 
-Windows' own traces show it (`wpr -start CPU -start GPU`, or `xperf` with context switches and ready threads). The program's log helps too: `LARP_CARD_TIMES=1` for the translating renderer, `LARP_PC_RENDER_TIMES=1` for the direct one. Trace into memory, 20 to 30 seconds, one time; the same trace answers many questions.
+The loop's table begins with it: the card's working time and gaps, and the line *in the long frames* with what all threads did there (direct renderer). Windows' own traces show the rest (`wpr -start CPU -start GPU`, or `xperf` with context switches and ready threads). The program's log helps too: `LARP_CARD_TIMES=1` for the translating renderer, `LARP_PC_RENDER_TIMES=1` for the direct one. Trace into memory, 20 to 30 seconds, one time; the same trace answers many questions.
 
 **3. A candidate.** Prefer a switch that exists: add it to `scripts/improve/candidates.json` with what you expect and why. New code goes behind a switch of its own, off by default, so that one build can compare both. **Put a whole batch into one build**; each new build costs a compile and a warm-up.
 
@@ -60,7 +70,7 @@ Windows' own traces show it (`wpr -start CPU -start GPU`, or `xperf` with contex
 
 **5. Look.** Anything that touches drawing: `scripts/improve/shots.ps1` beside a drive with the old and one with the new setting, same moments, side by side, whole frames and details. In motion too: flicker, trails and shadows do not show in one picture. A large gain is suspect until you have seen that nothing is missing.
 
-**6. Measure.** `loop.py improve` for the list; `loop.py ab` for a build or two switches; `loop.py laps` for switches the direct renderer turns live. Six starts, or nine laps. No answer after that means *no change*, not more runs until it looks good.
+**6. Measure.** `loop.ps1 improve` for the list; `loop.ps1 ab` for a build or two switches; `loop.ps1 laps` for switches the direct renderer turns live. Six starts, or nine laps. No answer after that means *no change*, not more runs until it looks good.
 
 **7. Decide by this order:** frames over 50 ms, then the 1% low, then fps, then processor time, then RAM. A gain further down never pays for a loss further up. Small gains that repeat are worth stacking: test the stack, for they do not simply add up.
 

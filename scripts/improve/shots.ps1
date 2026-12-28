@@ -1,4 +1,4 @@
-# Pictures of the screen every few seconds while the game runs, to compare by eye. Start it in a second window beside loop.py; never during a run whose numbers count.
+# Pictures of the screen every few seconds while the game runs, to compare by eye. Start it in a second window beside loop.ps1; never during a run whose numbers count.
 #   .\shots.ps1 -Out <folder> [-Every 4] [-Skip 60] [-Max 14] [-Burst 6]     Burst: so many in a row each time, for things that flicker or move
 # Look through them before you share any: they show whatever is on the screen. SPDX-License-Identifier: GPL-3.0-or-later
 param([Parameter(Mandatory)][string]$Out, [double]$Every = 4, [int]$Skip = 40, [int]$Max = 14, [int]$Burst = 1, [string]$Process = 'vodka-loop')

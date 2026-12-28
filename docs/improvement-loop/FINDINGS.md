@@ -6,20 +6,21 @@ One PC: Xeon E5-2696 v3 (18 cores, 36 threads, held at 2.3 GHz for even runs), R
 
 The 1.1.3 release program as downloaded with its own settings, against this branch with the direct renderer and our settings. `fast-drive` by day, 1920x1088 to 3840x2160, XeSS 2x on both sides, warm caches, three starts each, taking turns.
 
-| | official 1.1.3 | this branch |
-|---|---|---|
-| real fps | 22.5 | **34.4** |
-| 1% low | 13.3 | **28.9** |
-| 0.1% low | 10.9 | **26.1** |
-| longest frame, mean (worst) | 94.5 (117.0) ms | **38.3 (38.7) ms** |
-| frames over 50 ms, three laps together | 326 | **0** |
-| processor a frame | 591 ms | **365 ms** |
-| processor / card power | 91 / 151 W | 92 / 169 W |
-| RAM of the game | 13.9 GB | **8.6 GB** |
+| | official 1.1.3 | this branch, usual renderer | this branch, direct renderer |
+|---|---|---|---|
+| real fps | 22.5 | **32.6** | **34.4** |
+| 1% low | 13.3 | 26.5 | **28.9** |
+| 0.1% low | 10.9 | 21.2 | **26.1** |
+| longest frame, mean (worst) | 94.5 (117.0) ms | 52.8 (80.0) ms | **38.3 (38.7) ms** |
+| frames over 50 ms, three laps together | 326 | 1 | **0** |
+| processor a frame | 591 ms | 468 ms | **365 ms** |
+| processor / card power | 91 / 151 W | 96 / 159 W | 92 / 169 W |
+| RAM of the game, by the panel | 13.9 GB | - | **8.6 GB** |
+| RAM of the game at the lap's end, by its log | 16.2 GB | 11.7 GB | - |
 
-The card uses *more* power because it waits less. This compares two renderers: the official one refuses its native renderer on RX 6000.
+The card uses *more* power because it waits less. The official one refuses its native renderer on RX 6000, so it draws with the usual one: the first two columns compare like with like, as far as the renderer goes. The middle column was flown ten hours after the others, three laps in a row; the direct renderer, flown again beside it, gave 34.4 fps once more.
 
-**The usual renderer alone,** which is what a GTX uses: 2560x1440, by night, no frame generation.
+**The usual renderer at a smaller picture,** where the processor is the limit: 2560x1440, by night, no frame generation.
 
 | | fps | 1% low | 0.1% low | processor |
 |---|---|---|---|---|

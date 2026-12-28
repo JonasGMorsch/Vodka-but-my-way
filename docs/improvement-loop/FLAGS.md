@@ -1,28 +1,30 @@
 # Which switches for which PC
 
-All of these are environment variables, read when the game starts. `loop.py` tries them for you; to try one by hand, use `python scripts/improve/loop.py ab "A:" "B:LARP_THIN_THREADS=12"`.
+All of these are environment variables, read when the game starts. `loop.ps1` tries them for you; to try one by hand, use `.\scripts\improve\loop.ps1 ab "A:" "B:LARP_THIN_THREADS=12"`.
+
+The long list, with what we found for each, is [SWITCHES.md](SWITCHES.md).
 
 **Everything here was measured on one PC:** Xeon E5-2696 v3 (18 cores, 36 threads, 2.3 GHz), RX 6800 16 GB, 64 GB DDR4-2133, Windows 11. Where it says *not measured*, it is a reason to try, not a promise. Please send your numbers.
 
 ## First: what is your limit?
 
-Play in a busy street with frame generation off and look at the performance panel (F10), or at the table `loop.py` prints.
+Play in a busy street with frame generation off and look at the performance panel (F10), or at the table `loop.ps1` prints.
 
 | You see | Your limit | Start with |
 |---|---|---|
-| card at 95% and more | the graphics card | `--group card`, lower internal resolution |
-| card well under 90%, one thread near 100% | one processor thread | `--group cpu` |
-| card well under 90%, all threads busy | too few cores | `--group cpu`, fewer threads for the game's helpers |
-| fine on average, but it hitches | waiting: files, memory, shaders | `--group stutter` |
-| Windows is short of memory, the disk is always busy | RAM | `--group ram` |
+| card at 95% and more | the graphics card | `-Group card`, lower internal resolution |
+| card well under 90%, one thread near 100% | one processor thread | `-Group cpu` |
+| card well under 90%, all threads busy | too few cores | `-Group cpu`, fewer threads for the game's helpers |
+| fine on average, but it hitches | waiting: files, memory, shaders | `-Group stutter` |
+| Windows is short of memory, the disk is always busy | RAM | `-Group ram` |
 
 A card that waits looks like a weak card in the fps counter. That is why the loop shows processor time per frame: if it falls and the fps do not, the card is the limit now.
 
 ## GTX and other cards without hardware for rays
 
-You use the **usual (translating) renderer**, as before, and this branch is for you as well. Most of its first hundred commits are about it: less work for each draw, each table and each upload, C parts built with clang, and native code in place of console instructions your processor cannot run. It needs **no** shader pack and no setup. On our PC, at 2560x1440, this renderer took 470 ms of processor time a frame where our build of the unchanged 1.1.3 source took 615, and its 1% low was 26.2 instead of 14.7 fps. *Not measured on any GeForce.* Yours will be the first numbers.
+You use the **usual (translating) renderer**, as before, and this branch is for you as well. Most of its first hundred commits are about it: less work for each draw, each table and each upload, C parts built with clang, and native code in place of console instructions your processor cannot run. It needs **no** shader pack and no setup. On our PC, at 2560x1440, this renderer took 470 ms of processor time a frame where our build of the unchanged 1.1.3 source took 615, and its 1% low was 26.2 instead of 14.7 fps. At 4K output with XeSS 2x it ran at 32.6 real fps against 22.5 of the official release. *Not measured on any GeForce.* Yours will be the first numbers.
 
-Try, in this order: `--group cpu`, then `--group stutter`.
+Try, in this order: `-Group cpu`, then `-Group stutter`. **With 16 threads and fewer begin with `LARP_DEFER_LISTS=0`:** a tester with a Ryzen 7 5700G and an RTX 3060 had 20 to 25% less fps with our default, in an earlier version.
 
 ## NVIDIA RTX
 

@@ -1,4 +1,4 @@
-# Power, load, clocks, temperatures and memory of processor and graphics card, one line every few seconds while the game runs. Started by loop.py.
+# Power, load, clocks, temperatures and memory of processor and graphics card, one line every few seconds while the game runs. Started by loop.ps1.
 # Needs LibreHardwareMonitorLib.dll (https://github.com/LibreHardwareMonitor/LibreHardwareMonitor, MPL-2.0; not part of this repository) and an administrator window: without one the power figures are missing.
 # Columns: qpc_100ns, then "<hardware>|<sensor>|<kind>" each. SPDX-License-Identifier: GPL-3.0-or-later
 param([Parameter(Mandatory)][string]$Dll, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$Process, [int]$Every = 5, [int]$Minutes = 40)

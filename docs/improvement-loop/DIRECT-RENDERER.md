@@ -2,19 +2,19 @@
 
 Experimental and off by default (`LARP_DIRECT=1`). It draws from the engine's own data instead of translating the console's command lists. It is Hustler's renderer by CoinTosser and contributors, in its AMD version by Macko, brought into this program and changed in some 100 commits. `native/` holds another version of the same renderer; ours is a second copy, and which parts should go over there is one of the questions of this pull request.
 
-**Measured on an RX 6800**, 1920x1088 to 3840x2160, by day, three starts each: 34.4 real fps against 22.5 of the official 1.1.3, 1% low 28.9 against 13.3. The official one draws with its translating renderer there, because `native/` does not accept RX 6000.
+**Measured on an RX 6800**, 1920x1088 to 3840x2160, by day, three starts each: 34.4 real fps against 32.6 of this branch's usual renderer and 22.5 of the official 1.1.3 (which uses its translating renderer there, because `native/` does not accept RX 6000); 1% low 28.9, 26.5 and 13.3.
 
 ## Known faults
 
 - **On 27 December it lost the graphics card six times** (`0x887A0006`): four in 72 automatic starts and twice in play. One way it happens is found and closed since: a program that read a place of a reserved buffer without memory. Whether that was all of it is not proven. Save often. If it happens, send the log.
 - Never tried on RX 7000, RX 9000, or any NVIDIA or Intel card.
-- The files we play with were made on 26 December with the steps below. Files made anew with the script of this branch have all the same programs, but about a third of them in a newer translation, **and those we have not seen in the game yet.** Look at the picture first.
+- The files we play with were made on 26 December with the steps below. Files made anew with the script of this branch have all the same programs, about a third of them in a newer translation. Flown four times on 28 December: as fast (34.3 against 34.4 fps), and the same picture side by side, in daylight only. Look at night, rain and water yourself.
 
 ## Make the shader files, once
 
 They hold the game's programs, so they are made on your PC from your copy. **Never share or commit them.**
 
-**1. Drive once with the usual renderer.** `loop.py noise` does. The lists of shaders are then in `<results folder>/cache/pipelines`.
+**1. Drive once with the usual renderer.** `loop.ps1 noise` does. The lists of shaders are then in `<results folder>/cache/pipelines`.
 
 **2. Build the two pack makers.** Ours cannot make some 50 programs, most of them for rays; Hustler AMD's can.
 
@@ -35,7 +35,7 @@ It prints the switches to set. **All of them are needed:** without `LARP_PC_REND
 **4. The first start compiles for your card,** 10 to 60 minutes. Then try it in the loop:
 
 ```powershell
-python scripts/improve/loop.py ab "usual:" "direct:LARP_DIRECT=1 LARP_PC_RENDER_PACK=... LARP_PC_RENDER_SWAP=... LARP_PC_RUNS_FILE=... LARP_PC_SORT=64"
+.\scripts\improve\loop.ps1 ab "usual:" "direct:LARP_DIRECT=1 LARP_PC_RENDER_PACK=... LARP_PC_RENDER_SWAP=... LARP_PC_RUNS_FILE=... LARP_PC_SORT=64"
 ```
 
 ## Switches that turn while the game runs
@@ -43,7 +43,7 @@ python scripts/improve/loop.py ab "usual:" "direct:LARP_DIRECT=1 LARP_PC_RENDER_
 This renderer reads some switches again during the game, so two settings can be compared in **one** start, lap by lap. That shows differences of 0.3 fps, where separate starts show 1:
 
 ```powershell
-python scripts/improve/loop.py laps "sorted:LARP_PC_SORT=64" "as they come:LARP_PC_SORT=0" --laps 9
+.\scripts\improve\loop.ps1 laps "sorted:LARP_PC_SORT=64" "as they come:LARP_PC_SORT=0" -Laps 9
 ```
 
 For that, put the switches that turn the renderer on into `"base"` of `scripts/improve/config.local.json`. The game has to confirm each switch in its log, or the loop stops: twice we had compared a build with itself.
