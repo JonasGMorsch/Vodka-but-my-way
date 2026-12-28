@@ -640,6 +640,20 @@ impl Tracker {
         }
     }
 
+    /// Whether every part of it is laid out for programs to write.
+    pub(crate) fn all_written(&self, tex: &Tex) -> bool {
+        self.states.get(&tex.id).is_some_and(|s| s.now.iter().all(|&l| l == Layout::Written))
+    }
+
+    /// A dispatch writes the part. (What the engine said of it stays: that is where it goes when a target or a copy leaves it.)
+    pub(crate) fn write(&mut self, tex: &Arc<Tex>, range: Range) {
+        if tex.written() {
+            let range = range.within(tex);
+            self.entry(tex);
+            Self::turn(&mut self.pending, &mut self.wait, self.states.get_mut(&tex.id).expect("just there"), range, |_| Layout::Written);
+        }
+    }
+
     /// The same for one that copies into the part.
     pub(crate) fn fill(&mut self, tex: &Arc<Tex>, range: Range) {
         self.entry(tex);
