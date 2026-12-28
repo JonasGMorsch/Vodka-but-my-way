@@ -1,5 +1,7 @@
 # Measuring a performance change
 
+To find such a change on your own PC, and to compare switches or builds without setting up a gate, use the [improvement loop](../improvement-loop/README.md).
+
 Start with the actual regression and a decision criterion. Examples include a frame-time tail, time to interactive startup, or memory retained after a repeated workload. Choose the metric and capture window before looking at results.
 
 ## A repeatable comparison

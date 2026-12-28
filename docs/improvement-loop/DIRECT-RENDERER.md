@@ -1,0 +1,48 @@
+# The direct renderer (RX 6000 and newer)
+
+Experimental and off by default (`LARP_DIRECT=1`). It draws from the engine's own data instead of translating the console's command lists. It is Hustler's renderer by CoinTosser and contributors, in its AMD version by Macko, brought into this program and changed in some 100 commits. `native/` holds another version of the same renderer; ours is a second copy, and which parts should go over there is one of the questions of this pull request.
+
+**Measured on an RX 6800**, 1920x1088 to 3840x2160, by day, three starts each: 34.4 real fps against 22.5 of the official 1.1.3, 1% low 28.9 against 13.3. The official one draws with its translating renderer there, because `native/` does not accept RX 6000.
+
+## Known faults
+
+- **On 27 December it lost the graphics card six times** (`0x887A0006`): four in 72 automatic starts and twice in play. One way it happens is found and closed since: a program that read a place of a reserved buffer without memory. Whether that was all of it is not proven. Save often. If it happens, send the log.
+- Never tried on RX 7000, RX 9000, or any NVIDIA or Intel card.
+
+## Make the shader files, once
+
+They hold the game's programs, so they are made on your PC from your copy. **Never share or commit them.**
+
+**1. Drive once with the usual renderer.** `loop.py noise` does. The lists of shaders are then in `<results folder>/cache/pipelines`.
+
+**2. Build the two pack makers.** Ours cannot make 57 programs, most of them for rays; Hustler AMD's can.
+
+```powershell
+cargo build --release --locked -p hustler-pack
+```
+
+Theirs is the program of the same name in the source of **Hustler AMD beta 7** (GPL-3.0-or-later), built the same way in its own folder. `release/amd/amd-choice.txt` of that source is the `--base-choice` below.
+
+**3. Make the files.** Needs the Windows SDK (10.0.26100 or newer) for Microsoft's shader tools. About 10 minutes on 32 threads.
+
+```powershell
+python scripts/improve/direct/make_pack.py --lists <results>/cache/pipelines --card rdna2 --base-maker <theirs>/make-pack.exe --base-choice <theirs>/amd-choice.txt --maker target/release/make-pack.exe --shaders <vodka folder>/shader-replace --out <folder>
+```
+
+It prints the switches to set. **All of them are needed:** without `LARP_PC_RENDER_SWAP` shadows on walls and trees are striped, because the two pack makers write one list in two different layouts.
+
+**4. The first start compiles for your card,** 10 to 60 minutes. Then try it in the loop:
+
+```powershell
+python scripts/improve/loop.py ab "usual:" "direct:LARP_DIRECT=1 LARP_PC_RENDER_PACK=... LARP_PC_RENDER_SWAP=... LARP_PC_RUNS_FILE=... LARP_PC_SORT=64"
+```
+
+## Switches that turn while the game runs
+
+This renderer reads some switches again during the game, so two settings can be compared in **one** start, lap by lap. That shows differences of 0.3 fps, where separate starts show 1:
+
+```powershell
+python scripts/improve/loop.py laps "sorted:LARP_PC_SORT=64" "as they come:LARP_PC_SORT=0" --laps 9
+```
+
+For that, put the switches that turn the renderer on into `"base"` of `scripts/improve/config.local.json`. The game has to confirm each switch in its log, or the loop stops: twice we had compared a build with itself.

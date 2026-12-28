@@ -1,0 +1,64 @@
+# Which switches for which PC
+
+All of these are environment variables, read when the game starts. `loop.py` tries them for you; to try one by hand, use `python scripts/improve/loop.py ab "A:" "B:LARP_THIN_THREADS=12"`.
+
+**Everything here was measured on one PC:** Xeon E5-2696 v3 (18 cores, 36 threads, 2.3 GHz), RX 6800 16 GB, 64 GB DDR4-2133, Windows 11. Where it says *not measured*, it is a reason to try, not a promise. Please send your numbers.
+
+## First: what is your limit?
+
+Play in a busy street with frame generation off and look at the performance panel (F10), or at the table `loop.py` prints.
+
+| You see | Your limit | Start with |
+|---|---|---|
+| card at 95% and more | the graphics card | `--group card`, lower internal resolution |
+| card well under 90%, one thread near 100% | one processor thread | `--group cpu` |
+| card well under 90%, all threads busy | too few cores | `--group cpu`, fewer threads for the game's helpers |
+| fine on average, but it hitches | waiting: files, memory, shaders | `--group stutter` |
+| Windows is short of memory, the disk is always busy | RAM | `--group ram` |
+
+A card that waits looks like a weak card in the fps counter. That is why the loop shows processor time per frame: if it falls and the fps do not, the card is the limit now.
+
+## GTX and other cards without hardware for rays
+
+You use the **usual (translating) renderer**, as before, and this branch is for you as well. Most of its first hundred commits are about it: less work for each draw, each table and each upload, C parts built with clang, and native code in place of console instructions your processor cannot run. It needs **no** shader pack and no setup. On our PC, at 2560x1440, this renderer took 470 ms of processor time a frame where our build of the unchanged 1.1.3 source took 615, and its 1% low was 26.2 instead of 14.7 fps. *Not measured on any GeForce.* Yours will be the first numbers.
+
+Try, in this order: `--group cpu`, then `--group stutter`.
+
+## NVIDIA RTX
+
+DLSS, Reflex and the native renderer are untouched. The changes in the usual renderer apply to you too. The direct renderer of this branch was made for Radeon: use the one in `native/`. *Not measured on any RTX card.*
+
+## RX 6000 (RDNA 2)
+
+On by default, nothing to do: FSR 3.1 instead of the newer one (0.94 against 2.24 ms at 1440p), the register work for compute shaders, and compute shaders with more lanes at once where that was faster. For XeSS frame generation add `LARP_XEFG_QUEUE=own`: 2.0 instead of 3.7 ms of the card per real frame. It works with `libxess_fg` 1.3.1.78; with any other version it falls back by itself.
+
+For the largest step, the [direct renderer](DIRECT-RENDERER.md).
+
+## RX 7000 and 9000 (RDNA 3 and 4)
+
+*Not measured.* Most of the register work is **off** by default for you, because these cards have more registers and other rules. The way to find out what your card needs is there: [how to count registers offline](../development/shader-register-pressure.md), on your PC, with your driver, without starting the game. This is where one owner with patience can help everybody who has the same card.
+
+## Intel Arc
+
+*Not measured.* The usual renderer. XeSS is where you would expect it.
+
+## Few cores (4 to 8)
+
+Our PC has 36 slow threads, yours few fast ones, so some of our settings may be **wrong for you**. Start with `LARP_THIN_THREADS=4`, `LARP_SUBRENDER_WORKERS=6`, and `LARP_SEND_AS_PREPARED_PARTS=2` against the defaults. Leave `LARP_THIN_THREADS=12` alone.
+
+## 16 GB of RAM
+
+`LARP_INFLATE_CACHE_MB=256`, no `LARP_LARGE_HEAP_MB`, and `LARP_DSTORAGE_STORE_ZLIB=1` if you have 20 GB free on an SSD: unpacked data then lies on the disk, not in memory. *Not measured on such a PC.* In our comparison the direct renderer held 8.6 GB where the official 1.1.3 held 13.9.
+
+## The set we play with
+
+On the PC above. It is a place to start, not the best for yours.
+
+```text
+LARP_THIN_THREADS=12  LARP_DESCRIPTOR_SINGLE_PASS=1  LARP_OPT_VIEW_MIRROR=1  LARP_THIN_SPIN_US=100
+LARP_SEND_AS_PREPARED_PARTS=6  LARP_SEND_AS_PREPARED_MIN_WEIGHT=64  LARP_TILE_QUEUE=1  LARP_RT_SLAB_HEAPS=0  LARP_CARRIERS=1
+LARP_INFLATE_CACHE_MB=2048  LARP_LARGE_HEAP_MB=6144  LARP_DSTORAGE_STORE_ZLIB=1  LARP_DSTORAGE_ZLIB_CAP_MB=20480
+LARP_XEFG_QUEUE=own  LARP_XEFG_PRESENT_THREAD=1  LARP_XEFG_SMOOTH_MS=12
+```
+
+All of it together was worth 1.4 fps and nearly all of the gain in the 1% low (16.8 without, 26.2 with). The last line is what makes generated pictures come at an even beat: 95% of them where they belong, against 73%.

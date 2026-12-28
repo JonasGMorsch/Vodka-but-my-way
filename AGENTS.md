@@ -19,6 +19,12 @@ Make the problem reproducible and keep the change easy to review. For a local ch
 - For [performance](docs/development/performance.md), compare like-for-like runs, include tails and document confounders. For shader or release work state [cache impact](docs/development/shader-cache.md). Use one normal warm-up for local playtests. Verify a separate warm restart for release.
 - Use "the game" or "the title" in public prose. Do not expose local paths, private reports or unpublished build details.
 
+## Make it faster on the PC you are on
+
+- Asked for more fps, fewer stutters or less RAM? Follow the [improvement loop](docs/improvement-loop/AGENT-GUIDE.md): it starts the game, flies a fixed route, tries one change at a time and keeps what beats the noise.
+- Before any build, check that `clang-cl --version` works in the same window. Without it the C parts are built with a slower compiler, and only a warning says so.
+- Search open and closed pull requests and issues before you propose anything. If it exists, add your measurements there.
+
 ## Command map
 
 ```text
