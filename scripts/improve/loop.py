@@ -128,7 +128,9 @@ def check(o=None):
 
 # ---- one start of the game -------------------------------------------------------------------------------------------------------------------------
 
-def switches(text): return dict(kv.split('=', 1) for kv in re.split(r'[;,\s]+', text) if '=' in kv)
+def switches(text):
+    "NAME=value after NAME=value; a value may hold spaces (a path) and commas (a list)"
+    return {k: v.rstrip('; ,') for k, v in (kv.split('=', 1) for kv in re.split(r'[;,\s]+(?=[A-Za-z_]\w*=)', text.strip()) if '=' in kv)}
 
 
 def words(d): return ' '.join('%s=%s' % x for x in d.items())

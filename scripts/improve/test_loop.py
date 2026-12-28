@@ -13,6 +13,9 @@ class Loop(unittest.TestCase):
     def test_switches(self):
         self.assertEqual(loop.switches('A=1;B=x y=2'), {'A': '1', 'B': 'x', 'y': '2'}); self.assertEqual(loop.switches(''), {}); self.assertEqual(loop.groups_of(['A:', 'B:LARP_X=']), [('A', {}), ('B', {'LARP_X': ''})])
 
+    def test_values_with_spaces_and_commas_stay_whole(self):
+        self.assertEqual(loop.switches(r'exe=C:\Program Files\Vodka\vodka.exe LARP_X=1,2,3; LARP_Y=0;'), {'exe': r'C:\Program Files\Vodka\vodka.exe', 'LARP_X': '1,2,3', 'LARP_Y': '0'})
+
     def test_a_gain_inside_the_scatter_is_none(self):
         self.assertEqual(loop.judge([lap(fps=34), lap(fps=36)], [lap(fps=35), lap(fps=36.2)])[0], 'no change')
         self.assertEqual(loop.judge([lap(fps=34.9), lap(fps=35.1)], [lap(fps=36.4), lap(fps=36.6)])[0], 'kept')
