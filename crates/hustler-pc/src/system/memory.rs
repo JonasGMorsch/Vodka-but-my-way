@@ -123,11 +123,17 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
 // ---- The heap both processors use ----------------------------------------------------------------------------------------------------------
 
 /// It gets memory in pieces of this size. (The card is shown a piece as a whole, which then stays in the computer's memory.) Blocks up to this size lie
-/// in one.
-const PIECE: usize = 64 << 20;
+/// in one. (With 64 MiB 1,536 were in the computer's memory for good and 608 of them had ever been written, for the engine puts single blocks far apart.)
+const PIECE: usize = 16 << 20;
 /// So many pieces behind the last one that is used are there before somebody needs them, if the card is: showing it 16 MiB took up to 90 ms while the
 /// driver was busy with other memory, on a thread that drew, and five threads came for some within half a second of a drive.
+/// (`LARP_PC_HEAP_AHEAD=<n>`: another number, 0: none. The engine puts single blocks far apart, and behind each of them these are made as well.)
 const AHEAD: usize = 2;
+
+fn ahead() -> usize {
+    static AT: OnceLock<usize> = OnceLock::new();
+    *AT.get_or_init(|| std::env::var("LARP_PC_HEAP_AHEAD").ok().and_then(|v| v.trim().parse().ok()).map_or(AHEAD, |n: usize| n.min(16)))
+}
 
 /// It has more addresses than anything the game puts there needs, and a piece of memory from the first time something in it is handed out. That
 /// stays: the card may look at it.
@@ -176,7 +182,7 @@ impl Heap {
                 n = end + 1;
             }
         }
-        let next = (last + AHEAD).min(self.filled.len() - 1);
+        let next = (last + ahead()).min(self.filled.len() - 1);
         if !(last..=next).all(there) {
             let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
             if *wanted < next {
@@ -200,7 +206,7 @@ impl Heap {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
-            for n in (next + 1).saturating_sub(AHEAD)..=next {
+            for n in (next + 1).saturating_sub(ahead())..=next {
                 let _one = self.filling.lock().unwrap_or_else(PoisonError::into_inner);
                 if !self.filled[n].load(Acquire) && pieces::fill(self.at + n * PIECE, ((n + 1) * PIECE).min(self.bytes) - n * PIECE) {
                     self.filled[n].store(true, Release);
@@ -508,7 +514,7 @@ mod tests {
         assert!(heap.used(at + 2 * PIECE + 5, 5 * PIECE) && ends(2) == Some((2, 3)) && ends(5) == Some((3, 6)) && ends(7) == Some((6, 8)));
         assert_eq!((there(), heap.across.load(Relaxed)), (vec![0, 2, 3, 4, 5, 6, 7], 1));
         assert!(heap.used(at + bytes - 16, 16) && is_there(at + bytes - 1) && pieces::around(at + bytes - 1).unwrap().to == at + bytes);
-        assert_eq!(heap.line(), "the heap for both processors has 512 MiB (0 pieces made ahead, 4 waited for), 1 blocks in two pieces of it");
+        assert_eq!(heap.line(), "the heap for both processors has 128 MiB (0 pieces made ahead, 4 waited for), 1 blocks in two pieces of it");
     }
 
     #[test]

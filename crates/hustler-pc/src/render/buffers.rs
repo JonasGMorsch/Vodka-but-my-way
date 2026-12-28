@@ -160,6 +160,8 @@ pub(crate) struct Buffers {
     books: Mutex<Books>,
     /// Those shown where they lie, by object: address and bytes.
     in_place: Mutex<HashMap<usize, (u64, u64)>>,
+    /// How the engine binds each of them, and its flags, for the log: the card reads these over the bus.
+    in_place_as: Mutex<HashMap<usize, [u16; 2]>>,
     /// Is told of the view record a buffer of constants was made with (the device wrote it, not the function that says so for the others).
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
@@ -213,7 +215,7 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, again: Mutex::default(), behind: Mutex::default(), counts: Counts::default(), whys: Mutex::default() }
+        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), in_place_as: Mutex::default(), constants, moved, again: Mutex::default(), behind: Mutex::default(), counts: Counts::default(), whys: Mutex::default() }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -358,6 +360,7 @@ impl Buffers {
                 Ok(true) => {
                     self.counts.shown.fetch_add(1, Relaxed);
                     self.in_place().insert(object, (s.address, s.len));
+                    self.in_place_as.lock().unwrap_or_else(|e| e.into_inner()).insert(object, [s.bind, s.flags]);
                     true
                 }
                 Ok(false) => {
@@ -583,7 +586,26 @@ impl Buffers {
         } + &{
             let [went, not] = c.counted.each_ref().map(|v| n(v) >> 10);
             format!("; counted lists: {went} KiB went, {not} KiB nobody had written did not; behind their ends {} pieces looked at, {} new", n(&c.behind[0]), n(&c.behind[1]))
+        } + &self.in_place_line()
+    }
+
+    /// Those that lie in the computer's memory for both processors now, by how the engine binds them: the card reads them over the bus.
+    fn in_place_line(&self) -> String {
+        let there = self.in_place().clone();
+        let mut kinds: HashMap<[u16; 2], [u64; 2]> = HashMap::new();
+        {
+            let mut all = self.in_place_as.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|object, _| there.contains_key(object));
+            for (object, kind) in all.iter() {
+                let of = kinds.entry(*kind).or_default();
+                of[0] += 1;
+                of[1] += there[object].1;
+            }
         }
+        let mut kinds: Vec<_> = kinds.into_iter().collect();
+        kinds.sort_by_key(|(kind, [_, bytes])| (std::cmp::Reverse(*bytes), *kind));
+        let some = kinds.iter().take(10).map(|([bind, flags], [n, bytes])| format!("{n} of bind {bind:#x} flags {flags:#x} with {} KiB", bytes >> 10)).collect::<Vec<_>>();
+        format!("; read over the bus: {} now ({})", there.len(), some.join(", "))
     }
 }
 
