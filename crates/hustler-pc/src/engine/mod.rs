@@ -21,6 +21,7 @@ mod shared_shader;
 mod tables;
 pub(crate) mod textures;
 mod unheld;
+mod uploads;
 mod upscaler;
 mod watchdog;
 
@@ -86,6 +87,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("the count of what is drawn", scene_queue::install(base)),
             ("the room for recording jobs", phase_room::install(base)),
             ("its watchdog", watchdog::install(base)),
+            ("a list of work that goes on after its end", uploads::install(base)),
         ] {
             if let Err(why) = done {
                 tracing::warn!(why, "direct: {what} is left as it is");
