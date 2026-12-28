@@ -367,6 +367,9 @@ pub(crate) struct Rays {
     on: bool,
     /// Flags a structure is not brought up to date with, though it was built with them.
     not_again: u32,
+    /// It is a Radeon, and one of the RX 6000.
+    radeon: bool,
+    rdna2: bool,
     /// See [`Self::waits`].
     waits: AtomicBool,
     /// `LARP_RT_PREFER_STATIC_TRACE=1`: those of triangles that stay as they are, to be traced fast ([`chosen`]).
@@ -382,6 +385,26 @@ pub(crate) struct Rays {
 unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
+
+static CAREFUL: super::live::Live = super::live::Live::new("LARP_PC_RAYS_CAREFUL");
+static AT_ONCE: super::live::Live = super::live::Live::new("LARP_PC_RAYS_AT_ONCE");
+
+fn updated_on_radeon(top: bool, was: u32, now: u32) -> bool {
+    !top && (was ^ now) & ALLOW_COMPACTION == 0
+}
+
+#[cfg(test)]
+mod radeon_tests {
+    use super::*;
+
+    #[test]
+    fn a_radeon_updates_no_instances_and_nothing_whose_smaller_copy_came_or_went() {
+        let u = ALLOW_UPDATE;
+        assert!(updated_on_radeon(false, u, u) && updated_on_radeon(false, u | ALLOW_COMPACTION, u | ALLOW_COMPACTION));
+        assert!(!updated_on_radeon(true, u, u));
+        assert!(!updated_on_radeon(false, u, u | ALLOW_COMPACTION) && !updated_on_radeon(false, u | ALLOW_COMPACTION, u));
+    }
+}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
@@ -522,6 +545,8 @@ impl Rays {
             least,
             on: std::env::var("LARP_PC_RENDER_RAYS").is_ok_and(|v| v.trim() == "0").not(),
             not_again: if maker(device) == NVIDIA { ALLOW_COMPACTION } else { 0 },
+            radeon: maker(device) == AMD,
+            rdna2: matches!(ids(device), [AMD, card] if larp_shader::emit::rdna2_device(card)),
             fast: std::env::var("LARP_RT_PREFER_STATIC_TRACE").is_ok_and(|v| v.trim() == "1"),
             waits: AtomicBool::new(waits_for(maker(device), std::env::var("LARP_PC_RENDER_RAYS_WAIT").ok().as_deref())),
             structures,
@@ -556,6 +581,21 @@ impl Rays {
     #[cfg(test)]
     pub(super) fn wait(&self, waits: bool) {
         self.waits.store(waits, Relaxed);
+    }
+
+    /// Whether a structure built with the flags `was` may be brought up to date with `now`, by its card. On AMD's a structure of instances is built
+    /// anew instead (the update can stop the card for good), and any other whose smaller copy is wanted now and was not then, or the other way
+    /// round. (From VODKA, GPL-3.0-or-later: VGLALALA and iceboerg00; in this renderer first in VIctory Bogdy 3.2 DELUXE.) `LARP_PC_RAYS_CAREFUL=0`
+    /// (live): neither this nor [`Self::at_once`], as before.
+    pub(super) fn may_be_updated(&self, top: bool, was: u32, now: u32) -> bool {
+        !self.radeon || CAREFUL.get() == Some(0) || updated_on_radeon(top, was, now)
+    }
+
+    /// So many builds run beside each other at the most, if there is a limit. RX 6000 cards are lost in long rows of them; there nothing of ours runs
+    /// beside them either. (VODKA's and VIctory Bogdy's, too.) `LARP_PC_RAYS_AT_ONCE=<n>` (live): another number.
+    pub(super) fn at_once(&self) -> Option<usize> {
+        let most = AT_ONCE.get().map_or(4, |n| n.max(1) as usize);
+        (self.rdna2 && CAREFUL.get() != Some(0)).then_some(most)
     }
 
     /// The flags a structure built with `flags` is brought up to date with.
