@@ -18,8 +18,13 @@ const OWN: u32 = 6;
 const AMDS: u32 = 7;
 /// What has to be among the pick's findings for AMD's.
 const CAN: u8 = 0x40;
-/// The engine's tiles: a side of what it draws is so many pixels, some times.
-const TILE: i32 = 16;
+/// A side of what the engine draws is so many pixels, some times. It counts light in tiles of 16, but draws in multiples of 8 as well: 1920x1080 for
+/// 3840x2160 is two to one both ways, where tiles made 1088 rows of it, 1.985 to one, which upscalers do worse on thin wires and hair. (The user's
+/// idea; VIctory Bogdy 3.2 DELUXE has it so.) `LARP_PC_RENDER_STEP=16`: whole tiles, as before.
+fn step() -> i32 {
+    static STEP: std::sync::LazyLock<i32> = std::sync::LazyLock::new(|| if std::env::var("LARP_PC_RENDER_STEP").is_ok_and(|v| v.trim() == "16") { 16 } else { 8 });
+    *STEP
+}
 
 slots! { O_RENDER_SIZE }
 
@@ -95,9 +100,9 @@ pub(in super::super) fn sharpen(by: f32) {
 }
 
 /// A side of what is drawn for a side of the picture.
-fn side(output: i32, scale: f32) -> i32 {
-    let tiles = (f64::from(output) * f64::from(scale) / f64::from(TILE)).round() as i32;
-    tiles.min(output / TILE).max(1) * TILE
+fn side(output: i32, scale: f32, step: i32) -> i32 {
+    let steps = (f64::from(output) * f64::from(scale) / f64::from(step)).round() as i32;
+    steps.min(output / step).max(1) * step
 }
 
 /// The functions of the console's library that ours stand for, if there is an upscaler behind them.
@@ -291,7 +296,7 @@ extern "system" fn render_size(of: usize, width: *mut i32, height: *mut i32, out
     let Some(fsr) = FSR.get() else { return own };
     // (The player may have changed it since: the engine asks whenever it makes its pictures anew.)
     let scale = crate::scale::wanted().unwrap_or(fsr.scale);
-    let [w, h] = [output_width, output_height].map(|output| side(output, scale));
+    let [w, h] = [output_width, output_height].map(|output| side(output, scale, step()));
     // SAFETY: the engine's places for the answer, which its function has just written.
     unsafe {
         width.write(w);
@@ -347,13 +352,16 @@ mod tests {
 
     #[test]
     fn what_is_drawn_is_whole_tiles_and_never_more_than_the_picture() {
-        let of = |[w, h]: [i32; 2], scale| [side(w, scale), side(h, scale)];
+        let of = |[w, h]: [i32; 2], scale| [side(w, scale, 16), side(h, scale, 16)];
         assert_eq!(of([2560, 1440], 2.0 / 3.0), [1712, 960]);
         assert_eq!(of([2560, 1440], 1.0), [2560, 1440]);
         assert_eq!(of([2560, 1440], 0.5), [1280, 720]);
         // (1080 lines are 67 tiles and a half.)
         assert_eq!(of([1920, 1080], 1.0), [1920, 1072]);
         assert_eq!(of([20, 20], 0.2), [16, 16]);
+        // In steps of 8 half of 2160 and all of 1080 are what they are.
+        let of = |[w, h]: [i32; 2], scale| [side(w, scale, 8), side(h, scale, 8)];
+        assert_eq!([of([3840, 2160], 0.5), of([1920, 1080], 1.0), of([2560, 1440], 0.5)], [[1920, 1080], [1920, 1080], [1280, 720]]);
     }
 
     #[test]
