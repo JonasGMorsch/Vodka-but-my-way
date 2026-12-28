@@ -48,8 +48,15 @@ try {
         $script:n = 0; function Start-Flight { $script:n++ }; function Complete-Flight { @{ run = $null; code = 1; lost = $false; why = '' } }; function Say { }
         $x = Compare-Starts ([pscustomobject]@{ base = ''; logs = $tmp; runs = $tmp }) 't' (Get-Groups 'A:', 'B:') 6 'x'; $script:n, @($x.laps).Count
     } 2, 0
-    Test 'the table is whole' { $r = 'A', 'A', 'B', 'B' | ForEach-Object { Lap @{ v = $_ } }; $t = @((Get-Table $null 't' (Get-Groups 'A:', 'B:') $r) -split "`r`n" | Where-Object { $_ -like '|*' }); $t.Count, (@($t | ForEach-Object { $_.Split('|').Count } | Sort-Object -Unique) -join ',') } 4, '16'
+    Test 'the table is whole' { $r = 'A', 'A', 'B', 'B' | ForEach-Object { Lap @{ v = $_ } }; $t = @((Get-Table $null 't' (Get-Groups 'A:', 'B:') $r) -split "`r`n" | Where-Object { $_ -like '|*' }); $t.Count, (@($t | ForEach-Object { $_.Split('|').Count } | Sort-Object) -join ',') } 8, '11,11,11,11,12,12,12,12'
     Test 'laps held by the screen are named' { [bool](Get-Locked @((Lap @{ fps = 30.02 }), (Lap @{ fps = 29.99 }))), [bool](Get-Locked @((Lap @{ fps = 31 }), (Lap))) } 'True', 'False'
+    Test 'the chain of waits' {
+        # one round of 15 ms, three times: 1 works 4 ms and wakes 2, which works 6 ms and wakes 1, which then sleeps 5 ms by a timer; 3 works beside all the time
+        $rows = New-Object 'Collections.Generic.List[ImproveLoop.Recorder+Row]'; $row = { param($t, $kind, $a, $b, $ip = 0) $x = New-Object ImproveLoop.Recorder+Row; $x.T = $t; $x.Kind = $kind; $x.A = $a; $x.B = $b; $x.Ip = $ip; $rows.Add($x) }
+        & $row 0 0 3 0; & $row 1 0 0 2 1; for ($n = 0; $n -lt 3; $n++) { $t = 100 + 15000 * $n; & $row $t 1 1 0; & $row $t 0 1 0; & $row ($t + 2000) 2 1 0; & $row ($t + 4000) 1 2 1; & $row ($t + 4000) 0 2 0; & $row ($t + 4000) 0 0 1 1; & $row ($t + 10000) 1 1 2; & $row ($t + 10000) 0 1 0; & $row ($t + 10000) 0 0 2 1; & $row ($t + 10001) 0 0 1 1 }
+        $f = New-Object ImproveLoop.TraceFile+Read; $f.From = 100; $f.To = 45101; $f.Hz = 1e6; $f.Rows = $rows; $f.What = @('work'); 1, 2, 3 | ForEach-Object { $f.Names[$_] = "t$_" }; & $row 45100 1 1 0; & $row 45100 0 1 0
+        $c = $f.Walk(100, 45101, 1); [math]::Round($c.Threads[1].OnChain), [math]::Round($c.Threads[2].OnChain), [math]::Round($c.Threads[3].OnChain), [math]::Round($c.Outside), [math]::Round($c.Threads[3].Runs), $f.Presenter([long[]](1000, 16000, 31000)), $c.HandOvers
+    } 12, 18, 0, 15, 45, 3, 9
     Test 'one loop at a time' { $a = Get-Hold "$tmp\l"; $b = Get-Hold "$tmp\l"; $a.Close(); $d = Get-Hold "$tmp\l"; $d.Close(); [bool]$a, [bool]$b, [bool]$d } 'True', 'False', 'True'
     Test 'arguments keep their spaces' { Format-Arguments 'a b', '--x', 'C:\d e\', '' } '"a b" --x "C:\d e\\" ""'
     Test 'what it started ends with it when it is killed' {

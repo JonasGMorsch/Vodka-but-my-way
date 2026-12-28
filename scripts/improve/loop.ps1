@@ -10,6 +10,8 @@ The improvement loop: the PC flies the same route again and again, tries one cha
     .\loop.ps1 status                     is a loop at work, and its last lines; starts nothing
     .\loop.ps1 ab "A:" "B:LARP_X=1"       two or more sets of switches (or builds: "B:exe=C:\path\vodka.exe"), -Starts 6
     .\loop.ps1 laps "A:" "B:LARP_PC_SORT=0"   one start, a switch turned between laps (switches of the direct renderer only), -Laps 9
+    .\loop.ps1 trace                      one start; what each frame waited for, thread by thread, and what ran meanwhile (asks for administrator rights)
+    .\loop.ps1 trace "B:LARP_X=1"         the same with switches; -Thread <name> walks back from that thread; trace -Read <file> reads one again
     .\loop.ps1 route <name> <points.txt>  makes a camera route from points anywhere on the map
     .\loop.ps1 report                     REPORT.md without names of people, PCs or folders, to post
 Read docs/improvement-loop/README.md (people) or docs/improvement-loop/AGENT-GUIDE.md (agents) first. Windows PowerShell 5.1, which every Windows has; nothing to install but VIrage.
@@ -19,7 +21,7 @@ Exit codes: 0 done, 1 nothing measured or something missing, 3 another loop is a
 SPDX-License-Identifier: GPL-3.0-or-later
 #>
 param(
-    [Parameter(Position = 0)][ValidateSet('setup', 'check', 'status', 'noise', 'improve', 'ab', 'laps', 'route', 'report', 'after')][string]$What = 'status',
+    [Parameter(Position = 0)][ValidateSet('setup', 'check', 'status', 'noise', 'improve', 'ab', 'laps', 'trace', 'route', 'report', 'after')][string]$What = 'status',
     [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest = @(),
     # setup
     [string]$Exe, [string]$Game, [string]$Virage, [string]$Work, [string]$Data, [string]$Shaders, [string]$Settings, [string]$Sensors, [string]$Cache, [string]$Name,
@@ -27,7 +29,9 @@ param(
     [ValidateSet('fixed', 'free')][string]$Clock = 'free',      # fixed: turbo off in Windows while the loop flies, put back after it. Steadier numbers
     [switch]$Elevate,                                           # ask for administrator rights for the sensors alone
     # runs
-    [int]$Starts = 6, [int]$Laps = 9, [string]$Track = '', [string]$Group = '', [int]$Most = 99, [string]$Candidates = '', [int]$Hour = 12, [switch]$Status
+    [int]$Starts = 6, [int]$Laps = 9, [string]$Track = '', [string]$Group = '', [int]$Most = 99, [string]$Candidates = '', [int]$Hour = 12, [switch]$Status,
+    # trace
+    [int]$Seconds = 15, [string]$Thread = '', [string]$Read = ''
 )
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
@@ -48,67 +52,7 @@ $CardLost = [regex]"0x887A000[567]|DXGI_ERROR_DEVICE_(REMOVED|HUNG|RESET)|card's
 $script:LogFile = $null                                         # work\loop.log while something flies: for `status`, from any other window
 $script:Turbo = $false
 
-if (-not ('ImproveLoop.Native' -as [type])) {
-    Add-Type -TypeDefinition @'
-using System; using System.Collections.Generic; using System.Globalization; using System.IO; using System.Linq; using System.Runtime.InteropServices; using System.Text;
-namespace ImproveLoop {
-public static class Native {
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr a, string name);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int kind, byte[] info, uint length);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
-    [DllImport("kernel32.dll")] static extern bool GetProcessAffinityMask(IntPtr process, out UIntPtr own, out UIntPtr system);
-    [DllImport("kernel32.dll")] static extern bool SetProcessAffinityMask(IntPtr process, UIntPtr mask);
-    [DllImport("kernel32.dll")] static extern bool SetPriorityClass(IntPtr process, uint priority);
-    [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
-
-    // This process and all it starts end together: if the loop is killed (a time limit, a closed window), Windows closes the game, VIrage and the sensors too.
-    public static bool Together() {
-        IntPtr job = CreateJobObjectW(IntPtr.Zero, null); byte[] limits = new byte[144];       // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-        BitConverter.GetBytes(0x2000).CopyTo(limits, 16);                                       // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        return job != IntPtr.Zero && SetInformationJobObject(job, 9, limits, 144) && AssignProcessToJobObject(job, GetCurrentProcess());
-    }
-
-    // The game inherits priority and threads from whoever starts it, and an agent may be held to a few of them: 7 fps here once.
-    public static void Whole() {
-        UIntPtr own, system; IntPtr me = GetCurrentProcess(); SetPriorityClass(me, 0x20);
-        if (GetProcessAffinityMask(me, out own, out system) && own != system) SetProcessAffinityMask(me, system);
-    }
-
-    // What a log that another program is still writing says since the last look
-    public static string Tail(string path, ref long at) {
-        using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
-            if (f.Length <= at) return ""; f.Seek(at, SeekOrigin.Begin); var b = new byte[f.Length - at]; int n = 0, k;
-            while (n < b.Length && (k = f.Read(b, n, b.Length - n)) > 0) n += k;
-            at += n; return Encoding.UTF8.GetString(b, 0, n);
-        }
-    }
-}
-
-// The moments pictures were handed over, and what frame times follow from them
-public class Presents {
-    readonly List<KeyValuePair<long, string>> rows = new List<KeyValuePair<long, string>>();
-    public Presents(string path) {
-        using (var r = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))) {
-            var head = (r.ReadLine() ?? "").Split(','); int t = Array.IndexOf(head, "qpc_ticks"), c = Array.IndexOf(head, "swap_chain"); string l; long v;
-            while ((l = r.ReadLine()) != null) { var p = l.Split(','); if (t >= 0 && c >= 0 && p.Length > Math.Max(t, c) && long.TryParse(p[t], out v)) rows.Add(new KeyValuePair<long, string>(v, p[c])); }
-        }
-    }
-    // ms between the pictures of the window that shows most of them
-    public double[] Between(long from, long to, double hz) {
-        var g = rows.Where(x => x.Key >= from && x.Key < to).GroupBy(x => x.Value).OrderByDescending(x => x.Count()).FirstOrDefault();
-        if (g == null) return new double[0]; var t = g.Select(x => x.Key).ToArray(); return Enumerable.Range(1, Math.Max(0, t.Length - 1)).Select(i => (t[i] - t[i - 1]) * 1000.0 / hz).ToArray();
-    }
-    // Frame times of the game's own frames: with generated pictures two of them belong to one. generated: 1 yes, 0 look for the beat
-    public static double[] Real(double[] v, int generated) {
-        if (generated == 0) { int e = 0; for (int i = 1; i < v.Length - 1; i++) if (v[i] < .6 * v[i - 1] && v[i] < .6 * v[i + 1]) e++; if (e > .35 * v.Length) generated = 1; }
-        return generated == 1 ? Enumerable.Range(0, v.Length / 2).Select(i => v[2 * i] + v[2 * i + 1]).ToArray() : v;
-    }
-    // 1000 / mean of the slowest share of frames in ms
-    public static double Low(double[] v, double share) { int k = Math.Max(1, (int)(v.Length * share)); return 1000.0 / v.OrderByDescending(x => x).Take(k).Average(); }
-}}
-'@ -ReferencedAssemblies System.Core
-}
+if (-not ('ImproveLoop.Native' -as [type])) { Add-Type -Path (Join-Path $Here 'native.cs') -ReferencedAssemblies System.Core }
 
 function Say([string]$Text) {
     Write-Host "$(Get-Date -Format 'HH:mm:ss') $Text"
@@ -312,6 +256,8 @@ function ConvertTo-Words($Set) { ($Set.Keys | ForEach-Object { "$_=$($Set[$_])" 
 function Join-Sets { $d = [ordered]@{}; foreach ($s in $args) { foreach ($k in $s.Keys) { $d[$k] = $s[$k] } }; $d }
 function Format-Arguments([string[]]$List) { ($List | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ } }) -join ' ' }
 
+function Test-Admin { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+
 # One start: a new game without a save, the route, and out
 function Start-Flight($c, [string]$Label, $Set, [string]$Route) {
     if ($r = @(Get-Running $c)) { Stop-Loop "$($r -join ', ') is running: one game at a time" }
@@ -325,11 +271,10 @@ function Start-Flight($c, [string]$Label, $Set, [string]$Route) {
     $toml = "$($c.work)\$Route.toml"; if (-not (Test-Path -LiteralPath $toml)) { $toml = $Route }
     # Left by a start that was cut off; VIrage refuses to start over it. Such a game may hold its files for a few seconds more.
     for ($i = 0; $i -lt 20 -and (Test-Path "$($c.work)\mods\virage*.dll"); $i++) { try { Remove-Item "$($c.work)\mods\virage*.dll" } catch { Start-Sleep 1 } }
-    $s = @{ c = $c; label = $Label; set = $Set; old = @(Get-ChildItem -LiteralPath $c.runs -Directory | ForEach-Object Name); run = $null; log = $null; at = [long]0; seen = Get-Date; bad = $null; due = Get-Date; load = New-Object Collections.ArrayList }
+    $s = @{ c = $c; label = $Label; set = $Set; old = @(Get-ChildItem -LiteralPath $c.runs -Directory | ForEach-Object Name); run = $null; log = $null; at = [long]0; seen = Get-Date; bad = $null; due = Get-Date; turn = 0; counters = (New-Object ImproveLoop.Counters); load = New-Object Collections.ArrayList; threads = New-Object Collections.ArrayList }
     if ($c.sensors) {
         $a = Format-Arguments '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Here\sensors.ps1", '-Dll', $c.sensors, '-Out', "$($c.logs)\sensors-$Label.csv", '-Process', $c.name       # it ends with the game
-        $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        if ($c.elevate -and -not $admin) { try { Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $a } catch { Say 'no administrator rights for the sensors: this start goes without them' } } else { Start-Process powershell -WindowStyle Hidden -ArgumentList $a }
+        if ($c.elevate -and -not (Test-Admin)) { try { Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $a } catch { Say 'no administrator rights for the sensors: this start goes without them' } } else { Start-Process powershell -WindowStyle Hidden -ArgumentList $a }
     }
     $s.p = Start-Process "$($c.virage)\virage.exe" -PassThru -NoNewWindow -WorkingDirectory $c.virage -RedirectStandardOutput "$($c.logs)\$Label.log" -RedirectStandardError "$($c.logs)\$Label.err.log" -ArgumentList (Format-Arguments '--track', $toml, '--executable', $staged,
         '--game', "$($c.game)\$GameExe", '--title-settings', "$($c.work)\settings\$($c.title)", '--tools', "$($c.virage)\tools", '--runs', $c.runs, '--cache', $c.cache, '--mods-dir', "$($c.work)\mods", '--env-prefix', 'LARP_', '--startup-timeout', '3600',
@@ -343,12 +288,20 @@ function Watch-Flight($s) {
     $c = $s.c; $now = Get-Date
     if ($now -ge $s.due) {
         $s.due = $now.AddSeconds(3); $g = Get-Process -Name $c.name -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 | Select-Object -Last 1       # the largest: while it compiles it has helpers of the same name
-        try { if ($g) { [void]$s.load.Add(@((Get-Now), $g.Id, $g.TotalProcessorTime.TotalMilliseconds, ($g.WorkingSet64 / 1GB))) } } catch { }                  # it ended just now
+        try {
+            if ($g) {
+                $u = $s.counters.Read($g.Id); [void]$s.load.Add((@((Get-Now), $g.Id, $g.TotalProcessorTime.TotalMilliseconds, ($g.WorkingSet64 / 1GB)) + $u) -join ',')
+                if ($s.turn++ % 3 -eq 0) { $q = Get-Now; foreach ($t in [ImproveLoop.Threads]::Of($g)) { [void]$s.threads.Add("$q,$($t.Id),$($t.Ms),$($t.Name)") } }
+            }
+        } catch { }                                                                                # it ended just now
     }
     if (-not $s.log) {
         if (-not $s.run) { $s.run = Get-ChildItem -LiteralPath $c.runs -Directory | Where-Object Name -notin $s.old | Select-Object -Last 1 -ExpandProperty Name }
         if ($s.run -and (Test-Path -LiteralPath "$($c.runs)\$($s.run)\victory.log")) { $s.log = "$($c.runs)\$($s.run)\victory.log"; $s.seen = $now }
         return
+    }
+    if ($s.go -and -not $s.gone -and (Test-Path -LiteralPath "$($c.runs)\$($s.run)\scenario.jsonl")) {
+        $p = [long]0; if ([ImproveLoop.Native]::Tail("$($c.runs)\$($s.run)\scenario.jsonl", [ref]$p).Contains('"name":"flight"')) { if (-not $s.flies) { $s.flies = $now } elseif (($now - $s.flies).TotalSeconds -ge 8) { [IO.File]::WriteAllText($s.go, ''); $s.gone = $true; Say "  recording $Seconds s" } }
     }
     $at = $s.at; $t = [ImproveLoop.Native]::Tail($s.log, [ref]$at); $s.at = $at
     if ($t) { $s.seen = $now; if (-not $s.bad -and ($CardLost.IsMatch($t) -or $t.Contains('panicked at'))) { $s.bad = $now; Say 'the log says that the card or the program is gone' } }
@@ -369,7 +322,7 @@ function Test-Picture($c, [string]$Run) {
 function Complete-Flight($s) {
     $c = $s.c; while (-not $s.p.WaitForExit(1000)) { Watch-Flight $s }
     if (-not $s.run) { $s.run = Get-ChildItem -LiteralPath $c.runs -Directory | Where-Object Name -notin $s.old | Select-Object -Last 1 -ExpandProperty Name }
-    if ($s.load.Count) { [IO.File]::WriteAllLines("$($c.logs)\load-$($s.label).csv", [string[]](@('qpc,process,cpu_ms,ram_gb') + @($s.load | ForEach-Object { $_ -join ',' }))) }
+    if ($s.load.Count) { [IO.File]::WriteAllLines("$($c.logs)\load-$($s.label).csv", [string[]](@('qpc,process,cpu_ms,ram_gb,clock,q3d,qcompute,qcopy,vram_gb') + $s.load)); [IO.File]::WriteAllLines("$($c.logs)\threads-$($s.label).csv", [string[]](@('qpc,id,ms,name') + $s.threads)) }
     $log = "$($c.runs)\$($s.run)\victory.log"; $lost = [bool]($s.run -and (Test-Path -LiteralPath $log) -and $CardLost.IsMatch([IO.File]::ReadAllText($log)))
     [IO.File]::AppendAllText("$($c.logs)\starts.csv", ('{0:yyyy-MM-dd HH:mm},{1},{2},{3},{4},"{5}"' -f (Get-Date), $s.label, $s.run, $s.p.ExitCode, $(if ($lost) { 'CARD LOST' }), (ConvertTo-Words $s.set)) + "`r`n")
     Test-Picture $c $s.run
@@ -392,14 +345,16 @@ function Read-Run($c, [string]$Run, [string]$Label) {
     if (-not $bounds) { return }
     $P = New-Object ImproveLoop.Presents "$D\presents.csv"; $lines = if (Test-Path -LiteralPath "$D\victory.log") { [IO.File]::ReadAllLines("$D\victory.log") } else { @() }
     $gen = [int](@($lines | Where-Object { $_.Contains(' generated') } | ForEach-Object { if ($_ -match 'frames shown, (\d+) generated') { [int]$Matches[1] } } | Select-Object -Last 1)[0] -gt 100)
-    $K = @(if (Test-Path -LiteralPath "$($c.logs)\load-$Label.csv") { Import-Csv -LiteralPath "$($c.logs)\load-$Label.csv" }); $n = 0
+    $loads = @(if (Test-Path -LiteralPath "$($c.logs)\load-$Label.csv") { Import-Csv -LiteralPath "$($c.logs)\load-$Label.csv" }); $n = 0
     foreach ($l in $bounds) {
         $n++; $v = [ImproveLoop.Presents]::Real($P.Between($l[0], $l[1], $hz), $gen); if ($v.Length -lt 50) { continue }
         $sum = ($v | Measure-Object -Sum).Sum; $r = @{ label = $Label; run = $Run; lap = $n; fps = 1000 * $v.Length / $sum; low1 = [ImproveLoop.Presents]::Low($v, .01); low01 = [ImproveLoop.Presents]::Low($v, .001)
             longest = ($v | Measure-Object -Maximum).Maximum; over50 = @($v | Where-Object { $_ -gt 50 }).Count; under30 = 100 * ($v | Where-Object { $_ -gt 33.4 } | Measure-Object -Sum).Sum / $sum }
-        $near = @($K | Where-Object { [long]$_.qpc -ge $l[0] - 5 * $hz -and [long]$_.qpc -le $l[1] + 5 * $hz } | Group-Object process | Sort-Object Count | Select-Object -Last 1 | ForEach-Object Group)
+        $near = @($loads | Where-Object { [long]$_.qpc -ge $l[0] - 5 * $hz -and [long]$_.qpc -le $l[1] + 5 * $hz } | Group-Object process | Sort-Object Count | Select-Object -Last 1 | ForEach-Object Group)
         $x = Get-Between $near $l[0]; $y = Get-Between $near $l[1]; if ($null -ne $x -and $null -ne $y) { $r.cpu = ($y - $x) / $v.Length }
         $r.ram = Get-Mean ($near | Where-Object { [long]$_.qpc -ge $l[0] -and [long]$_.qpc -le $l[1] } | ForEach-Object { [double]$_.ram_gb })
+        $in = @($near | Where-Object { [long]$_.qpc -ge $l[0] -and [long]$_.qpc -le $l[1] }); foreach ($k in 'clock', 'q3d', 'qcompute', 'qcopy', 'vram_gb') { $r[$k] = Get-Mean ($in | ForEach-Object { if ("$($_.$k)") { [double]$_.$k } }) }
+        $r.threads = Get-Busiest "$($c.logs)\threads-$Label.csv" $l[0] $l[1] $hz
         Add-Sensors $c $r $l[0] $l[1] $hz; Add-Waits $lines $r $l[0] $l[1] $hz; $r
     }
 }
@@ -409,11 +364,19 @@ function Get-Between($Rows, [long]$T) {
     for ($i = 1; $i -lt $Rows.Count; $i++) { $a = $Rows[$i - 1]; $b = $Rows[$i]; if ([long]$a.qpc -le $T -and $T -le [long]$b.qpc) { return [double]$a.cpu_ms + ($T - [long]$a.qpc) * ([double]$b.cpu_ms - [double]$a.cpu_ms) / ([long]$b.qpc - [long]$a.qpc) } }
 }
 
+# the threads that work most in a lap, in % of one processor thread
+function Get-Busiest([string]$File, [long]$From, [long]$To, [double]$Hz) {
+    if (-not (Test-Path -LiteralPath $File)) { return }; $a = @{}; $b = @{}
+    foreach ($l in [IO.File]::ReadLines($File)) { $q, $id, $ms, $n = $l.Split(','); if ($q -match '^\d' -and [long]$q -ge $From -and [long]$q -le $To) { $v = @([long]$q, [double]$ms, $n); if (-not $a.ContainsKey($id)) { $a[$id] = $v }; $b[$id] = $v } }
+    ($b.Keys | Where-Object { $b[$_][0] -gt $a[$_][0] } | ForEach-Object { [pscustomobject]@{ name = $(if ($b[$_][2]) { $b[$_][2] } else { "thread $_" }); share = 100 * ($b[$_][1] - $a[$_][1]) / (($b[$_][0] - $a[$_][0]) * 1000 / $Hz) } } |
+        Sort-Object share -Descending | Select-Object -First 4 | ForEach-Object { '{0} {1:0}' -f $_.name, $_.share }) -join ', '
+}
+
 function Add-Sensors($c, $r, [long]$From, [long]$To, [double]$Hz) {
     $f = "$($c.logs)\sensors-$($r.label).csv"; if (-not (Test-Path -LiteralPath $f)) { return }
     $l = @(Get-Content -LiteralPath $f -Encoding UTF8); if ($l.Count -lt 3) { return }
     $h = $l[0].TrimStart([char]0xFEFF).Split(','); $rows = @($l[1..($l.Count - 1)] | ForEach-Object { , $_.Split(',') } | Where-Object { $_.Count -eq $h.Count -and [double]$_[0] * $Hz / 1e7 -ge $From -and [double]$_[0] * $Hz / 1e7 -le $To })
-    foreach ($m in @('cpu_w', 'CPU Package\|Power'), @('cpu_load', 'CPU Total\|Load'), @('busiest', 'CPU Core Max\|Load'), @('gpu_w', 'GPU (Package|Core|Power)\|Power'), @('gpu_load', 'GPU Core\|Load')) {
+    foreach ($m in @('cpu_w', 'CPU Package\|Power'), @('cpu_load', 'CPU Total\|Load'), @('busiest', 'CPU Core Max\|Load'), @('gpu_w', 'GPU (Package|Core|Power)\|Power'), @('gpu_mhz', 'GPU Core\|Clock')) {
         $i = 0..($h.Count - 1) | Where-Object { $h[$_] -match $m[1] } | Select-Object -First 1; if ($null -ne $i) { $r[$m[0]] = Get-Mean ($rows | ForEach-Object { if ($_[$i] -and [double]$_[$i]) { [double]$_[$i] } }) }
     }
 }
@@ -432,14 +395,19 @@ function Add-Waits($Lines, $r, [long]$From, [long]$To, [double]$Hz) {
 
 function Get-Table($c, [string]$Title, $Groups, $R) {
     $f = { param($x, $d = 1) if ($null -eq $x) { '-' } else { ([double]$x).ToString("F$d") } }
-    $T = @('', "### $(Get-Date -Format 'yyyy-MM-dd HH:mm'), $Title", '', '| setting | laps | fps | 1% low | 0.1% low | longest ms | frames over 50 ms | processor ms a frame | processor W | load % | busiest thread % | RAM GB | card W | card works, gaps (ms a frame) |', ('|' + '---|' * 14))
+    $T = @('', "### $(Get-Date -Format 'yyyy-MM-dd HH:mm'), $Title", '', '| setting | laps | fps | 1% low | 0.1% low | longest ms | frames over 50 ms | processor ms a frame | card works, gaps (ms a frame) |', ('|' + '---|' * 9))
+    $U = @('', '| setting | processor GHz | load % | busiest core % | processor W | RAM GB | card: drawing, compute, copy queue % | MHz | W | memory GB |', ('|' + '---|' * 10)); $base = $script:Nominal
+    if (-not $base) { $base = $script:Nominal = (Get-CimInstance Win32_Processor | Select-Object -First 1).MaxClockSpeed / 1000 }
     foreach ($g in $Groups) {
-        $q = @($R | Where-Object { $_.v -eq $g.name }); if (-not $q) { continue }; $a = { param($k, $d = 1) & $f (Get-Mean ($q | ForEach-Object { $_[$k] })) $d }
-        $T += "| $($g.name) | $($q.Count) | $(& $a fps) | $(& $a low1) | $(& $a low01) | $(& $a longest 0) (worst $(& $f ($q | ForEach-Object { $_.longest } | Measure-Object -Maximum).Maximum 0)) | $(& $a over50) | $(& $a cpu 0) | $(& $a cpu_w 0) | $(& $a cpu_load 0) | $(& $a busiest 0) | $(& $a ram) | $(& $a gpu_w 0) | $(& $a card), $(& $a gaps) |"
+        $q = @($R | Where-Object { $_.v -eq $g.name }); if (-not $q) { continue }; $a = { param($k, $d = 1) & $f (Get-Mean ($q | ForEach-Object { $_[$k] })) $d }; $ghz = Get-Mean ($q | ForEach-Object { if ($_.clock) { $_.clock * $base / 100 } })
+        $T += "| $($g.name) | $($q.Count) | $(& $a fps) | $(& $a low1) | $(& $a low01) | $(& $a longest 0) (worst $(& $f ($q | ForEach-Object { $_.longest } | Measure-Object -Maximum).Maximum 0)) | $(& $a over50) | $(& $a cpu 0) | $(& $a card), $(& $a gaps) |"
+        $U += "| $($g.name) | $(& $f $ghz 2) | $(& $a cpu_load 0) | $(& $a busiest 0) | $(& $a cpu_w 0) | $(& $a ram) | $(& $a q3d 0), $(& $a qcompute 0), $(& $a qcopy 0) | $(& $a gpu_mhz 0) | $(& $a gpu_w 0) | $(& $a vram_gb) |"
     }
+    $T += $U
     $T += ''; foreach ($g in $Groups) { $T += "- **$($g.name)**: ``$(if ($g.set.Count) { ConvertTo-Words $g.set } else { 'as it is' })``" }
     $T += '- each lap, in the order flown (fps / 1% low): ' + (($R | ForEach-Object { '{0} {1:0.0} / {2:0.0}' -f $_.v, $_.fps, $_.low1 }) -join ', ')
     foreach ($g in $Groups) { $q = $R | Where-Object { $_.v -eq $g.name -and $_.held } | Sort-Object { $_.longest } | Select-Object -Last 1; if ($q) { $T += "- in the long frames of $($g.name), ms of all threads: $($q.held)" } }
+    foreach ($g in $Groups) { $q = $R | Where-Object { $_.v -eq $g.name -and $_.threads } | Select-Object -Last 1; if ($q) { $T += "- busiest threads of $($g.name), % of one processor thread: $($q.threads)" } }
     ($T -join "`r`n") + "`r`n"
 }
 
@@ -532,6 +500,40 @@ function Invoke-Compare {
     Save-Result $c $title $G $x.laps $extra; if (-not $x.laps) { Stop-Loop '' }
 }
 
+# What the frames of a recorded stretch hang on, walked back from the thread that hands over the pictures and from the one that works most (or from -Thread)
+function Get-TraceText($File, $Presents, [string]$From) {
+    $rec = [ImproveLoop.TraceFile]::Load($File); $lines = @(); $m = [long[]]@(); $sec = ($rec.To - $rec.From) / $rec.Hz; $frames = 0
+    if ($Presents) { $shown = New-Object ImproveLoop.Presents $Presents; $m = $shown.Moments($rec.From, $rec.To); $frames = [ImproveLoop.Presents]::Real($shown.Between($rec.From, $rec.To, $rec.Hz), 0).Length }
+    if ($frames -lt 2) { $lines += 'no pictures in this stretch: figures are for each second, not for each frame'; $frames = $sec }
+    $lines += '{0:0.0} s recorded, {1:0} frames of {2:0.0} ms. Everything below in ms a frame.' -f $sec, $frames, ($sec * 1000 / $frames)
+    $busy = $rec.Walk($rec.From, $rec.To, 0); $starts = @(if ($From) { $rec.Names.GetEnumerator() | Where-Object Value -like "*$From*" | Select-Object -First 1 | ForEach-Object Key } else { $rec.Presenter($m); $busy.Start }) | Where-Object { $_ } | Select-Object -Unique
+    if (-not $starts) { $lines += "no thread is called $From" }; $f = { param($v) ($v / $frames).ToString('0.00') }
+    foreach ($id in $starts) {
+        $c = $rec.Walk($rec.From, $rec.To, $id); $lines += '', "**The chain behind $($c.Threads[$id].Name)**$(if (-not $From) { if ($id -eq $busy.Start) { ' (works most)' } else { ' (hands over the pictures)' } })", '', "- threads work one after the other: $(& $f $c.Runs)", "- waits that no thread of the game ended (the card, a timer, a file, Windows): $(& $f $c.Outside)",
+            "- ready, but no processor was free or it had to wake up first: $(& $f $c.Ready)", "- taken off its processor by something else: $(& $f $c.Taken)", "- $([math]::Round($c.HandOvers / $frames)) times a frame one thread waits for the next", '', '| thread on the chain | ms a frame | what it ran |', '|---|---|---|'
+        $lines += $c.Threads.Values | Where-Object { $_.OnChain -gt .1 * $frames } | Sort-Object OnChain -Descending | Select-Object -First 12 | ForEach-Object { "| $($_.Name) | $(& $f $_.OnChain) | $(($_.What.GetEnumerator() | Where-Object { $_.Key -and $_.Value -gt .05 * $frames } | Sort-Object Value -Descending | Select-Object -First 4 | ForEach-Object { "$($_.Key -replace '\|', '/') $(& $f $_.Value)" }) -join '; ') |" }
+    }
+    $lines += '', '| all threads: name | works | waits for a processor | times a frame it is woken |', '|---|---|---|---|'
+    $lines += $busy.Threads.Values | Sort-Object Runs -Descending | Select-Object -First 16 | ForEach-Object { "| $($_.Name) | $(& $f $_.Runs) | $(& $f $_.Ready) | $(($_.Switches / $frames).ToString('0.0')) |" }
+    $lines -join "`r`n"
+}
+
+function Invoke-Trace {
+    $c = Get-Config
+    if ($Read) { $f = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Read); $p = "$f.presents.csv"; Get-TraceText $f $(if (Test-Path -LiteralPath $p) { $p }) $Thread; return }
+    $sets = @(if ($Rest) { $Rest | ForEach-Object { $n, $x = $_ -split ':', 2; @{ name = $n; set = (ConvertFrom-Switches "$x") } } } else { @{ name = 'A'; set = [ordered]@{} } }); $route = $(if ($Track) { $Track } else { $c.track }); Enter-Loop $c; $tag = New-Tag $c 'trace'; $good = @(); $text = ''; $i = 0
+    foreach ($g in $sets) {
+        $label = "$tag-$i-$($g.name -replace '\W')"; $i++; $go = "$($c.logs)\$label.go"; $out = "$($c.logs)\$label.trace"; $program = $(if ($g.set.Contains('exe')) { $g.set['exe'] } else { $c.exe }); Say "${label}: one start with a trace"
+        $a = Format-Arguments '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Here\trace.ps1", '-Process', $c.name, '-Go', $go, '-Out', $out, '-Pdb', (Split-Path $program), '-Seconds', "$Seconds"
+        try { if (Test-Admin) { Start-Process powershell -WindowStyle Hidden -ArgumentList $a } else { Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $a } } catch { Stop-Loop 'a trace needs administrator rights, and Windows did not give them' }
+        $s = Start-Flight $c $label (Join-Sets (ConvertFrom-Switches $c.base) @{ LARP_CARD_TIMES = '1' } $g.set) $route; $s.go = $go; $x = Complete-Flight $s; for ($k = 0; $k -lt 30 -and -not (Test-Path "$out*"); $k++) { Start-Sleep 1 }
+        if (-not (Test-Path -LiteralPath $out)) { Say "  no trace: $(Get-Content "$out.txt" -ErrorAction SilentlyContinue)  $($x.why)"; continue }
+        Copy-Item -LiteralPath "$($c.runs)\$($x.run)\presents.csv" "$out.presents.csv"; foreach ($r in @(Read-Run $c $x.run $label)) { $r.v = $g.name; $good += $r }; $text += "`r`n#### $($g.name): what the frames wait for`r`n`r`n" + (Get-TraceText $out "$out.presents.csv" $Thread) + "`r`n"
+        Say "  $out"
+    }
+    if (-not $text) { Stop-Loop '' }; Save-Result $c "${tag}: traced, route $route (tracing costs a little: compare these fps with nothing)" $sets $good $text
+}
+
 function Invoke-Noise {
     $c = Get-Config; Enter-Loop $c; $tag = New-Tag $c 'noise'; $G = @(@{ name = 'A'; set = [ordered]@{} }, @{ name = 'same'; set = [ordered]@{} }); $x = Compare-Starts $c $tag $G 4 $c.track; $m = $x.laps | ForEach-Object { $_.fps } | Measure-Object -Minimum -Maximum
     Save-Result $c "${tag}: the same build and switches four times" $G $x.laps $(if ($m.Count -gt 1) { "- **Nothing smaller than $(($m.Maximum - $m.Minimum).ToString('0.0')) fps is a result on this PC** (the largest difference between two equal starts)" } else { '- not enough laps' })
@@ -586,7 +588,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }             # test-loop.ps1
 $code = 0
 try {
     switch ($What) {
-        'setup' { Invoke-Setup } 'check' { if (-not (Test-Setup (Get-Config))) { $code = 1 } } 'status' { Show-Status } 'noise' { Invoke-Noise } 'improve' { Invoke-Improve } 'ab' { Invoke-Compare } 'laps' { Invoke-Compare }
+        'setup' { Invoke-Setup } 'check' { if (-not (Test-Setup (Get-Config))) { $code = 1 } } 'status' { Show-Status } 'noise' { Invoke-Noise } 'improve' { Invoke-Improve } 'ab' { Invoke-Compare } 'laps' { Invoke-Compare } 'trace' { Invoke-Trace }
         'route' { Invoke-Route } 'report' { Invoke-Report } 'after' { Invoke-After }
     }
 } catch { if ($_.Exception.Message -match '^exit:(\d+)$') { $code = [int]$Matches[1] } else { Say "failed: $_`r`n$($_.ScriptStackTrace)"; $code = 1 } }

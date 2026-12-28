@@ -21,6 +21,7 @@ You are asked to make the game run better on this PC. This is the way that worke
 
 - **Start it in the background, without a time limit.** One start takes about 2 minutes, a candidate 10 to 14, the first compile up to an hour. `improve -Most 1` does one candidate and ends. If your harness cuts it off all the same, nothing stays behind: the game, VIrage and the loggers end with it, and the next `improve` goes on.
 - **It never waits for a key.** `setup` takes everything as options (`setup -?`); if one is missing it says which and ends.
+- Every result has a second table: the processor's real clock, how busy the card's drawing, compute and copy queues were, memory of both, and the busiest threads. Watts, load and the card's clock need `-Sensors`.
 - `loop.ps1 status` tells from anywhere whether a loop is at work and its last lines. Do not start a second one; it refuses (exit code 3). Exit code 1: nothing measured or something missing, and the last line says what.
 - To read by program: `improve-state.json` (each verdict with its numbers), `RESULTS.md`, `loop.log`, and in `logs` the raw figures of each start, all in the results folder.
 - A hang ends by itself after two silent minutes, a lost card or a crash after ten seconds.
@@ -62,7 +63,19 @@ measure the noise -> find what the worst frames wait for -> change that one thin
 - who had to finish that, and what did *that* wait for?
 - go on to the end of the chain. The cause is there, and it was often a wait of our own, not slow work.
 
-The loop's table begins with it: the card's working time and gaps, and the line *in the long frames* with what all threads did there (direct renderer). Windows' own traces show the rest (`wpr -start CPU -start GPU`, or `xperf` with context switches and ready threads). The program's log helps too: `LARP_CARD_TIMES=1` for the translating renderer, `LARP_PC_RENDER_TIMES=1` for the direct one. Trace into memory, 20 to 30 seconds, one time; the same trace answers many questions.
+The loop's table begins with it: the card's working time and gaps, and the line *in the long frames* with what all threads did there (direct renderer). Then:
+
+```powershell
+.\scripts\improve\loop.ps1 trace
+```
+
+flies one lap and records 15 seconds of it: every switch between threads, who woke whom, and 1,000 samples a second of what runs. It goes to memory first and ends as one file of a few MB a second in `logs`. You get two chains, walked back from the thread that hands over the pictures and from the one that works most:
+
+- **threads work one after the other:** the way to shorten a frame is here, in the threads and functions with the most ms *on the chain*. A thread that works much but is not on it holds up nobody;
+- **waits that no thread of the game ended:** large, and the card's queues near 100%: the card is the limit. Large, and the queues are not busy: look for a wait of our own, a file or a timer;
+- **ready, but no processor was free:** too many threads for this PC. Try fewer (`-Group cpu`).
+
+`trace -Thread <name>` starts from another thread, `trace -Read <file>` reads a recording again without starting the game, `-Seconds 30` records longer. Function names need the build's `.pdb` beside it; "the game's own code" has none. **It needs administrator rights,** and Windows asks for them when it begins: tell the person first. Do not compare the fps of a traced lap with others. For stacks, Windows' own `wpr` and its Performance Analyzer remain the better tool.
 
 **3. A candidate.** Prefer a switch that exists: add it to `scripts/improve/candidates.json` with what you expect and why. New code goes behind a switch of its own, off by default, so that one build can compare both. **Put a whole batch into one build**; each new build costs a compile and a warm-up.
 
