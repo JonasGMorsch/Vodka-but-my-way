@@ -124,6 +124,8 @@ mod unmapped_side;
 #[cfg(test)]
 mod triangles_cost;
 #[cfg(test)]
+mod same;
+#[cfg(test)]
 mod spilled;
 
 pub(crate) use files::Landing;
