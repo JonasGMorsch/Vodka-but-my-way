@@ -1520,7 +1520,7 @@ impl Recorder {
                                 bytes.push_str(&format!("{letter}{slot}.{entry} at {address:#x}, {len:#x} bytes\n"));
                                 bytes.push_str(&r.bytes_at(address, len));
                                 if letter == "b" {
-                                    bytes.push_str(&r.views.named_in(address, len));
+                                    bytes.push_str(&r.views.named_in(address, len, |slot| r.of_record(get::<u64>(r.engine.views) + 32 * u64::from(slot))));
                                 }
                             }
                         }

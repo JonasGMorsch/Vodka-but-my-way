@@ -342,6 +342,9 @@ impl Recorder {
             } else {
                 self.bytes(to, from)
             };
+            if std::env::var_os("LARP_PC_FILES_DUMP").is_some() {
+                self.say_copy(to, from, &done);
+            }
             match done {
                 Ok(()) => r.counts.copies.fetch_add(1, Relaxed),
                 Err(why) => return r.why(&format!("a copy: {why}")),
@@ -363,6 +366,28 @@ impl Recorder {
                 let what = format!("copy {} <- {}", of(to), of(from));
                 self.note(|| what);
             }
+        }
+    }
+
+    /// Tests: says what is copied into a texture whose sides are no powers of two, or that is compressed.
+    unsafe fn say_copy(&self, to: usize, from: usize, done: &Result<(), String>) {
+        // SAFETY: the caller's.
+        unsafe {
+            let of = |end: usize| {
+                let object = get::<usize>(end + end::OBJECT);
+                match resources::what(get(object + 0x20)) {
+                    Some(What::Texture { desc, address }) => Some((Shape::of(&desc), address)),
+                    _ => None,
+                }
+            };
+            let Some((shape, address)) = of(to) else { return };
+            if !compressed(pc_format(shape.format)) && shape.width.is_power_of_two() {
+                return;
+            }
+            let processor = get::<i32>(from) == 1;
+            let source = if processor { "the processor's rows".to_owned() } else { format!("{:?}", of(from)) };
+            let boxes = (get::<[u32; 6]>(to + end::BOX), get::<[u32; 6]>(from + end::BOX), get::<u32>(to + end::PART), get::<u32>(from + end::PART));
+            tracing::info!("COPY frame {} list {} into {address:#x} {shape:?} from {source} {boxes:?} {done:?}", self.shared().space.frames(), self.number);
         }
     }
 

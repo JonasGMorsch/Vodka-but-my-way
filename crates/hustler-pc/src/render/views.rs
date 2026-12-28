@@ -605,7 +605,7 @@ impl Views {
     }
 
     /// Tests: what the slots show whose numbers stand in a program's constants (it takes those views by their number alone).
-    pub(crate) fn named_in(&self, address: u64, bytes: u64) -> String {
+    pub(crate) fn named_in(&self, address: u64, bytes: u64, record: impl Fn(u32) -> String) -> String {
         let mut there = vec![0u8; bytes.min(4096) as usize & !3];
         if !super::files::copied(address, &mut there) {
             return format!("nothing readable at {address:#x}\n");
@@ -622,6 +622,12 @@ impl Views {
             };
             let file = self.files.said_of(slot);
             if ours.is_empty() && file == "of nobody's" {
+                // (Small numbers and floats are in constants too: only what the engine has a record of.)
+                let said = record(slot);
+                if slot > 64 && slot < 400_000 && !said.starts_with("nothing") {
+                    let waits = self.unborn().iter().find_map(|(o, all)| all.iter().find(|v| v.slot == slot).map(|v| format!("waits for {o:#x} {:?}", Shape::of(&v.shape))));
+                    text.push_str(&format!("  word {n} (row {}.{}): slot {slot}: record {said}, turn {}, {}\n", n / 4, n % 4, self.turns[slot as usize].load(Relaxed), waits.unwrap_or_default()));
+                }
                 continue;
             }
             text.push_str(&format!("  word {n} (row {}.{}): slot {slot}: {ours} {file} -> {}\n", n / 4, n % 4, self.files.dump_slot(slot)));
