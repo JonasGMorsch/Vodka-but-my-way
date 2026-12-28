@@ -4,7 +4,7 @@
     python make_pack.py --lists <cache>/pipelines --card rdna2 --base-maker <their make-pack.exe> --base-choice <their amd-choice.txt> --maker <our make-pack.exe> --shaders <shader-replace> --out <folder>
 
 --lists       `created-pipelines.bin` and `created-shaders.bin`, which a drive with the usual renderer writes down (loop.py keeps them in <work>/cache/pipelines)
---base-maker  make-pack of Hustler AMD (GPL-3.0-or-later). Our translator refuses 57 programs, most of them trace rays; theirs makes them. docs/improvement-loop/DIRECT-RENDERER.md says how to build it
+--base-maker  make-pack of Hustler AMD (GPL-3.0-or-later). Our translator refuses some 50 programs, most of them trace rays; theirs makes them. docs/improvement-loop/DIRECT-RENDERER.md says how to build it
 --maker       ours: cargo build --release -p hustler-pack
 Steps: 1. theirs makes all programs. 2. Ours makes all it can anew, over them. 3. The 14 readers of the lighting's tile list get its writer's layout (without this: striped shadows).
 4. The forms for joined draws (optional: about 0.3 to 0.5 fps on an RX 6800). About 10 minutes on 32 threads, 2 GB of disk. Each step is left out if its result is there.

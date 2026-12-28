@@ -307,9 +307,10 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
         let (bytes, rows) = read.unwrap();
         Shot { size: SIZE, format: FORMAT, pitch: rows.RowPitch as usize, rows: mapped(&bytes).unwrap(), white }
     };
-    // 100 nits are 0.50808 of the scale, in every colour.
+    // 100 nits are 0.50808 of the scale, in every colour: 519.8 of 1023, and an RX 6800 writes 519.
     let shot = drawn(100.0, &under, true, Some(&over));
-    assert_eq!(ten(at(&shot, 0, 0)), [520; 3], "white");
+    let white = ten(at(&shot, 0, 0));
+    assert!(white.iter().all(|c| (519..=520).contains(c)), "white: {white:?}");
     // Seen as an ordinary screen shows it, the interface has its own colours again, and the picture is as it was where nothing covers it.
     let seen = plain(&shot).unwrap();
     for (x, c) in colours.iter().enumerate().take(4) {
@@ -335,7 +336,8 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
     assert!(near(ten(at(&shot, 4, 2)), want, 2), "{:?} for {want:?}", ten(at(&shot, 4, 2)));
     // A picture that is not made for such a screen (its menus while it starts) is brought there as well.
     let shot = drawn(100.0, &over, false, None);
-    assert_eq!(ten(at(&shot, 0, 0)), [520; 3]);
+    let white = ten(at(&shot, 0, 0));
+    assert!(white.iter().all(|c| (519..=520).contains(c)), "white: {white:?}");
     // And on an ordinary screen nothing is done to anything.
     let shot = drawn(0.0, &under, false, None);
     assert_eq!(at(&shot, 7, 3), scene(7, 3));

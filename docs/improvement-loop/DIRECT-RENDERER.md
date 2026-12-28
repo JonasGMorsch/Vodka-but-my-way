@@ -8,6 +8,7 @@ Experimental and off by default (`LARP_DIRECT=1`). It draws from the engine's ow
 
 - **On 27 December it lost the graphics card six times** (`0x887A0006`): four in 72 automatic starts and twice in play. One way it happens is found and closed since: a program that read a place of a reserved buffer without memory. Whether that was all of it is not proven. Save often. If it happens, send the log.
 - Never tried on RX 7000, RX 9000, or any NVIDIA or Intel card.
+- The files we play with were made on 26 December with the steps below. Files made anew with the script of this branch have all the same programs, but about a third of them in a newer translation, **and those we have not seen in the game yet.** Look at the picture first.
 
 ## Make the shader files, once
 
@@ -15,7 +16,7 @@ They hold the game's programs, so they are made on your PC from your copy. **Nev
 
 **1. Drive once with the usual renderer.** `loop.py noise` does. The lists of shaders are then in `<results folder>/cache/pipelines`.
 
-**2. Build the two pack makers.** Ours cannot make 57 programs, most of them for rays; Hustler AMD's can.
+**2. Build the two pack makers.** Ours cannot make some 50 programs, most of them for rays; Hustler AMD's can.
 
 ```powershell
 cargo build --release --locked -p hustler-pack
