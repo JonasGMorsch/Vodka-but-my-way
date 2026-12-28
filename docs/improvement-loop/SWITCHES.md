@@ -25,7 +25,7 @@
 
 | Switch | If you set nothing | What we found | Try |
 |---|---|---|---|
-| `LARP_LARGE_HEAP_MB` * | off | 2 MiB pages: 1.5 to 3% less processor time. Takes the 6 GB whether they are needed or not; not tested by itself with the direct renderer. Needs the right to lock pages | `6144` from 32 GB on |
+| `LARP_LARGE_HEAP_MB` * | off | 2 MiB pages: 1.5 to 3% less processor time. The direct renderer wrote 685 MB of the 6 GB. Needs the right to lock pages | usual renderer `6144` from 32 GB on, direct renderer `1024` |
 | `LARP_LARGE_TITLE_HEAPS`, `LARP_LARGE_CODE_PAGES` | on; data only | The same for the game's own memory: 38.0 against 37.8 fps | `0` if RAM is short |
 | `LARP_INFLATE_CACHE_MB` * | by RAM: 2048 from 48 GB on, 512, 192 | Unpacked files kept in RAM (usual renderer only). 2 GB against 12, with the store on the SSD: 37.6 against 37.2 fps, fewer long frames, 10 GB less RAM | 256 with 16 GB, 2048 with 64 |
 | `LARP_UPLOAD_READY_MB` * | 1024, less if little is free | Memory for uploads made in the menu, not during play | `0` with 16 GB |

@@ -50,7 +50,7 @@ Our PC has 36 slow threads, yours few fast ones, so some of our settings may be 
 
 ## 16 GB of RAM
 
-`LARP_INFLATE_CACHE_MB=256`, no `LARP_LARGE_HEAP_MB`, and `LARP_DSTORAGE_STORE_ZLIB=1` if you have 20 GB free on an SSD: unpacked data then lies on the disk, not in memory. *Not measured on such a PC.* The panel leaves out memory in large pages; the loop's table counts it. With the set below we use 2 to 4 GB *more* than the release, so do not copy it to such a PC.
+`LARP_INFLATE_CACHE_MB=256`, no `LARP_LARGE_HEAP_MB`, and `LARP_DSTORAGE_STORE_ZLIB=1` if you have 20 GB free on an SSD: unpacked data then lies on the disk, not in memory. *Not measured on such a PC.* The panel leaves out memory in large pages; the loop's table counts it. With the set below the usual renderer uses some 4 GB *more* than the release, so do not copy it to such a PC. For the direct renderer take `LARP_LARGE_HEAP_MB=1024` in it: 15 GB in all, against 17 of the release.
 
 ## The set we play with
 

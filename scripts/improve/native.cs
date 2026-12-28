@@ -169,7 +169,7 @@ public class Symbols : IDisposable {
     public void Add(string file, ulong at, uint size) { modules.Add(Tuple.Create(at, at + size, Path.GetFileName(file))); SymLoadModuleExW(me, IntPtr.Zero, file, null, at, size, IntPtr.Zero, 0); }
     public string Of(ulong ip) {
         string s; if (known.TryGetValue(ip, out s)) return s; if (ip >= 0x8000000000000000ul) return known[ip] = "Windows' kernel"; var m = modules.FirstOrDefault(x => ip >= x.Item1 && ip < x.Item2);
-        if (m == null) return known[ip] = "the game's own code"; var b = new byte[88 + 2048]; BitConverter.GetBytes(88).CopyTo(b, 0); BitConverter.GetBytes(1000).CopyTo(b, 80); ulong off;
+        if (m == null || m.Item3.StartsWith("larp-image")) return known[ip] = "the game's own code"; var b = new byte[88 + 2048]; BitConverter.GetBytes(88).CopyTo(b, 0); BitConverter.GetBytes(1000).CopyTo(b, 80); ulong off;
         s = SymFromAddrW(me, ip, out off, b) ? Encoding.Unicode.GetString(b, 84, 2 * Math.Min(1000, BitConverter.ToInt32(b, 76))).TrimEnd('\0') : ""; return known[ip] = s == "" ? m.Item3 : m.Item3.EndsWith(".exe") ? s : m.Item3 + ": " + s;
     }
     public void Dispose() { SymCleanup(me); }
@@ -177,7 +177,7 @@ public class Symbols : IDisposable {
 
 // The one chain of work the frames hang on: from the end of the window back to its beginning, through whoever woke each sleeper
 public class Chain {
-    public class Of { public string Name = ""; public int Id; public double OnChain, Runs, Ready; public int Switches; public Dictionary<string, double> What = new Dictionary<string, double>(); }
+    public class Of { public string Name = ""; public int Id; public double OnChain, Sleeps, Runs, Ready; public int Switches; public Dictionary<string, double> What = new Dictionary<string, double>(); }
     public double Runs, Ready, Outside, Taken, Begins; public int HandOvers; public Dictionary<int, Of> Threads = new Dictionary<int, Of>(); public int Start;
     struct Sw { public long T; public bool On, Waits; } struct Rd { public long T; public int By; }
     static void Put(Dictionary<string, double> d, string k, double v) { double o; d.TryGetValue(k, out o); d[k] = o + v; }
@@ -211,7 +211,7 @@ public class Chain {
             var off = sw[at][j]; IList<long> R; rt.TryGetValue(at, out R); R = R ?? none; int p = Before(R, e.T + 1);
             if (off.Waits && p >= 0 && R[p] >= off.T) {
                 long w = R[p]; int by = rd[at][p].By; c.HandOvers++; c.Ready += (e.T - Math.Max(w, from)) * ms;
-                if (by == 0 || by == at || !names.ContainsKey(by)) { c.Outside += Math.Max(0, w - Math.Max(off.T, from)) * ms; t = off.T; } else { t = w; at = by; }
+                if (by == 0 || by == at || !names.ContainsKey(by)) { double z = Math.Max(0, w - Math.Max(off.T, from)) * ms; c.Outside += z; o.Sleeps += z; t = off.T; } else { t = w; at = by; }
             } else { c.Taken += (e.T - Math.Max(off.T, from)) * ms; t = off.T; }
         }
         return c;
@@ -228,12 +228,20 @@ public static class TraceFile {
         }
     }
     public class Read { public long From, To; public double Hz; public Dictionary<int, string> Names = new Dictionary<int, string>(); public string[] What; public List<Recorder.Row> Rows; 
-        // The thread that hands the pictures over: the one that is on a processor at (nearly) every one of these moments. 0: none is
-        public int Presenter(long[] moments) {
-            var on = new HashSet<int>(); var n = new Dictionary<int, int>(); int i = 0, seen = 0; foreach (long t in moments.Where(x => x > From && x < To).OrderBy(x => x)) {
-                for (; i < Rows.Count && Rows[i].T <= t; i++) if (Rows[i].Kind == 0) { on.Remove(Rows[i].B); if (Names.ContainsKey(Rows[i].A)) on.Add(Rows[i].A); }
-                seen++; foreach (int x in on) { int k; n.TryGetValue(x, out k); n[x] = k + 1; } }
-            var best = n.OrderByDescending(x => x.Value).FirstOrDefault(); return seen > 0 && best.Value > .8 * seen ? best.Key : 0;
+        // The thread that hands the game's own pictures over: its being on a processor at these moments stands out most from how much it works anyway.
+        // Generated pictures come from a thread of the upscaler's, so the share of the moments that are the game's own is the second number. Thread 0: none stands out
+        public Tuple<int, double> Presenter(long[] moments) {
+            foreach (var x in Presenters(moments).Where(x => x.Item2 > .15 && x.Item2 - x.Item3 > .1)) { string n = Names[x.Item1] ?? ""; if (n.IndexOf("Presenter", StringComparison.OrdinalIgnoreCase) < 0 && !n.StartsWith("sl.")) return Tuple.Create(x.Item1, x.Item2 > .8 ? 1 : x.Item2); }
+            return Tuple.Create(0, 0.0);
+        }
+        // thread, share of the moments it was on, share of the time it works
+        public List<Tuple<int, double, double>> Presenters(long[] moments) {
+            var m = moments.Where(x => x > From && x < To).OrderBy(x => x).ToArray(); var since = new Dictionary<int, long>(); var works = new Dictionary<int, long>(); var hits = new Dictionary<int, int>(); int k = 0;
+            foreach (var r in Rows) {
+                for (; k < m.Length && m[k] < r.T; k++) foreach (int x in since.Keys) { int h; hits.TryGetValue(x, out h); hits[x] = h + 1; }
+                if (r.Kind != 0) continue; long s; if (since.TryGetValue(r.B, out s)) { long w; works.TryGetValue(r.B, out w); works[r.B] = w + r.T - s; since.Remove(r.B); } if (Names.ContainsKey(r.A)) since[r.A] = r.T;
+            }
+            return hits.Select(x => { long w; works.TryGetValue(x.Key, out w); return Tuple.Create(x.Key, x.Value / (double)Math.Max(1, m.Length), w / (double)(To - From)); }).OrderByDescending(x => x.Item2 - x.Item3).ToList();
         }
         public Chain Walk(long from, long to, int start) { return Chain.Walk(Rows, Names, x => What[(int)x], Math.Max(from, From), Math.Min(to, To), Hz, start); } }
     public static Read Load(string path) {

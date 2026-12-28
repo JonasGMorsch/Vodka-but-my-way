@@ -502,14 +502,16 @@ function Invoke-Compare {
 
 # What the frames of a recorded stretch hang on, walked back from the thread that hands over the pictures and from the one that works most (or from -Thread)
 function Get-TraceText($File, $Presents, [string]$From) {
-    $rec = [ImproveLoop.TraceFile]::Load($File); $lines = @(); $m = [long[]]@(); $sec = ($rec.To - $rec.From) / $rec.Hz; $frames = 0
-    if ($Presents) { $shown = New-Object ImproveLoop.Presents $Presents; $m = $shown.Moments($rec.From, $rec.To); $frames = [ImproveLoop.Presents]::Real($shown.Between($rec.From, $rec.To, $rec.Hz), 0).Length }
+    $rec = [ImproveLoop.TraceFile]::Load($File); $lines = @(); $first = $null; $m = [long[]]@(); $sec = ($rec.To - $rec.From) / $rec.Hz; $frames = 0
+    $by = [Tuple]::Create(0, 0.0); if ($Presents) { $shown = New-Object ImproveLoop.Presents $Presents; $m = $shown.Moments($rec.From, $rec.To); $by = $rec.Presenter($m); $frames = [math]::Round($m.Length * $(if ($by.Item1) { $by.Item2 } else { 1 })) }
     if ($frames -lt 2) { $lines += 'no pictures in this stretch: figures are for each second, not for each frame'; $frames = $sec }
-    $lines += '{0:0.0} s recorded, {1:0} frames of {2:0.0} ms. Everything below in ms a frame.' -f $sec, $frames, ($sec * 1000 / $frames)
-    $busy = $rec.Walk($rec.From, $rec.To, 0); $starts = @(if ($From) { $rec.Names.GetEnumerator() | Where-Object Value -like "*$From*" | Select-Object -First 1 | ForEach-Object Key } else { $rec.Presenter($m); $busy.Start }) | Where-Object { $_ } | Select-Object -Unique
+    $lines += '{0:0.0} s recorded, {1:0} frames of the game''s own, {2:0.0} ms each. Everything below in ms a frame.{3}' -f $sec, $frames, ($sec * 1000 / $frames), $(if ($rec.What -match '^[^:]+\.exe$') { ' (No function names: the .pdb of the build was not beside it.)' })
+    $busy = $rec.Walk($rec.From, $rec.To, 0); $starts = @(if ($From) { $rec.Names.GetEnumerator() | Where-Object Value -like "*$From*" | Select-Object -First 1 | ForEach-Object Key } else { $by.Item1; $busy.Start }) | Where-Object { $_ } | Select-Object -Unique
     if (-not $starts) { $lines += "no thread is called $From" }; $f = { param($v) ($v / $frames).ToString('0.00') }
     foreach ($id in $starts) {
-        $c = $rec.Walk($rec.From, $rec.To, $id); $lines += '', "**The chain behind $($c.Threads[$id].Name)**$(if (-not $From) { if ($id -eq $busy.Start) { ' (works most)' } else { ' (hands over the pictures)' } })", '', "- threads work one after the other: $(& $f $c.Runs)", "- waits that no thread of the game ended (the card, a timer, a file, Windows): $(& $f $c.Outside)",
+        $c = $rec.Walk($rec.From, $rec.To, $id)
+        if ($null -ne $first -and [math]::Abs($c.Outside - $first) -lt .02 * $sec * 1000) { $lines += '', "The chain behind $($c.Threads[$id].Name), which works most, is the same one."; continue }; $first = $c.Outside
+        $lines += '', "**The chain behind $($c.Threads[$id].Name)**$(if (-not $From) { if ($id -eq $busy.Start) { ' (works most)' } else { ' (hands over the pictures)' } })", '', "- threads work one after the other: $(& $f $c.Runs)", "- waits that no thread of the game ended (the card, a timer, a file, Windows): $(& $f $c.Outside). Asleep there: $(($c.Threads.Values | Where-Object { $_.Sleeps -gt .05 * $frames } | Sort-Object Sleeps -Descending | Select-Object -First 5 | ForEach-Object { "$($_.Name) $(& $f $_.Sleeps)" }) -join ', ')",
             "- ready, but no processor was free or it had to wake up first: $(& $f $c.Ready)", "- taken off its processor by something else: $(& $f $c.Taken)", "- $([math]::Round($c.HandOvers / $frames)) times a frame one thread waits for the next", '', '| thread on the chain | ms a frame | what it ran |', '|---|---|---|'
         $lines += $c.Threads.Values | Where-Object { $_.OnChain -gt .1 * $frames } | Sort-Object OnChain -Descending | Select-Object -First 12 | ForEach-Object { "| $($_.Name) | $(& $f $_.OnChain) | $(($_.What.GetEnumerator() | Where-Object { $_.Key -and $_.Value -gt .05 * $frames } | Sort-Object Value -Descending | Select-Object -First 4 | ForEach-Object { "$($_.Key -replace '\|', '/') $(& $f $_.Value)" }) -join '; ') |" }
     }

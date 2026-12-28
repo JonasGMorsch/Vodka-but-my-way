@@ -55,8 +55,14 @@ try {
         $rows = New-Object 'Collections.Generic.List[ImproveLoop.Recorder+Row]'; $row = { param($t, $kind, $a, $b, $ip = 0) $x = New-Object ImproveLoop.Recorder+Row; $x.T = $t; $x.Kind = $kind; $x.A = $a; $x.B = $b; $x.Ip = $ip; $rows.Add($x) }
         & $row 0 0 3 0; & $row 1 0 0 2 1; for ($n = 0; $n -lt 3; $n++) { $t = 100 + 15000 * $n; & $row $t 1 1 0; & $row $t 0 1 0; & $row ($t + 2000) 2 1 0; & $row ($t + 4000) 1 2 1; & $row ($t + 4000) 0 2 0; & $row ($t + 4000) 0 0 1 1; & $row ($t + 10000) 1 1 2; & $row ($t + 10000) 0 1 0; & $row ($t + 10000) 0 0 2 1; & $row ($t + 10001) 0 0 1 1 }
         $f = New-Object ImproveLoop.TraceFile+Read; $f.From = 100; $f.To = 45101; $f.Hz = 1e6; $f.Rows = $rows; $f.What = @('work'); 1, 2, 3 | ForEach-Object { $f.Names[$_] = "t$_" }; & $row 45100 1 1 0; & $row 45100 0 1 0
-        $c = $f.Walk(100, 45101, 1); [math]::Round($c.Threads[1].OnChain), [math]::Round($c.Threads[2].OnChain), [math]::Round($c.Threads[3].OnChain), [math]::Round($c.Outside), [math]::Round($c.Threads[3].Runs), $f.Presenter([long[]](1000, 16000, 31000)), $c.HandOvers
+        $c = $f.Walk(100, 45101, 1); [math]::Round($c.Threads[1].OnChain), [math]::Round($c.Threads[2].OnChain), [math]::Round($c.Threads[3].OnChain), [math]::Round($c.Outside), [math]::Round($c.Threads[3].Runs), $f.Presenter([long[]](1000, 16000, 31000)).Item1, $c.HandOvers
     } 12, 18, 0, 15, 45, 3, 9
+    Test 'generated pictures are not taken for frames of the game' {
+        # two threads take turns to hand over a picture every 10 ms, 1 ms each: t1 the game's own, the other one those of frame generation
+        $rows = New-Object 'Collections.Generic.List[ImproveLoop.Recorder+Row]'; for ($n = 0; $n -lt 40; $n++) { foreach ($on in 1, 0) { $x = New-Object ImproveLoop.Recorder+Row; $x.T = 1000 + 10000 * $n + 1000 * (1 - $on); $x.Kind = 0; $who = 1 + $n % 2; if ($on) { $x.A = $who } else { $x.B = $who; $x.Ip = 1 }; $rows.Add($x) } }
+        $f = New-Object ImproveLoop.TraceFile+Read; $f.From = 0; $f.To = 400000; $f.Hz = 1e6; $f.Rows = $rows; $f.What = @(); $f.Names[1] = 't1'; $f.Names[2] = 'XeSS-FG Presenter Thread 1'
+        $p = $f.Presenter([long[]](0..39 | ForEach-Object { 1500 + 10000 * $_ })); $p.Item1, $p.Item2
+    } 1, 0.5
     Test 'one loop at a time' { $a = Get-Hold "$tmp\l"; $b = Get-Hold "$tmp\l"; $a.Close(); $d = Get-Hold "$tmp\l"; $d.Close(); [bool]$a, [bool]$b, [bool]$d } 'True', 'False', 'True'
     Test 'arguments keep their spaces' { Format-Arguments 'a b', '--x', 'C:\d e\', '' } '"a b" --x "C:\d e\\" ""'
     Test 'what it started ends with it when it is killed' {
