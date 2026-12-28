@@ -11,7 +11,9 @@ The improvement loop: the PC flies the same route again and again, tries one cha
     .\loop.ps1 ab "A:" "B:LARP_X=1"       two or more sets of switches (or builds: "B:exe=C:\path\vodka.exe"), -Starts 6
     .\loop.ps1 laps "A:" "B:LARP_PC_SORT=0"   one start, a switch turned between laps (switches of the direct renderer only), -Laps 9
     .\loop.ps1 trace                      one start; what each frame waited for, thread by thread, and what ran meanwhile (asks for administrator rights)
-    .\loop.ps1 trace "B:LARP_X=1"         the same with switches; -Thread <name> walks back from that thread; trace -Read <file> reads one again
+    .\loop.ps1 trace "B:LARP_X=1"         the same with switches; -Thread <name> walks back from that thread; trace -Read <file> reads one again:
+        -Frame 1                          the longest frame, step by step: who worked, who slept, in what code, who woke whom (2: the second longest)
+        -Function <part of a name>        every call path through it, how long it worked and slept there; -Depth 30 shows whole paths
     .\loop.ps1 route <name> <points.txt>  makes a camera route from points anywhere on the map
     .\loop.ps1 report                     REPORT.md without names of people, PCs or folders, to post
 Read docs/improvement-loop/README.md (people) or docs/improvement-loop/AGENT-GUIDE.md (agents) first. Windows PowerShell 5.1, which every Windows has; nothing to install but VIrage.
@@ -31,7 +33,7 @@ param(
     # runs
     [int]$Starts = 6, [int]$Laps = 9, [string]$Track = '', [string]$Group = '', [int]$Most = 99, [string]$Candidates = '', [int]$Hour = 12, [switch]$Status,
     # trace
-    [int]$Seconds = 15, [string]$Thread = '', [string]$Read = ''
+    [int]$Seconds = 15, [string]$Thread = '', [string]$Read = '', [string]$Function = '', [int]$Frame = 0, [int]$Depth = 5
 )
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
@@ -244,7 +246,7 @@ function Test-Setup($c) {
     Write-Host ('cache      ' + $c.cache + $(if (-not (Test-Path -LiteralPath (Join-Path $c.cache 'pipelines'))) { ': empty, the first start compiles all shaders (setup -Cache <the cache you play with> -Name <the program you play with> saves that)' }))
     Write-Host "picture    output $($c.resolution), $((Get-Picture "$($c.work)\settings\$($c.title)\settings.ini") -join ', ')"
     Write-Host ('sensors    ' + $(if ($c.sensors) { 'yes' } else { 'no: power and load are left out (setup -Sensors <LibreHardwareMonitorLib.dll> -Elevate)' }))
-    Write-Host ('clock      ' + $(if ($c.clock -eq 'fixed') { 'fixed: turbo off while the loop flies' } else { 'free, as in play (setup -Clock fixed: steadier numbers)' }))
+    Write-Host ('clock      ' + $(if ($c.clock -eq 'fixed') { 'fixed: turbo off while the loop flies' } else { 'FREE: the turbo and its power window can hide or invent small gains. setup -Clock fixed holds it' }))
     $ok
 }
 
@@ -364,6 +366,12 @@ function Get-Between($Rows, [long]$T) {
     for ($i = 1; $i -lt $Rows.Count; $i++) { $a = $Rows[$i - 1]; $b = $Rows[$i]; if ([long]$a.qpc -le $T -and $T -le [long]$b.qpc) { return [double]$a.cpu_ms + ($T - [long]$a.qpc) * ([double]$b.cpu_ms - [double]$a.cpu_ms) / ([long]$b.qpc - [long]$a.qpc) } }
 }
 
+# the processor's clock in the laps: if it was not the same, the turbo is part of the result
+function Get-ClockWarning($R) {
+    $k = @($R | Where-Object { $_.clock } | ForEach-Object { [double]$_.clock } | Sort-Object); if ($k.Count -lt 2 -or $k[-1] -lt 1.01 * $k[0]) { return }
+    '', ('**The processor''s clock was not the same in all laps: {0:0.0}% apart.** Turbo, power window or heat are part of these numbers; do not judge small gains by them. `setup -Clock fixed` holds the clock.' -f (100 * ($k[-1] / $k[0] - 1)))
+}
+
 # the threads that work most in a lap, in % of one processor thread
 function Get-Busiest([string]$File, [long]$From, [long]$To, [double]$Hz) {
     if (-not (Test-Path -LiteralPath $File)) { return }; $a = @{}; $b = @{}
@@ -403,7 +411,7 @@ function Get-Table($c, [string]$Title, $Groups, $R) {
         $T += "| $($g.name) | $($q.Count) | $(& $a fps) | $(& $a low1) | $(& $a low01) | $(& $a longest 0) (worst $(& $f ($q | ForEach-Object { $_.longest } | Measure-Object -Maximum).Maximum 0)) | $(& $a over50) | $(& $a cpu 0) | $(& $a card), $(& $a gaps) |"
         $U += "| $($g.name) | $(& $f $ghz 2) | $(& $a cpu_load 0) | $(& $a busiest 0) | $(& $a cpu_w 0) | $(& $a ram) | $(& $a q3d 0), $(& $a qcompute 0), $(& $a qcopy 0) | $(& $a gpu_mhz 0) | $(& $a gpu_w 0) | $(& $a vram_gb) |"
     }
-    $T += $U
+    $T += $U; $T += Get-ClockWarning $R
     $T += ''; foreach ($g in $Groups) { $T += "- **$($g.name)**: ``$(if ($g.set.Count) { ConvertTo-Words $g.set } else { 'as it is' })``" }
     $T += '- each lap, in the order flown (fps / 1% low): ' + (($R | ForEach-Object { '{0} {1:0.0} / {2:0.0}' -f $_.v, $_.fps, $_.low1 }) -join ', ')
     foreach ($g in $Groups) { $q = $R | Where-Object { $_.v -eq $g.name -and $_.held } | Sort-Object { $_.longest } | Select-Object -Last 1; if ($q) { $T += "- in the long frames of $($g.name), ms of all threads: $($q.held)" } }
@@ -506,6 +514,17 @@ function Get-TraceText($File, $Presents, [string]$From) {
     $by = [Tuple]::Create(0, 0.0); if ($Presents) { $shown = New-Object ImproveLoop.Presents $Presents; $m = $shown.Moments($rec.From, $rec.To); $by = $rec.Presenter($m); $frames = [math]::Round($m.Length * $(if ($by.Item1) { $by.Item2 } else { 1 })) }
     if ($frames -lt 2) { $lines += 'no pictures in this stretch: figures are for each second, not for each frame'; $frames = $sec }
     $lines += '{0:0.0} s recorded, {1:0} frames of the game''s own, {2:0.0} ms each. Everything below in ms a frame.{3}' -f $sec, $frames, ($sec * 1000 / $frames), $(if ($rec.What -match '^[^:]+\.exe$') { ' (No function names: the .pdb of the build was not beside it.)' })
+    if ($Function) {
+        $all = @($rec.Through($Function, $rec.From, $rec.To, $Depth)); $lines += '', "**Every path through ``$Function``**, all threads: works $((($all | Measure-Object Item1 -Sum).Sum / $frames).ToString('0.00')), sleeps $((($all | Measure-Object Item2 -Sum).Sum / $frames).ToString('0.00'))", '', '| works | sleeps | path, innermost first |', '|---|---|---|'
+        $lines += $all | Select-Object -First 25 | ForEach-Object { "| $(($_.Item1 / $frames).ToString('0.00')) | $(($_.Item2 / $frames).ToString('0.00')) | $($_.Item3 -replace '\|', '/') |" }; return $lines -join "`r`n"
+    }
+    if ($Frame) {
+        if (-not $by.Item1) { return ($lines + 'no thread that hands over pictures was found in this recording') -join "`r`n" }
+        $own = $rec.Own($m, $by.Item1); $pick = 1..($own.Length - 1) | Sort-Object { $own[$_ - 1] - $own[$_] } | Select-Object -Skip ($Frame - 1) -First 1; $a = $own[$pick - 1]; $b = $own[$pick]; $c = $rec.Walk($a, $b, $by.Item1, $true); $at = { param($t) (($t - $a) * 1000 / $rec.Hz).ToString('0.00') }
+        $lines += '', "**Frame number $Frame by length: $(& $at $b) ms,** $((($a - $rec.From) / $rec.Hz).ToString('0.000')) s into the recording. What it hung on, step by step, from the picture before to this one:", '', '| at ms | ms | thread | what | where (innermost first) |', '|---|---|---|---|---|'
+        $steps = @($c.Steps); [array]::Reverse($steps); $lines += $steps | Where-Object { ($_.To - $_.From) * 1000 / $rec.Hz -ge .1 } | ForEach-Object { "| $(& $at $_.From) | $((($_.To - $_.From) * 1000 / $rec.Hz).ToString('0.00')) | $($c.Threads[$_.Thread].Name) | $($_.What) | $($rec.Say($_.Path, $Depth, $false) -replace '\|', '/') |" }
+        $lines += '', "Steps under 0.1 ms are left out: $((($steps | Where-Object { ($_.To - $_.From) * 1000 / $rec.Hz -lt .1 } | ForEach-Object { ($_.To - $_.From) * 1000 / $rec.Hz } | Measure-Object -Sum).Sum).ToString('0.00')) ms in all."; return $lines -join "`r`n"
+    }
     $busy = $rec.Walk($rec.From, $rec.To, 0); $starts = @(if ($From) { $rec.Names.GetEnumerator() | Where-Object Value -like "*$From*" | Select-Object -First 1 | ForEach-Object Key } else { $by.Item1; $busy.Start }) | Where-Object { $_ } | Select-Object -Unique
     if (-not $starts) { $lines += "no thread is called $From" }; $f = { param($v) ($v / $frames).ToString('0.00') }
     foreach ($id in $starts) {
@@ -514,6 +533,10 @@ function Get-TraceText($File, $Presents, [string]$From) {
         $lines += '', "**The chain behind $($c.Threads[$id].Name)**$(if (-not $From) { if ($id -eq $busy.Start) { ' (works most)' } else { ' (hands over the pictures)' } })", '', "- threads work one after the other: $(& $f $c.Runs)", "- waits that no thread of the game ended (the card, a timer, a file, Windows): $(& $f $c.Outside). Asleep there: $(($c.Threads.Values | Where-Object { $_.Sleeps -gt .05 * $frames } | Sort-Object Sleeps -Descending | Select-Object -First 5 | ForEach-Object { "$($_.Name) $(& $f $_.Sleeps)" }) -join ', ')",
             "- ready, but no processor was free or it had to wake up first: $(& $f $c.Ready)", "- taken off its processor by something else: $(& $f $c.Taken)", "- $([math]::Round($c.HandOvers / $frames)) times a frame one thread waits for the next", '', '| thread on the chain | ms a frame | what it ran |', '|---|---|---|'
         $lines += $c.Threads.Values | Where-Object { $_.OnChain -gt .1 * $frames } | Sort-Object OnChain -Descending | Select-Object -First 12 | ForEach-Object { "| $($_.Name) | $(& $f $_.OnChain) | $(($_.What.GetEnumerator() | Where-Object { $_.Key -and $_.Value -gt .05 * $frames } | Sort-Object Value -Descending | Select-Object -First 4 | ForEach-Object { "$($_.Key -replace '\|', '/') $(& $f $_.Value)" }) -join '; ') |" }
+        $lines += '', '| ms a frame | the code on that chain, and who called it (innermost first) |', '|---|---|'
+        $lines += $rec.Sum($c.RunPaths, $Depth) | Where-Object { $_.Value -gt .03 * $frames } | Select-Object -First 16 | ForEach-Object { "| $(& $f $_.Value) | $($_.Key -replace '\|', '/') |" }
+        $lines += '', '| ms a frame | where the chain sleeps, and who called that |', '|---|---|'
+        $lines += $rec.Sum($c.WaitPaths, $Depth) | Where-Object { $_.Value -gt .05 * $frames } | Select-Object -First 10 | ForEach-Object { "| $(& $f $_.Value) | $($_.Key -replace '\|', '/') |" }
     }
     $lines += '', '| all threads: name | works | waits for a processor | times a frame it is woken |', '|---|---|---|---|'
     $lines += $busy.Threads.Values | Sort-Object Runs -Descending | Select-Object -First 16 | ForEach-Object { "| $($_.Name) | $(& $f $_.Runs) | $(& $f $_.Ready) | $(($_.Switches / $frames).ToString('0.0')) |" }

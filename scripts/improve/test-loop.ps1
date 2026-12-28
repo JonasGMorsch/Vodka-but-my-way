@@ -63,6 +63,16 @@ try {
         $f = New-Object ImproveLoop.TraceFile+Read; $f.From = 0; $f.To = 400000; $f.Hz = 1e6; $f.Rows = $rows; $f.What = @(); $f.Names[1] = 't1'; $f.Names[2] = 'XeSS-FG Presenter Thread 1'
         $p = $f.Presenter([long[]](0..39 | ForEach-Object { 1500 + 10000 * $_ })); $p.Item1, $p.Item2
     } 1, 0.5
+    Test 'a clock that wandered is told' { @(Get-ClockWarning @(@{ clock = 100.0 }, @{ clock = 100.2 })).Count, @(Get-ClockWarning @(@{ clock = 126.0 }, @{ clock = 137.0 })).Count, ((Get-ClockWarning @(@{ clock = 100.0 }, @{ clock = 109.0 })) -match '9.0% apart').Count } 0, 2, 1
+    Test 'call paths: who called what, and where it slept' {
+        # 1 works 4 ms in lay_out < frame, wakes 2, sleeps in wait_for < frame; 2 works 6 ms in record < draw and wakes 1. Paths come as rows of their own, at the same moment
+        $rows = New-Object 'Collections.Generic.List[ImproveLoop.Recorder+Row]'; $row = { param($t, $kind, $a, $b, $ip = 0) $x = New-Object ImproveLoop.Recorder+Row; $x.T = $t; $x.Kind = $kind; $x.A = $a; $x.B = $b; $x.Ip = $ip; $rows.Add($x) }
+        & $row 0 1 1 0; & $row 0 0 1 0; & $row 5 0 0 2 1; & $row 2000 2 1 0 10; & $row 2000 3 1 0; & $row 4000 1 2 1; & $row 4000 0 2 0; & $row 4001 0 0 1 1; & $row 7000 2 2 0 20; & $row 7000 3 2 1; & $row 10000 1 1 2; & $row 10001 0 1 0; & $row 10001 3 1 2; & $row 10002 0 0 2 1; & $row 12000 1 1 0
+        $paths = New-Object 'Collections.Generic.List[uint64[]]'; $paths.Add([uint64[]](10, 11)); $paths.Add([uint64[]](20, 21)); $paths.Add([uint64[]](12, 11)); $names = New-Object 'Collections.Generic.Dictionary[int,string]'; $names[1] = 'planner'; $names[2] = 'worker'
+        $say = [Func[uint64, string]] { param($ip) @{ 10 = 'lay_out'; 11 = 'frame'; 12 = 'wait_for'; 20 = 'record'; 21 = 'draw' }[[int]$ip] }; $file = "$tmp\paths.trace"
+        [ImproveLoop.TraceFile]::Save($file, [ImproveLoop.TraceFile]::Join($rows), $paths, $names, $say, 0, 12000, 1e6); $f = [ImproveLoop.TraceFile]::Load($file); $c = $f.Walk(0, 12000, 1, $true); $s = $f.Sum($c.RunPaths, 5)
+        "$($s[0].Key) $([math]::Round($s[0].Value))", "$($s[1].Key) $([math]::Round($s[1].Value))", $f.Say(($c.Steps | Where-Object { $_.What -eq 'slept until worker woke it' } | Select-Object -First 1).Path, 5, $false), [math]::Round($f.Through('frame', 0, 12000, 5)[0].Item2)
+    } 'record < draw 6', 'lay_out < frame 4', 'wait_for < frame', 6
     Test 'one loop at a time' { $a = Get-Hold "$tmp\l"; $b = Get-Hold "$tmp\l"; $a.Close(); $d = Get-Hold "$tmp\l"; $d.Close(); [bool]$a, [bool]$b, [bool]$d } 'True', 'False', 'True'
     Test 'arguments keep their spaces' { Format-Arguments 'a b', '--x', 'C:\d e\', '' } '"a b" --x "C:\d e\\" ""'
     Test 'what it started ends with it when it is killed' {

@@ -9,6 +9,7 @@ One script starts the game, flies the same route again and again, tries one chan
 | a player who wants the best settings for this PC | this page, then [FLAGS.md](FLAGS.md) |
 | an agent, or somebody who gives this to one | [AGENT-GUIDE.md](AGENT-GUIDE.md) |
 | on an RX 6000 or newer and want the direct renderer | [DIRECT-RENDERER.md](DIRECT-RENDERER.md) |
+| **looking for what holds a frame** | [WAIT-CHAIN.md](WAIT-CHAIN.md): the way most of our gains were found, step by step |
 | looking for one switch, or about to test one | [SWITCHES.md](SWITCHES.md): some 150 we tried, their defaults, and what came of it |
 | curious what helped, what did not and how we know | [FINDINGS.md](FINDINGS.md) |
 | reviewing the branch, or taking one piece out of it | [MAP.md](MAP.md), with the credits |
@@ -51,7 +52,7 @@ shows what was kept; `loop.ps1 status` whether a loop is at work and its last li
 - **It flies any route.** The usual one is the last 45 seconds of VIrage's `fast-drive`, through the densest streets, by night (`lap-night`) or by day (`lap-day`). For a place of your own, write points into a text file (`x y z pitch heading seconds`, one a line) and run `loop.ps1 route <name> <file>`, then `-Track <name>`.
 - **It measures the game as you play it:** your upscaler, your frame generation, your picture settings. After changing them run `setup` again, or give another file with `-Settings`. The output size is `-Resolution` (2560x1440 if you say nothing).
 - **It measures what matters:** real fps (generated pictures are recognised and left out), 1% and 0.1% lows, the longest frame, frames over 50 ms, the processor time each frame costs, and how much RAM the start takes from the PC, large pages included. A second table shows what was used: the processor's real clock, how busy the card's drawing, compute and copy queues were, memory of both, and the threads that work most. Windows itself gives these, on every card. With LibreHardwareMonitor also watts, load and the card's clock (see below). For the direct renderer also the card's working time and gaps a frame, and what all threads did in the long frames: that is where the next idea comes from.
-- **It shows what a frame waits for:** `loop.ps1 trace` records 15 seconds of the drive and follows the waits from thread to thread to their end. No other tool is needed.
+- **It shows what a frame waits for:** `loop.ps1 trace` records 15 seconds of the drive and follows the waits from thread to thread to their end, with the call path of each. No other tool is needed: [WAIT-CHAIN.md](WAIT-CHAIN.md).
 - **It can be cut off at any time.** The game, VIrage and the loggers end with it, a hang or a lost graphics card ends that start at once, and `improve` goes on where it was. It is made for agents.
 - **It shows the performance panel** in every run, the same on both sides.
 - **It is hard to fool.** Neither side always goes first, the first start does not count, and a change has to beat the scatter between equal runs. Stutters count before averages: more fps with more long frames is worse, not better.
@@ -60,9 +61,21 @@ shows what was kept; `loop.ps1 status` whether a loop is at work and its last li
 
 Download [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases), then run `setup` again with `-Sensors <folder>\LibreHardwareMonitorLib.dll` in an **administrator** window, or with `-Elevate`, which asks Windows for those rights for the sensors alone. Without it everything else still works; only the processor's watts are missing.
 
-## A fixed clock
+## A fixed clock: read this
 
-`setup -Clock fixed` turns the processor's turbo off while the loop flies. A processor that has warmed up clocks lower than a cold one, and that is larger than most gains: on our PC equal runs then lie closer together. It is a setting of Windows' power plan, so it is off unless you ask for it. What it was is written down and put back at the end, also when the loop is killed. **That is also the point of it:** a slower processor makes slow code cost more, so you, your agent and the traces see it sooner. The numbers are lower than in play; compare only runs with the same clock.
+**The turbo can hide a real gain, or show you one that is not there.** An Intel processor may draw much more power than it is made for (PL2), but only for a time window; then it falls back to its lasting limit (PL1). Which part of a lap lands in that window depends on what the PC did before, and on how warm it is. AMD's boost follows heat and power in the same way. So the same build is faster or slower by chance.
+
+What that was on our PC, a processor made for 145 W: with the turbo on it sat at its limit, 131 to 154 W, and its clock went from 2.9 to 3.17 GHz **within one lap**. That is 9%. Most of our gains were about 1%. Until 24 December we tested like that, and much of the comparing told us nothing. With the clock held, every lap is at exactly 2.30 GHz, at 87 to 104 W, far from any limit.
+
+It matters most on PCs close to their heat or power limit: laptops, small cases, many cores. And it matters for exactly this kind of work, small steps that add up.
+
+```powershell
+.\scripts\improve\loop.ps1 setup -Clock fixed
+```
+
+turns the turbo off in Windows' power plan while the loop flies, and puts it back at the end, also when the loop is killed. It is off unless you ask, because it is a setting of your PC. The loop tells you when the clock was not the same in all laps.
+
+There is a second reason: **a slower processor makes slow code cost more,** so you, your agent and the trace see it sooner. The fps are lower than in play. Compare only runs with the same clock.
 
 ## Rules that save you a wasted evening
 

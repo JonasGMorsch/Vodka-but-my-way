@@ -55,7 +55,7 @@ measure the noise -> find what the worst frames wait for -> change that one thin
    -> look at the picture -> measure it -> keep it or write down why not -> again
 ```
 
-**1. Noise.** `loop.ps1 noise`. Below its number nothing is a result. If it is above 1 fps, find out why before going on: something else is running, the PC is hot, or shaders are still being compiled.
+**1. Noise.** `loop.ps1 noise`. Below its number nothing is a result. If it is above 1 fps, find out why before going on: something else is running, the processor's clock wanders (`-Clock fixed`, see [README](README.md#a-fixed-clock-read-this)), or shaders are still being compiled.
 
 **2. What do the frames wait for?** This is the step that found most of our gains. Averages did not tell us what to fix, and neither did lists of slow functions. Ask for one long frame, or one pause of the card:
 
@@ -69,13 +69,15 @@ The loop's table begins with it: the card's working time and gaps, and the line 
 .\scripts\improve\loop.ps1 trace
 ```
 
-flies one lap and records 15 seconds of it: every switch between threads, who woke whom, and 1,000 samples a second of what runs. It goes to memory first and ends as one file of a few MB a second in `logs`. You get two chains, walked back from the thread that hands over the pictures and from the one that works most:
+flies one lap and records 15 seconds of it: every switch between threads, who woke whom, and 1,000 samples a second for each core, with the call path of each sample and of each wait. It goes to memory first and ends as one packed file in `logs`. You get two chains, walked back from the thread that hands over the pictures and from the one that works most:
 
 - **threads work one after the other:** the way to shorten a frame is here, in the threads and functions with the most ms *on the chain*. A thread that works much but is not on it holds up nobody;
 - **waits that no thread of the game ended:** large, and the card's queues near 100%: the card is the limit. Large, and the queues are not busy: look for a wait of our own, a file or a timer;
 - **ready, but no processor was free:** too many threads for this PC. Try fewer (`-Group cpu`).
 
-`trace -Thread <name>` starts from another thread, `trace -Read <file>` reads a recording again without starting the game, `-Seconds 30` records longer. Function names need the build's `.pdb` beside it; "the game's own code" has none. **It needs administrator rights,** and Windows asks for them when it begins: tell the person first. Do not compare the fps of a traced lap with others. For stacks, Windows' own `wpr` and its Performance Analyzer remain the better tool.
+`trace -Thread <name>` starts from another thread, `trace -Read <file>` reads a recording again without starting the game, `-Seconds 30` records longer. Function names need the build's `.pdb` beside it; "the game's own code" has none. **It needs administrator rights,** and Windows asks for them when it begins: tell the person first. Do not compare the fps of a traced lap with others.
+
+**Then read [WAIT-CHAIN.md](WAIT-CHAIN.md).** `trace -Read <file> -Frame 1` takes the longest frame apart step by step, `-Function <name>` shows every call path through a function. It is the most useful page here.
 
 **3. A candidate.** Prefer a switch that exists: add it to `scripts/improve/candidates.json` with what you expect and why. New code goes behind a switch of its own, off by default, so that one build can compare both. **Put a whole batch into one build**; each new build costs a compile and a warm-up.
 
@@ -93,6 +95,7 @@ flies one lap and records 15 seconds of it: every switch between threads, who wo
 
 | Trap | How to see it |
 |---|---|
+| **the turbo hides or invents a gain** | the result says when the clock differed between laps. Small steps cannot be judged like that: `setup -Clock fixed` |
 | the switch never reached the game, both sides were the same | the game's log must name it; an exact tie is suspicious |
 | the first run is slower (about 1 fps here) | the loop leaves it out; do so by hand too |
 | a new file name for the program | AMD's driver keeps compiled shaders by name: a new name compiles everything anew. The loop gives all builds one name |

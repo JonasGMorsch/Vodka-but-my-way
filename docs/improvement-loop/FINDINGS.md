@@ -1,6 +1,6 @@
 # What helped, what did not, and how we know
 
-One PC: Xeon E5-2696 v3 (18 cores, 36 threads, **held at 2.3 GHz on purpose:** the turbo is off, so that runs are even and slow code stands out in the laps and in traces), RX 6800 16 GB (driver 32.0.21045.35002), 64 GB DDR4-2133, Windows 11. **No other card or processor was measured.** "Card" is the graphics card's time for a frame, "processor" the time of all the game's threads together for a frame. fps are the game's own frames, without generated pictures.
+One PC: Xeon E5-2696 v3 (18 cores, 36 threads, **held at 2.3 GHz on purpose:** the turbo is off, so that [no power window blurs the runs](README.md#a-fixed-clock-read-this) and slow code stands out in the laps and in traces), RX 6800 16 GB (driver 32.0.21045.35002), 64 GB DDR4-2133, Windows 11. **No other card or processor was measured.** "Card" is the graphics card's time for a frame, "processor" the time of all the game's threads together for a frame. fps are the game's own frames, without generated pictures.
 
 ## The whole, against the official release
 
@@ -81,7 +81,7 @@ So that nobody has to try it blind. All on the RX 6800.
 
 ## Where the gains were: the wait chain
 
-Lists of slow functions gave us little. This gave most of the table above: take one long frame, or one pause of the card. Ask what it waited for, then what *that* waited for, until the end. Several times the end was a wait we had put there ourselves. [How to do it](AGENT-GUIDE.md#the-loop).
+Lists of slow functions gave us little. This gave most of the table above: take one long frame, or one pause of the card. Ask what it waited for, then what *that* waited for, until the end. Several times the end was a wait we had put there ourselves. [How to do it, step by step](WAIT-CHAIN.md).
 
 ## Not tested
 

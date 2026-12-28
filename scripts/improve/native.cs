@@ -112,7 +112,8 @@ public class Counters {
     }
 }
 
-// Every switch between threads, who made which thread ready, and where the processor was 1,000 times a second: from Windows' own event tracing, straight into memory
+// Every switch between threads, who made which thread ready, and where the processor was 1,000 times a second, from Windows' own event tracing straight into memory.
+// With the whole call path of each sample, and of the place where a thread goes on after a wait: who called what, and what was waited for.
 public class Recorder {
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int StartTraceW(out ulong session, string name, byte[] properties);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int ControlTraceW(ulong session, string name, byte[] properties, uint what);
@@ -120,22 +121,26 @@ public class Recorder {
     [DllImport("advapi32.dll")] static extern int ProcessTrace(ulong[] handles, uint count, IntPtr from, IntPtr to);
     [DllImport("advapi32.dll")] static extern int CloseTrace(ulong handle);
     [DllImport("ntdll.dll")] static extern int RtlAdjustPrivilege(int privilege, bool on, bool thread, out bool was);
+    [DllImport("advapi32.dll")] static extern int TraceSetInformation(ulong session, int what, byte[] information, int bytes);
     delegate void Callback(IntPtr record);
     const string Name = "Improvement loop";
-    static readonly Guid Thread_ = new Guid("3d6fa8d1-fe05-11d0-9dda-00c04fd7ba7c"), Perf = new Guid("ce1dbfb4-137e-4da6-87b0-3f59aa102cbc");
-    public struct Row { public long T; public byte Kind; public int A, B; public ulong Ip; }      // 0: thread A comes on, B goes off (Ip: why, 1 = it waits); 1: A made ready by B (0: not by a thread); 2: a sample of A at Ip
+    static readonly Guid Thread_ = new Guid("3d6fa8d1-fe05-11d0-9dda-00c04fd7ba7c"), Perf = new Guid("ce1dbfb4-137e-4da6-87b0-3f59aa102cbc"), Path_ = new Guid("def2fe46-7bd6-4b80-bd94-f57fe20d0ce3");
+    public struct Row { public long T; public byte Kind; public int A, B; public ulong Ip; public int Path; }      // 0: thread A comes on, B goes off (Ip: why, 1 = it waits); 1: A made ready by B (0: not by a thread); 2: a sample of A at Ip; 3: the call path (B: its number) of what happened to A at T
+    public readonly List<ulong[]> Paths = new List<ulong[]>(); readonly Dictionary<ulong, List<int>> byHash = new Dictionary<ulong, List<int>>(); readonly long[] frame = new long[256];     // innermost first, Windows' kernel left out
     public readonly List<Row> Rows = new List<Row>(1 << 22); public uint EventsLost; public string Failure;
     readonly HashSet<int> mine; readonly int process; readonly int[] on = new int[4096]; Callback keep; ulong session, reader = ulong.MaxValue; System.Threading.Thread loop;
     static byte[] Properties() {
         var b = new byte[120 + 512]; Action<int, uint> put = (at, v) => BitConverter.GetBytes(v).CopyTo(b, at);
         put(0, (uint)b.Length); put(40, 1); put(44, 0x20000);                                      // the clock of the presents (QPC); WNODE_FLAG_TRACED_GUID
-        put(48, 1024); put(52, 64); put(56, 256); put(64, 0x02000100); put(68, 1);                // buffers of 1 MiB; real time, a kernel session of its own
+        put(48, 1024); put(52, 128); put(56, 512); put(64, 0x02000100); put(68, 1);                // buffers of 1 MiB; real time, a kernel session of its own
         put(72, 0x2 | 0x10 | 0x800 | 0x01000000); put(116, 120); return b;                         // threads, switches, who made ready, samples
     }
     public Recorder(int process, IEnumerable<int> threads) { this.process = process; mine = new HashSet<int>(threads); }
     public bool Start() {
         bool was; RtlAdjustPrivilege(11, true, false, out was); ControlTraceW(0, Name, Properties(), 1);        // one of ours that was cut off
         int e = StartTraceW(out session, Name, Properties()); if (e != 0) { Failure = e == 5 ? "administrator rights are needed" : "Windows did not start the trace: error " + e; return false; }
+        var which = new byte[48]; Perf.ToByteArray().CopyTo(which, 0); which[16] = 46; Thread_.ToByteArray().CopyTo(which, 24); which[40] = 36;                    // call paths for samples and switches
+        e = TraceSetInformation(session, 3, which, which.Length); if (e != 0) { Failure = "Windows gives no call paths: error " + e; Stop(); return false; }
         keep = Take; IntPtr f = Marshal.AllocHGlobal(448); for (int i = 0; i < 448; i += 8) Marshal.WriteInt64(f, i, 0);     // EVENT_TRACE_LOGFILEW
         Marshal.WriteIntPtr(f, 8, Marshal.StringToHGlobalUni(Name)); Marshal.WriteInt32(f, 28, 0x10001100); Marshal.WriteIntPtr(f, 424, Marshal.GetFunctionPointerForDelegate(keep));
         reader = OpenTraceW(f); if (reader == ulong.MaxValue) { Failure = "Windows did not open the trace: error " + Marshal.GetLastWin32Error(); Stop(); return false; }
@@ -144,15 +149,24 @@ public class Recorder {
     public void Stop() {
         var p = Properties(); ControlTraceW(session, null, p, 1); EventsLost = BitConverter.ToUInt32(p, 88) + BitConverter.ToUInt32(p, 100); if (loop != null) loop.Join(20000); if (reader != ulong.MaxValue) CloseTrace(reader);
     }
+    int Number(int from, int to) {                                                                 // the same path is kept once
+        ulong h = 14695981039346656037; for (int i = from; i < to; i++) h = (h ^ (ulong)frame[i]) * 1099511628211; List<int> l; if (!byHash.TryGetValue(h, out l)) byHash[h] = l = new List<int>(1);
+        foreach (int k in l) { var p = Paths[k]; if (p.Length != to - from) continue; int i = 0; while (i < p.Length && p[i] == (ulong)frame[from + i]) i++; if (i == p.Length) return k; }
+        var n = new ulong[to - from]; for (int i = 0; i < n.Length; i++) n[i] = (ulong)frame[from + i]; Paths.Add(n); l.Add(Paths.Count - 1); return Paths.Count - 1;
+    }
     void Take(IntPtr r) {
         try {
-            byte op = Marshal.ReadByte(r, 45); if (op != 36 && op != 50 && op != 46 && op != 1) return; var g = (Guid)Marshal.PtrToStructure(new IntPtr(r.ToInt64() + 24), typeof(Guid));
+            byte op = Marshal.ReadByte(r, 45); if (op != 36 && op != 50 && op != 46 && op != 32 && op != 1) return; var g = (Guid)Marshal.PtrToStructure(new IntPtr(r.ToInt64() + 24), typeof(Guid));
             long t = Marshal.ReadInt64(r, 16); int cpu = (ushort)Marshal.ReadInt16(r, 80) & 4095, n = (ushort)Marshal.ReadInt16(r, 86); IntPtr d = Marshal.ReadIntPtr(r, 96);
             if (g == Thread_) {
                 if (op == 36 && n >= 16) { int a = Marshal.ReadInt32(d, 0), b = Marshal.ReadInt32(d, 4); on[cpu] = a; if (mine.Contains(a) || mine.Contains(b)) Rows.Add(new Row { T = t, Kind = 0, A = a, B = b, Ip = Marshal.ReadByte(d, 14) == 5 ? 1ul : 0 }); }
                 else if (op == 50 && n >= 7) { int a = Marshal.ReadInt32(d, 0); if (mine.Contains(a)) Rows.Add(new Row { T = t, Kind = 1, A = a, B = (Marshal.ReadByte(d, 6) & 1) != 0 ? 0 : on[cpu] }); }
                 else if (op == 1 && n >= 8 && Marshal.ReadInt32(d, 0) == process) mine.Add(Marshal.ReadInt32(d, 4));
             } else if (op == 46 && g == Perf && n >= 12) { int a = Marshal.ReadInt32(d, 8); if (mine.Contains(a)) Rows.Add(new Row { T = t, Kind = 2, A = a, Ip = (ulong)Marshal.ReadInt64(d, 0) }); }
+            else if (op == 32 && g == Path_ && n >= 24) {
+                int a = Marshal.ReadInt32(d, 12); if (!mine.Contains(a)) return; int k = Math.Min(256, (n - 16) / 8); Marshal.Copy(new IntPtr(d.ToInt64() + 16), frame, 0, k); int first = 0; while (first < k && frame[first] < 0) first++;
+                if (first < k) Rows.Add(new Row { T = Marshal.ReadInt64(d, 0), Kind = 3, A = a, B = Number(first, k) });
+            }
         } catch (Exception e) { Failure = e.Message; }
     }
 }
@@ -178,21 +192,24 @@ public class Symbols : IDisposable {
 // The one chain of work the frames hang on: from the end of the window back to its beginning, through whoever woke each sleeper
 public class Chain {
     public class Of { public string Name = ""; public int Id; public double OnChain, Sleeps, Runs, Ready; public int Switches; public Dictionary<string, double> What = new Dictionary<string, double>(); }
+    public class Step { public long From, To; public int Thread; public string What; public int Path = -1; }     // Path: where it ran, or where it slept
+    public List<Step> Steps = new List<Step>(); public Dictionary<int, double> RunPaths = new Dictionary<int, double>(), WaitPaths = new Dictionary<int, double>();
+    static void Put(Dictionary<int, double> d, int k, double v) { double o; d.TryGetValue(k, out o); d[k] = o + v; }
     public double Runs, Ready, Outside, Taken, Begins; public int HandOvers; public Dictionary<int, Of> Threads = new Dictionary<int, Of>(); public int Start;
-    struct Sw { public long T; public bool On, Waits; } struct Rd { public long T; public int By; }
+    struct Sw { public long T; public bool On, Waits; public int Path; } struct Rd { public long T; public int By; }
     static void Put(Dictionary<string, double> d, string k, double v) { double o; d.TryGetValue(k, out o); d[k] = o + v; }
     static int Before(IList<long> t, long x) { int a = 0, b = t.Count; while (a < b) { int m = (a + b) / 2; if (t[m] < x) a = m + 1; else b = m; } return a - 1; }      // the last one before x
-    public static Chain Walk(IList<Recorder.Row> rows, Dictionary<int, string> names, Func<ulong, string> what, long from, long to, double hz, int start) {
-        var c = new Chain(); var sw = new Dictionary<int, List<Sw>>(); var rd = new Dictionary<int, List<Rd>>(); var sm = new Dictionary<int, List<KeyValuePair<long, ulong>>>(); double ms = 1000 / hz;
+    public static Chain Walk(IList<Recorder.Row> rows, Dictionary<int, string> names, Func<ulong, string> what, long from, long to, double hz, int start, bool steps) {
+        var c = new Chain(); var sw = new Dictionary<int, List<Sw>>(); var rd = new Dictionary<int, List<Rd>>(); var sm = new Dictionary<int, List<Recorder.Row>>(); double ms = 1000 / hz;
         Func<int, Of> of = id => { Of o; if (!c.Threads.TryGetValue(id, out o)) { string s; names.TryGetValue(id, out s); c.Threads[id] = o = new Of { Id = id, Name = string.IsNullOrEmpty(s) ? "thread " + id : s }; } return o; };
         Action<int, Sw> add = (id, x) => { if (!names.ContainsKey(id)) return; List<Sw> l; if (!sw.TryGetValue(id, out l)) sw[id] = l = new List<Sw>(); l.Add(x); };
         foreach (var r in rows.OrderBy(x => x.T)) {
             if (r.T > to) break;
-            if (r.Kind == 0) { add(r.A, new Sw { T = r.T, On = true }); add(r.B, new Sw { T = r.T, Waits = r.Ip == 1 }); }
+            if (r.Kind == 0) { add(r.A, new Sw { T = r.T, On = true, Path = r.Path }); add(r.B, new Sw { T = r.T, Waits = r.Ip == 1 }); }
             else if (r.Kind == 1) { List<Rd> l; if (!rd.TryGetValue(r.A, out l)) rd[r.A] = l = new List<Rd>(); l.Add(new Rd { T = r.T, By = r.B }); }
-            else { List<KeyValuePair<long, ulong>> l; if (!sm.TryGetValue(r.A, out l)) sm[r.A] = l = new List<KeyValuePair<long, ulong>>(); l.Add(new KeyValuePair<long, ulong>(r.T, r.Ip)); }
+            else if (r.Kind == 2) { List<Recorder.Row> l; if (!sm.TryGetValue(r.A, out l)) sm[r.A] = l = new List<Recorder.Row>(); l.Add(r); }
         }
-        var st = sw.ToDictionary(x => x.Key, x => (IList<long>)x.Value.Select(y => y.T).ToArray()); var rt = rd.ToDictionary(x => x.Key, x => (IList<long>)x.Value.Select(y => y.T).ToArray()); var mt = sm.ToDictionary(x => x.Key, x => (IList<long>)x.Value.Select(y => y.Key).ToArray());
+        var st = sw.ToDictionary(x => x.Key, x => (IList<long>)x.Value.Select(y => y.T).ToArray()); var rt = rd.ToDictionary(x => x.Key, x => (IList<long>)x.Value.Select(y => y.T).ToArray()); var mt = sm.ToDictionary(x => x.Key, x => (IList<long>)x.Value.Select(y => y.T).ToArray());
         foreach (var x in sw) {                                                                    // all threads, on the chain or not
             var o = of(x.Key); var l = x.Value;
             for (int i = 0; i < l.Count; i++) {
@@ -206,33 +223,71 @@ public class Chain {
             IList<long> T; if (!st.TryGetValue(at, out T)) { c.Begins += (t - from) * ms; break; } int i = Before(T, t); if (i < 0) { c.Begins += (t - from) * ms; break; } var e = sw[at][i];
             if (!e.On) { c.Taken += (t - Math.Max(e.T, from)) * ms; t = e.T; continue; }
             long lo = Math.Max(e.T, from); var o = of(at); double run = (t - lo) * ms; o.OnChain += run; c.Runs += run; IList<long> M; mt.TryGetValue(at, out M); M = M ?? none; int a = Before(M, lo) + 1, b = Before(M, t);
-            if (b >= a) for (int k = a; k <= b; k++) Put(o.What, what(sm[at][k].Value), run / (b - a + 1)); else Put(o.What, "", run);
+            if (b >= a) for (int k = a; k <= b; k++) { Put(o.What, what(sm[at][k].Ip), run / (b - a + 1)); Put(c.RunPaths, sm[at][k].Path, run / (b - a + 1)); } else { Put(o.What, "", run); Put(c.RunPaths, -2, run); }
+            if (steps) c.Steps.Add(new Step { From = lo, To = t, Thread = at, What = "runs", Path = b >= a ? sm[at][(a + b) / 2].Path : -1 });
             if (e.T <= from) break; int j = i - 1; while (j >= 0 && sw[at][j].On) j--; if (j < 0) { c.Begins += (e.T - from) * ms; break; }
             var off = sw[at][j]; IList<long> R; rt.TryGetValue(at, out R); R = R ?? none; int p = Before(R, e.T + 1);
             if (off.Waits && p >= 0 && R[p] >= off.T) {
-                long w = R[p]; int by = rd[at][p].By; c.HandOvers++; c.Ready += (e.T - Math.Max(w, from)) * ms;
-                if (by == 0 || by == at || !names.ContainsKey(by)) { double z = Math.Max(0, w - Math.Max(off.T, from)) * ms; c.Outside += z; o.Sleeps += z; t = off.T; } else { t = w; at = by; }
+                long w = R[p]; int by = rd[at][p].By; c.HandOvers++; c.Ready += (e.T - Math.Max(w, from)) * ms; bool outside = by == 0 || by == at || !names.ContainsKey(by);
+                if (steps && e.T > w) c.Steps.Add(new Step { From = Math.Max(w, from), To = e.T, Thread = at, What = "ready, not on a processor yet" });
+                if (steps) c.Steps.Add(new Step { From = Math.Max(off.T, from), To = Math.Max(w, from), Thread = at, What = outside ? "sleeps until the card, a timer, a file or Windows wakes it" : "slept until " + of(by).Name + " woke it", Path = e.Path });
+                if (outside) { double z = Math.Max(0, w - Math.Max(off.T, from)) * ms; c.Outside += z; o.Sleeps += z; Put(c.WaitPaths, e.Path, z); t = off.T; } else { t = w; at = by; }
             } else { c.Taken += (e.T - Math.Max(off.T, from)) * ms; t = off.T; }
         }
         return c;
     }
 }
 
-// A trace on disk: only the game's own threads, about 2 MB a second
+// A trace on disk, packed: only the game's own threads, a few MB a second
 public static class TraceFile {
-    public static void Save(string path, Recorder r, IDictionary<int, string> names, Symbols symbols, long from, long to, double hz) {
-        var ids = new Dictionary<string, int>(); using (var w = new BinaryWriter(new BufferedStream(File.Create(path), 1 << 20), Encoding.UTF8)) {
-            w.Write(0x31504f4c); w.Write(from); w.Write(to); w.Write(hz); w.Write(names.Count); foreach (var n in names) { w.Write(n.Key); w.Write(n.Value ?? ""); }
-            var rows = r.Rows; var at = new int[rows.Count]; for (int i = 0; i < at.Length; i++) if (rows[i].Kind == 2) { string s = symbols.Of(rows[i].Ip); int k; if (!ids.TryGetValue(s, out k)) ids[s] = k = ids.Count; at[i] = k; }
-            w.Write(ids.Count); foreach (var s in ids.OrderBy(x => x.Value)) w.Write(s.Key); w.Write(rows.Count); for (int i = 0; i < at.Length; i++) { w.Write(rows[i].T); w.Write(rows[i].Kind); w.Write(rows[i].A); w.Write(rows[i].Kind == 2 ? at[i] : rows[i].Kind == 0 ? (rows[i].Ip == 1 ? rows[i].B | int.MinValue : rows[i].B) : rows[i].B); }
+    // Each path under the row it belongs to: the same thread at the same moment
+    public static List<Recorder.Row> Join(List<Recorder.Row> rows) {
+        var at = new Dictionary<long, List<Recorder.Row>>(); foreach (var r in rows) if (r.Kind == 3) { List<Recorder.Row> l; if (!at.TryGetValue(r.T, out l)) at[r.T] = l = new List<Recorder.Row>(1); l.Add(r); }
+        var o = new List<Recorder.Row>(rows.Count); foreach (var r in rows) { if (r.Kind == 3) continue; var x = r; x.Path = -1; List<Recorder.Row> l; if (r.Kind != 1 && at.TryGetValue(r.T, out l)) foreach (var p in l) if (p.A == r.A) x.Path = p.B; o.Add(x); }
+        return o;
+    }
+    public static void Save(string path, Recorder r, IDictionary<int, string> names, Symbols symbols, long from, long to, double hz) { Save(path, Join(r.Rows), r.Paths, names, symbols.Of, from, to, hz); }
+    public static void Save(string path, List<Recorder.Row> rows, List<ulong[]> paths, IDictionary<int, string> names, Func<ulong, string> symbol, long from, long to, double hz) {
+        var ids = new Dictionary<string, int>(); Func<ulong, int> id = ip => { string s = symbol(ip); int k; if (!ids.TryGetValue(s, out k)) ids[s] = k = ids.Count; return k; };
+        var at = new int[rows.Count]; for (int i = 0; i < at.Length; i++) if (rows[i].Kind == 2) at[i] = id(rows[i].Ip);
+        var P = paths.Select(p => { var l = new List<int>(); foreach (ulong ip in p) { int k = id(ip); if (l.Count == 0 || l[l.Count - 1] != k) l.Add(k); } return l; }).ToArray();       // a function that calls itself is named once
+        using (var w = new BinaryWriter(new BufferedStream(new System.IO.Compression.GZipStream(File.Create(path), System.IO.Compression.CompressionLevel.Fastest), 1 << 20), Encoding.UTF8)) {
+            w.Write(0x32504f4c); w.Write(from); w.Write(to); w.Write(hz); w.Write(names.Count); foreach (var n in names) { w.Write(n.Key); w.Write(n.Value ?? ""); }
+            w.Write(ids.Count); foreach (var s in ids.OrderBy(x => x.Value)) w.Write(s.Key); w.Write(P.Length); foreach (var p in P) { w.Write(p.Count); foreach (int k in p) w.Write(k); }
+            w.Write(rows.Count); for (int i = 0; i < at.Length; i++) { var x = rows[i]; w.Write(x.T); w.Write(x.Kind); w.Write(x.A); w.Write(x.Kind == 2 ? at[i] : x.Kind == 0 && x.Ip == 1 ? x.B | int.MinValue : x.B); if (x.Kind != 1) w.Write(x.Path); }
         }
     }
-    public class Read { public long From, To; public double Hz; public Dictionary<int, string> Names = new Dictionary<int, string>(); public string[] What; public List<Recorder.Row> Rows; 
+    public class Read { public long From, To; public double Hz; public Dictionary<int, string> Names = new Dictionary<int, string>(); public string[] What; public int[][] Paths = new int[0][]; public List<Recorder.Row> Rows;
+        static readonly System.Text.RegularExpressions.Regex Dull = new System.Text.RegularExpressions.Regex(@"^(std|core|alloc|\w+\.dll: |.*\.dll$|Windows' kernel|__scrt|_?mainCRT|invoke_main|<?(std|core|alloc)::)|closure_env\$|FnOnce|LocalKey|__rust_|catch_unwind|panicking|^BaseThreadInitThunk", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        static string Short(string f) { string q = null; while (q != f) { q = f; f = System.Text.RegularExpressions.Regex.Replace(f, @"<[^<>]*>", ""); } return f == "" ? q : f; }
+        // The path in words, innermost first: the functions of the program, without those of Windows and of the language. All: every one of them
+        public string Say(int path, int most, bool all) {
+            if (path == -2) return "(stretches too short for a sample)"; if (path < 0 || path >= Paths.Length) return "(no path)"; var o = new List<string>(); foreach (int k in Paths[path]) { string f = What[k]; if (!all && Dull.IsMatch(f)) continue; f = Short(f); if (o.Count == 0 || o[o.Count - 1] != f) o.Add(f); }
+            if (o.Count == 0) return all || Paths[path].Length == 0 ? "(no path)" : Say(path, most, true); return string.Join(" < ", o.Take(most)) + (o.Count > most ? " < ..." : "");
+        }
+        // The same paths, cut at so many functions, added up
+        public List<KeyValuePair<string, double>> Sum(Dictionary<int, double> of, int most) { var d = new Dictionary<string, double>(); foreach (var x in of) { string k = Say(x.Key, most, false); double v; d.TryGetValue(k, out v); d[k] = v + x.Value; } return d.OrderByDescending(x => x.Value).ToList(); }
+        // Every path through a function, over all threads: ms that ran (samples), and ms asleep in it
+        public List<Tuple<double, double, string>> Through(string function, long from, long to, int most) {
+            var hit = Paths.Select(p => p.Any(k => What[k].IndexOf(function, StringComparison.OrdinalIgnoreCase) >= 0)).ToArray(); var run = new Dictionary<int, double>(); var sleep = new Dictionary<int, double>(); var off = new Dictionary<int, long>(); double ms = 1000 / Hz;
+            foreach (var r in Rows) {
+                if (r.T < from || r.T > to) continue;
+                if (r.Kind == 2 && r.Path >= 0 && hit[r.Path]) { double v; run.TryGetValue(r.Path, out v); run[r.Path] = v + 1; }
+                if (r.Kind == 0) { long t; if (off.TryGetValue(r.A, out t)) { off.Remove(r.A); if (r.Path >= 0 && hit[r.Path]) { double v; sleep.TryGetValue(r.Path, out v); sleep[r.Path] = v + (r.T - t) * ms; } } if (r.Ip == 1) off[r.B] = r.T; }
+            }
+            var all = new Dictionary<string, double[]>(); foreach (var x in run) { string k = Say(x.Key, most, false); double[] v; if (!all.TryGetValue(k, out v)) all[k] = v = new double[2]; v[0] += x.Value; } foreach (var x in sleep) { string k = Say(x.Key, most, false); double[] v; if (!all.TryGetValue(k, out v)) all[k] = v = new double[2]; v[1] += x.Value; }
+            return all.Select(x => Tuple.Create(x.Value[0], x.Value[1], x.Key)).OrderByDescending(x => x.Item1 + x.Item2).ToList();
+        }
         // The thread that hands the game's own pictures over: its being on a processor at these moments stands out most from how much it works anyway.
         // Generated pictures come from a thread of the upscaler's, so the share of the moments that are the game's own is the second number. Thread 0: none stands out
         public Tuple<int, double> Presenter(long[] moments) {
             foreach (var x in Presenters(moments).Where(x => x.Item2 > .15 && x.Item2 - x.Item3 > .1)) { string n = Names[x.Item1] ?? ""; if (n.IndexOf("Presenter", StringComparison.OrdinalIgnoreCase) < 0 && !n.StartsWith("sl.")) return Tuple.Create(x.Item1, x.Item2 > .8 ? 1 : x.Item2); }
             return Tuple.Create(0, 0.0);
+        }
+        // Those of the moments at which this thread was on a processor: the pictures it handed over itself
+        public long[] Own(long[] moments, int thread) {
+            var o = new List<long>(); var m = moments.Where(x => x > From && x < To).OrderBy(x => x).ToArray(); int k = 0; bool on = false;
+            foreach (var r in Rows) { for (; k < m.Length && m[k] < r.T; k++) if (on) o.Add(m[k]); if (r.Kind == 0) { if (r.B == thread) on = false; if (r.A == thread) on = true; } } return o.ToArray();
         }
         // thread, share of the moments it was on, share of the time it works
         public List<Tuple<int, double, double>> Presenters(long[] moments) {
@@ -243,12 +298,14 @@ public static class TraceFile {
             }
             return hits.Select(x => { long w; works.TryGetValue(x.Key, out w); return Tuple.Create(x.Key, x.Value / (double)Math.Max(1, m.Length), w / (double)(To - From)); }).OrderByDescending(x => x.Item2 - x.Item3).ToList();
         }
-        public Chain Walk(long from, long to, int start) { return Chain.Walk(Rows, Names, x => What[(int)x], Math.Max(from, From), Math.Min(to, To), Hz, start); } }
+        public Chain Walk(long from, long to, int start) { return Walk(from, to, start, false); }
+        public Chain Walk(long from, long to, int start, bool steps) { return Chain.Walk(Rows, Names, x => What[(int)x], Math.Max(from, From), Math.Min(to, To), Hz, start, steps); } }
     public static Read Load(string path) {
-        using (var f = new BinaryReader(new BufferedStream(File.OpenRead(path), 1 << 20), Encoding.UTF8)) {
-            if (f.ReadInt32() != 0x31504f4c) throw new InvalidDataException("not a trace of this loop"); var r = new Read { From = f.ReadInt64(), To = f.ReadInt64(), Hz = f.ReadDouble() }; for (int n = f.ReadInt32(); n > 0; n--) { int k = f.ReadInt32(); r.Names[k] = f.ReadString(); }
-            r.What = new string[f.ReadInt32()]; for (int i = 0; i < r.What.Length; i++) r.What[i] = f.ReadString(); int m = f.ReadInt32(); r.Rows = new List<Recorder.Row>(m);
-            for (; m > 0; m--) { var x = new Recorder.Row { T = f.ReadInt64(), Kind = f.ReadByte(), A = f.ReadInt32(), B = f.ReadInt32() }; if (x.Kind == 2) { x.Ip = (ulong)x.B; x.B = 0; } else if (x.Kind == 0 && x.B < 0) { x.B &= int.MaxValue; x.Ip = 1; } r.Rows.Add(x); }
+        using (var f = new BinaryReader(new BufferedStream(new System.IO.Compression.GZipStream(File.OpenRead(path), System.IO.Compression.CompressionMode.Decompress), 1 << 20), Encoding.UTF8)) {
+            if (f.ReadInt32() != 0x32504f4c) throw new InvalidDataException("not a trace of this loop"); var r = new Read { From = f.ReadInt64(), To = f.ReadInt64(), Hz = f.ReadDouble() }; for (int n = f.ReadInt32(); n > 0; n--) { int k = f.ReadInt32(); r.Names[k] = f.ReadString(); }
+            r.What = new string[f.ReadInt32()]; for (int i = 0; i < r.What.Length; i++) r.What[i] = f.ReadString(); r.Paths = new int[f.ReadInt32()][]; for (int i = 0; i < r.Paths.Length; i++) { var p = new int[f.ReadInt32()]; for (int k = 0; k < p.Length; k++) p[k] = f.ReadInt32(); r.Paths[i] = p; }
+            int m = f.ReadInt32(); r.Rows = new List<Recorder.Row>(m);
+            for (; m > 0; m--) { var x = new Recorder.Row { T = f.ReadInt64(), Kind = f.ReadByte(), A = f.ReadInt32(), B = f.ReadInt32(), Path = -1 }; if (x.Kind != 1) x.Path = f.ReadInt32(); if (x.Kind == 2) { x.Ip = (ulong)x.B; x.B = 0; } else if (x.Kind == 0 && x.B < 0) { x.B &= int.MaxValue; x.Ip = 1; } r.Rows.Add(x); }
             r.Rows = r.Rows.OrderBy(x => x.T).ToList(); if (r.Rows.Count > 0) { r.From = Math.Max(r.From, r.Rows.Min(x => x.T)); r.To = Math.Min(r.To, r.Rows.Max(x => x.T)); }      // starting and stopping a trace takes Windows a moment
             return r;
         }
