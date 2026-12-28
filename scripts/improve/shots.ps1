@@ -1,0 +1,15 @@
+# Pictures of the screen every few seconds while the game runs, to compare by eye. Start it in a second window beside loop.py; never during a run whose numbers count.
+#   .\shots.ps1 -Out <folder> [-Every 4] [-Skip 60] [-Max 14] [-Burst 6]     Burst: so many in a row each time, for things that flicker or move
+# Look through them before you share any: they show whatever is on the screen. SPDX-License-Identifier: GPL-3.0-or-later
+param([Parameter(Mandatory)][string]$Out, [double]$Every = 4, [int]$Skip = 40, [int]$Max = 14, [int]$Burst = 1, [string]$Process = 'vodka-loop')
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+New-Item -ItemType Directory -Force $Out | Out-Null
+while (-not ($p = Get-Process -Name $Process -ErrorAction SilentlyContinue | Select-Object -First 1)) { Start-Sleep -Milliseconds 500 }
+$from = $p.StartTime; $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+for ($n = 0; $n -lt $Max -and -not $p.HasExited; $n++) {
+    $due = $Skip + $n * $Every; $wait = $due - ((Get-Date) - $from).TotalSeconds; if ($wait -gt 0) { Start-Sleep -Milliseconds ([int](1000 * $wait)) }
+    for ($k = 0; $k -lt $Burst; $k++) {
+        $m = New-Object Drawing.Bitmap $b.Width, $b.Height; $g = [Drawing.Graphics]::FromImage($m); $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); $g.Dispose()
+        $m.Save((Join-Path $Out ('s{0:D3}-{1}.jpg' -f [int]$due, $k)), [Drawing.Imaging.ImageFormat]::Jpeg); $m.Dispose()
+    }
+}

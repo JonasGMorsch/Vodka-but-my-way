@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""The shader files of the direct renderer (LARP_DIRECT=1), made on this PC out of the player's own game. They hold the game's programs: never share or commit them.
+
+    python make_pack.py --lists <cache>/pipelines --card rdna2 --base-maker <their make-pack.exe> --base-choice <their amd-choice.txt> --maker <our make-pack.exe> --shaders <shader-replace> --out <folder>
+
+--lists       `created-pipelines.bin` and `created-shaders.bin`, which a drive with the usual renderer writes down (loop.py keeps them in <work>/cache/pipelines)
+--base-maker  make-pack of Hustler AMD (GPL-3.0-or-later). Our translator refuses 57 programs, most of them trace rays; theirs makes them. docs/improvement-loop/DIRECT-RENDERER.md says how to build it
+--maker       ours: cargo build --release -p hustler-pack
+Steps: 1. theirs makes all programs. 2. Ours makes all it can anew, over them. 3. The 14 readers of the lighting's tile list get its writer's layout (without this: striped shadows).
+4. The forms for joined draws (optional: about 0.3 to 0.5 fps on an RX 6800). About 10 minutes on 32 threads, 2 GB of disk. Each step is left out if its result is there.
+Then it prints the switches to play with. SPDX-License-Identifier: GPL-3.0-or-later"""
+import argparse, os, subprocess, sys, time
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Programs whose hand-written form was slower than the translated one in this renderer (RX 6800).
+PLAIN = 'f22a76fcb967ee59,36f04a4ed0ad1d9b,940c2635dc1312f4,a25ed0e3d4d521ba,3592426e3e9142d8,b1317a69b11072be'
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for k in ('lists', 'base-maker', 'base-choice', 'maker', 'shaders', 'out'): a.add_argument('--' + k, required=True)
+    a.add_argument('--card', required=True, choices=('rdna2', 'rdna3', 'rdna4')); a.add_argument('--threads', type=int, default=max(1, (os.cpu_count() or 2) - 2)); a.add_argument('--no-joined', action='store_true'); o = a.parse_args()
+    lists = os.path.abspath(o.lists); out = os.path.abspath(o.out); shaders = os.path.join(lists, 'created-shaders.bin'); os.makedirs(out, exist_ok=True); p = lambda n: os.path.join(out, n)
+    if not os.path.isfile(shaders) or os.path.getsize(shaders) < 150e6: sys.exit('%s is missing or not complete (about 197 MB): drive a lap with the usual renderer first' % shaders)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('LARP_')}; env.update(LARP_AMD_FAST_FP='1', LARP_KILLS_GO_ON='all', RUST_LOG='warn', MAKE_PACK_NOT_WRITTEN=PLAIN, N=str(o.threads))
+
+    def step(n, what, result, *command):
+        if os.path.exists(result): print('[%d of 4] %s: there already' % (n, what)); return
+        print('[%d of 4] %s ...' % (n, what), flush=True); t = time.time(); log = p('step-%d.log' % n)
+        with open(log, 'w', encoding='utf-8') as f: code = subprocess.run(command, env=env, stdout=f, stderr=subprocess.STDOUT, creationflags=0x40).returncode
+        if code or not os.path.exists(result): sys.exit('failed (%s): %s' % (code, log))
+        print('         %.1f minutes' % ((time.time() - t) / 60))
+    py = [sys.executable, '-I']; t = str(o.threads)
+    if not os.path.exists(p('render.pack')):
+        step(1, 'all programs, by the pack maker of Hustler AMD', p('base.pack'), o.base_maker, '--card', o.card, '--threads', t, '--choice', o.base_choice, lists, p('base.pack'))
+        step(2, 'all this branch translates, over them', p('render.pack'), o.maker, '--card', o.card, '--threads', t, '--over', p('base.pack'), '--choice', os.path.join(HERE, 'choice.txt'), '--written', o.shaders, '--without', 'depth_of_field,vignette', shaders, p('render.pack'))
+        for n in ('base.pack', 'base.pipelines'):
+            if os.path.exists(p(n)): os.remove(p(n))
+    step(3, 'one layout of the tile list for all', p(os.path.join('wide-tiles', 'ffd9788ba9fec033.compute.bindings')), *py, os.path.join(HERE, 'widen_tiles.py'), p('render.pack'), p('wide-tiles'))
+    if not o.no_joined:
+        step(4, 'the forms for joined draws', p('render.runs'), *py, os.path.join(HERE, 'join_ms.py'), p('render.pack'), p('render.runs'))
+        step(4, 'what their pixel programs read', p('render.reads'), *py, os.path.join(HERE, 'ps_reads.py'), p('render.pack'), p('render.reads'))
+    print('\nTo play and to measure with it:\n  LARP_DIRECT=1 LARP_PC_RENDER_PACK=%s LARP_PC_RENDER_SWAP=%s%s LARP_PC_SORT=64' % (p('render.pack'), p('wide-tiles'), '' if o.no_joined else ' LARP_PC_RUNS_FILE=' + p('render.runs')))
+    print('The first start compiles for the card: 10 to 60 minutes.')
+
+
+if __name__ == '__main__': main()

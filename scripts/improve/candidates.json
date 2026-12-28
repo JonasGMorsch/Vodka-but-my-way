@@ -1,0 +1,24 @@
+{
+ "about": "What loop.py improve tries, one at a time, in this order. name; set = the switches; for = which limit it aims at (cpu, ram, card, stutter); note = why, and what it did on the PC this list comes from (RX 6800, Xeon E5-2696 v3 with 36 threads, 64 GB). look: compare pictures before playing with it. direct: only with LARP_DIRECT=1. card: only if the card's name matches. An empty value takes a switch away. Add your own: aim at what the worst frames wait for, and say in the note what you expect.",
+ "candidates": [
+  {"name": "even-list-threads-12", "set": "LARP_THIN_THREADS=12", "for": ["cpu", "stutter"], "note": "more threads that translate lists. There: 1% low 25.3 and 26.4 against 23.5 twice, same average, 4% more processor time. Only for 24 threads and more"},
+  {"name": "list-threads-4", "set": "LARP_THIN_THREADS=4", "for": ["cpu"], "note": "the opposite, for 6 and 8 cores: never measured by us"},
+  {"name": "recorders-6", "set": "LARP_SUBRENDER_WORKERS=6", "for": ["cpu"], "note": "fewer recording threads than the default of 8 from 16 threads on"},
+  {"name": "recorders-7", "set": "LARP_SUBRENDER_WORKERS=7", "for": ["cpu"], "note": "the step between"},
+  {"name": "descriptors-in-one-pass", "set": "LARP_DESCRIPTOR_SINGLE_PASS=1 LARP_OPT_VIEW_MIRROR=1", "for": ["cpu"], "note": "less work for each view. There: +0.1 fps, p95 38.2 to 37.6 ms"},
+  {"name": "short-spin", "set": "LARP_THIN_SPIN_US=100", "for": ["cpu", "stutter"], "note": "threads look for new work a moment longer before they sleep: fewer wakes"},
+  {"name": "smaller-pieces-sent-sooner", "set": "LARP_SEND_AS_PREPARED_PARTS=6 LARP_SEND_AS_PREPARED_MIN_WEIGHT=64", "for": ["cpu", "card"], "note": "the card gets its work in more pieces, so it stands still less. With few cores it may cost more than it brings"},
+  {"name": "tile-queue", "set": "LARP_TILE_QUEUE=1", "for": ["stutter", "card"], "note": "memory is mapped beside the drawing instead of in it. There: same fps, 0.1% low 20.0 against 18.5 by night"},
+  {"name": "own-heaps-for-rays", "set": "LARP_RT_SLAB_HEAPS=0", "for": ["stutter"], "note": "there: 1% low 23.2 against 22.3 in two batches"},
+  {"name": "large-pages", "set": "LARP_LARGE_HEAP_MB=6144", "for": ["cpu"], "note": "6 GB in 2 MiB pages, taken once. Only with 32 GB of RAM and more, and the right to lock pages in memory"},
+  {"name": "unpacked-files-in-ram-2gb", "set": "LARP_INFLATE_CACHE_MB=2048", "for": ["cpu", "stutter"], "note": "less unpacking for 2 GB of RAM. Not for 16 GB"},
+  {"name": "unpacked-files-in-ram-256mb", "set": "LARP_INFLATE_CACHE_MB=256", "for": ["ram"], "note": "for 16 GB: more unpacking, less memory. Never measured by us"},
+  {"name": "unpacked-files-on-ssd", "set": "LARP_DSTORAGE_STORE_ZLIB=1 LARP_DSTORAGE_ZLIB_CAP_MB=20480 LARP_DSTORAGE_ZLIB_ROTATE=0", "for": ["cpu", "stutter"], "note": "up to 20 GB on the SSD; the first drives only fill it. There: 40.2 against 39.4 fps on long drives at 720p"},
+  {"name": "fsr-3.1", "set": "LARP_FSR_VERSION=3.1", "for": ["card"], "card": "RX 6|Radeon", "look": true, "note": "FSR 3.1 instead of the newest one. RX 6800: 0.94 against 2.24 ms at 1440p. The default on RDNA 2 already"},
+  {"name": "xess-pictures-beside", "set": "LARP_FRAME_GENERATION=2x LARP_XEFG_QUEUE=own", "for": ["card"], "look": true, "note": "XeSS frame generation on a compute queue of its own. Compare it with the next one, not with no frame generation. RX 6800: 2.0 instead of 3.7 ms a frame"},
+  {"name": "xess-pictures-in-line", "set": "LARP_FRAME_GENERATION=2x LARP_XEFG_QUEUE=graphics", "for": ["card"], "look": true, "note": "the same on the drawing queue, as Intel's library does by itself"},
+  {"name": "registers-off", "set": "LARP_RDNA2_TUNING=0 LARP_LOOP_TAILS=0 LARP_LOOP_EXIT=0", "for": ["card"], "card": "RX 6", "note": "RX 6000 only: what the register work of this branch is worth on your card, by taking it away. New shader keys: the warm-up start compiles for a long time"},
+  {"name": "draws-as-they-come", "set": "LARP_PC_SORT=0", "for": ["card"], "direct": true, "note": "direct renderer. Sorting them was worth 0.55 fps on an RX 6800. Finer: loop.py laps"},
+  {"name": "rays-on-the-drawing-queue", "set": "LARP_PC_RAYS_BESIDE=0", "for": ["card"], "direct": true, "note": "direct renderer. Beside the drawing was better on an RX 6800"}
+ ]
+}
