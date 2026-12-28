@@ -63,8 +63,10 @@ const CHUNK: u64 = 16 << 20;
 const CHUNKS: usize = 16;
 /// Buffers for rows that nobody has used for a while go, but for these.
 const CHUNKS_KEPT: usize = 2;
-/// Bytes of rows the card gets in one go.
-const AT_ONCE: u64 = 64 << 20;
+/// Bytes of rows the card gets in one go, and textures: what is wanted at once waits for no more than that. (Was 64 MiB. 16, and that what somebody waits
+/// for goes first ([`ahead`]), are VIctory Bogdy's, 3.2 DELUXE, GPL-3.0-or-later: the last of 430 textures was waited for 2 ms and not 8, they say.)
+const AT_ONCE: u64 = 16 << 20;
+const TEXTURES_AT_ONCE: usize = 256;
 /// So many lists are on their way at most; what comes meanwhile goes into the next one together. (Some drivers are through with no more than about 200
 /// lists a second, however little is in them: with one for each texture thousands wait there, and textures come many seconds late. Darner's 5e90df53,
 /// GPL-3.0-or-later.) `LARP_PC_COPY_LISTS=<n>`: another number, 0: as many as there is something for.
@@ -83,10 +85,37 @@ fn early() -> bool {
     *ON
 }
 
-/// Bytes of rows in one list.
+/// Bytes of rows in one list. `LARP_PC_FILES_AT_ONCE_MIB=<n>` (live): another number.
 fn at_once() -> u64 {
-    static MOST: LazyLock<u64> = LazyLock::new(|| std::env::var("LARP_PC_FILES_AT_ONCE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(AT_ONCE, |m| m.max(1) << 20));
-    *MOST
+    static MOST: super::live::Live = super::live::Live::new("LARP_PC_FILES_AT_ONCE_MIB");
+    MOST.get().map_or(AT_ONCE, |m| m.clamp(1, 4096) << 20)
+}
+
+/// Bytes of rows the card gets in one frame for textures that show nothing yet; 0: all at once. For a trial: with a new scene hundreds of MiB come in a
+/// few frames. `LARP_PC_NEW_MIB=<n>` (live).
+fn new_a_frame() -> u64 {
+    static SET: super::live::Live = super::live::Live::new("LARP_PC_NEW_MIB");
+    SET.get().map_or(0, |n| n.min(4096) << 20)
+}
+
+/// Which jobs go before all others, for somebody stands still for them: those of the handles that are waited for, and what they build on: whatever comes
+/// before one for the same handle, and whatever fills a texture it takes levels from, or is. Of each job its handle, its texture and the one it takes
+/// levels from. `LARP_PC_WAITED_FIRST=0` (live): none, each in its turn as before.
+fn ahead(jobs: &[(u64, usize, Option<usize>)], waited: &[u64]) -> Vec<bool> {
+    let mut goes = vec![false; jobs.len()];
+    if !jobs.iter().any(|j| waited.contains(&j.0)) {
+        return goes;
+    }
+    let (mut handles, mut textures) = (Vec::new(), Vec::new());
+    for (&(handle, into, from), goes) in jobs.iter().zip(&mut goes).rev() {
+        *goes = waited.contains(&handle) || handles.contains(&handle) || textures.contains(&into);
+        if *goes {
+            handles.push(handle);
+            textures.push(into);
+            textures.extend(from);
+        }
+    }
+    goes
 }
 /// Bytes of rows the card gets in one frame for textures that are shown already and become finer: they keep the levels they have until then. When the
 /// camera begins to move hundreds come at once, and the copies took the card 5.5 ms a frame beside its drawing, where 1.4 are usual. If much waits
@@ -856,7 +885,28 @@ impl Card {
         }
         pace.turn(self.frames.load(Relaxed), Instant::now());
         pace.hurried.clone_from(&lock(&self.hurried));
+        (pace.fresh, pace.list) = (new_a_frame(), at_once());
         let bytes = |j: &Job| j.uploads.iter().map(|u| u.bytes).sum::<u64>();
+        static FIRST: super::live::Live = super::live::Live::new("LARP_PC_WAITED_FIRST");
+        if !pace.hurried.is_empty() && FIRST.get() != Some(0) {
+            let of = |t: &Arc<Tex>| Arc::as_ptr(t) as usize;
+            let all: Vec<_> = jobs.iter().map(|j| (j.handle, of(&j.into), j.kept.as_ref().map(|(old, _)| of(old)))).collect();
+            let goes = ahead(&all, &pace.hurried);
+            if goes.contains(&true) {
+                // (A list of their own: it is short.)
+                let (mut n, mut sum) = (0, 0);
+                let (go, wait): (Vec<_>, Vec<_>) = jobs.drain(..).zip(goes).partition(|(j, goes)| {
+                    let now = *goes && n < TEXTURES_AT_ONCE && sum < at_once();
+                    if *goes {
+                        // (Once one has to stay all behind it do: some may build on it.)
+                        (n, sum) = if now { (n + 1, sum + bytes(j)) } else { (TEXTURES_AT_ONCE, sum) };
+                    }
+                    now
+                });
+                jobs.extend(wait.into_iter().map(|(j, _)| j));
+                return go.into_iter().map(|(j, _)| j).collect();
+            }
+        }
         let waiting = jobs.iter().filter(|j| j.kept.is_some()).map(bytes).sum::<u64>();
         let goes = pace.picks(finer_a_frame().max(waiting / BEHIND), jobs.iter().map(|j| (j.handle, j.kept.is_some(), bytes(j))));
         let (go, wait): (Vec<_>, Vec<_>) = jobs.drain(..).zip(goes).partition(|(_, goes)| *goes);
@@ -1088,13 +1138,18 @@ struct Pace {
     spent: u64,
     /// Handles nothing is held of ([`Card::hurry`]).
     hurried: Vec<u64>,
+    /// Bytes a frame has for textures that show nothing yet (0: as many as come), and how many of them are spent.
+    fresh: u64,
+    spent_fresh: u64,
+    /// Bytes of one list ([`at_once`]; 0: as many as come).
+    list: u64,
 }
 
 impl Pace {
     /// Everything may be spent again once another frame began, or none did for a while.
     fn turn(&mut self, frame: u64, now: Instant) {
         if self.frame != frame || self.since.is_none_or(|t| now.duration_since(t) >= FRAME_MOST) {
-            (self.frame, self.since, self.spent) = (frame, Some(now), 0);
+            (self.frame, self.since, self.spent, self.spent_fresh) = (frame, Some(now), 0, 0);
         }
     }
 
@@ -1102,17 +1157,22 @@ impl Pace {
     /// shows a texture for the first time always goes. Of the finer ones as many go as the frame has bytes for, and one at least; the others wait, and
     /// with them what was asked for later for the same handles. What somebody waits for is not held ([`Card::hurry`]).
     fn picks(&mut self, most: u64, jobs: impl Iterator<Item = (u64, bool, u64)>) -> Vec<bool> {
-        let (mut waiting, mut list) = (Vec::new(), 0);
+        let (mut waiting, mut list, mut n) = (Vec::new(), 0, 0);
         jobs.map(|(handle, finer, bytes)| {
-            if list >= at_once() || waiting.contains(&handle) {
+            if self.list > 0 && list >= self.list || n >= TEXTURES_AT_ONCE || waiting.contains(&handle) {
                 return false;
             }
             if finer && bytes > 0 && self.spent > 0 && self.spent + bytes > most && !self.hurried.contains(&handle) {
                 waiting.push(handle);
                 return false;
             }
-            self.spent += if finer { bytes } else { 0 };
+            if !finer && self.fresh > 0 && self.spent_fresh > 0 && self.spent_fresh + bytes > self.fresh && !self.hurried.contains(&handle) {
+                waiting.push(handle);
+                return false;
+            }
+            if finer { self.spent += bytes } else { self.spent_fresh += bytes }
             list += bytes;
+            n += 1;
             true
         })
         .collect()
@@ -1445,6 +1505,28 @@ mod tests {
         let mut pace = Pace { spent: MOST, hurried: vec![2], ..Pace::default() };
         let jobs = [(1, true, 16 << 20), (2, true, 16 << 20), (2, true, 1 << 20), (3, true, 1 << 20)];
         assert_eq!(pace.picks(MOST, jobs.into_iter()), [false, true, true, false]);
+    }
+
+    #[test]
+    fn what_somebody_waits_for_goes_first_with_what_it_builds_on() {
+        // Handle, texture, the one it takes levels from.
+        let jobs = [(1, 10, None), (2, 20, None), (3, 30, None), (2, 21, Some(20)), (4, 40, Some(10)), (5, 50, None)];
+        assert_eq!(ahead(&jobs, &[]), [false; 6]);
+        assert_eq!(ahead(&jobs, &[9]), [false; 6], "nobody of these");
+        assert_eq!(ahead(&jobs, &[2]), [false, true, false, true, false, false], "both of its own");
+        assert_eq!(ahead(&jobs, &[4]), [true, false, false, false, true, false], "with the one it takes levels from");
+        assert_eq!(ahead(&jobs, &[3, 5]), [false, false, true, false, false, true]);
+    }
+
+    #[test]
+    fn new_ones_leave_within_a_frames_bytes_only_when_asked() {
+        let jobs = || [(1, false, 9 << 20), (2, false, 9 << 20), (2, true, 1 << 20)].into_iter();
+        assert_eq!(Pace::default().picks(MOST, jobs()), [true, true, true]);
+        let mut pace = Pace { fresh: 16 << 20, ..Pace::default() };
+        assert_eq!(pace.picks(MOST, jobs()), [true, false, false]);
+        // A list ends with the one that fills it, whatever a frame has.
+        let mut pace = Pace { list: 16 << 20, ..Pace::default() };
+        assert_eq!(pace.picks(MOST, (1..5).map(|n| (n, false, 9 << 20))), [true, true, false, false]);
     }
 
     #[test]

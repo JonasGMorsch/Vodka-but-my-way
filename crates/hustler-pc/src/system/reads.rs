@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, WaitOnAddress, WakeByAddressAll,
+    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, WaitOnAddress, WakeByAddressAll,
 };
 
 use super::files::File;
@@ -276,11 +276,24 @@ impl Drop for Behind {
     }
 }
 
+/// Our reading threads stand above the game's while they read, which is mostly waiting, and beside them while they unpack, which is work: one that
+/// waited for the drive gets no processor for a while where all of them are busy. (From VIctory Bogdy 3.2 DELUXE, GPL-3.0-or-later: a read took 1 to
+/// 1.7 ms instead of 0.1 in a player's log.) `LARP_PC_READS_RANK=0` (live): beside them all the time, as before.
+static RANKED: crate::render::live::Live = crate::render::live::Live::new("LARP_PC_READS_RANK");
+
+fn stand(at: i32) {
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), at) };
+}
+
 /// What a thread keeps for its reads.
 #[derive(Default)]
 struct Room {
     /// It is one of those behind.
     behind: bool,
+    /// Its thread goes up and down ([`RANKED`]), and is above now.
+    ranked: bool,
+    above: bool,
     packed: Vec<u8>,
     other: Vec<u8>,
     unpacker: Option<larp_deflate::Decompressor>,
@@ -374,8 +387,12 @@ impl Reads {
 
     /// What each thread does.
     fn work(&self, behind: bool) {
-        let mut room = Room { behind, ..Room::default() };
+        let mut room = Room { behind, ranked: !behind, ..Room::default() };
         loop {
+            // (Set again only when it unpacked something.)
+            if room.ranked && !std::mem::replace(&mut room.above, RANKED.get() != Some(0)) && room.above {
+                stand(THREAD_PRIORITY_ABOVE_NORMAL);
+            }
             let next = self.next(behind);
             self.counts.waited.fetch_max(next.since.elapsed().as_micros() as u64, Relaxed);
             self.finish(next, &mut room);
@@ -442,7 +459,7 @@ impl Reads {
             self.have(read, out)?;
             return Ok(stored);
         }
-        let Room { behind, packed, other, unpacker } = room;
+        let Room { behind, packed, other, unpacker, above, .. } = room;
         let key = match (read.packing, read.from, &self.store) {
             (packing @ (Packing::Blocks(_) | Packing::Stream), Source::File(file, at), Some(store)) if packing != Packing::Stream || read.bytes >= STREAM => {
                 let key = Key::new(file, at, read.stored, read.bytes, if let Packing::Blocks(format) = packing { Some(format) } else { None });
@@ -466,6 +483,9 @@ impl Reads {
                 &*packed
             }
         };
+        if std::mem::take(above) {
+            stand(THREAD_PRIORITY_NORMAL);
+        }
         let began = Instant::now();
         let after_the_rest = behind.then(Behind::now);
         let n = match read.packing {
