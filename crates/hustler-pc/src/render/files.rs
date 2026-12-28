@@ -106,6 +106,25 @@ fn late_files() -> Duration {
     *LATE.get_or_init(|| Duration::from_millis(std::env::var("LARP_PC_RENDER_LATE_FILES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)))
 }
 
+/// Tests: writes what came for textures of odd sizes, and of whole numbers, into a folder (`LARP_PC_FILES_DUMP=<folder>`): fourteen words of its
+/// description, then the first level, the new ones (from, up to), the image's shift, where the bytes begin (two words), and the bytes.
+fn dump(kind: &str, handle: u64, (layout, format): (&Layout, u32), levels: [u32; 4], offset: u64, bytes: &[u8]) {
+    static TO: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| std::env::var_os("LARP_PC_FILES_DUMP").filter(|v| !v.is_empty()).map(Into::into));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(to) = &*TO else { return };
+    let d = &layout.desc;
+    let key: Key = [0, 0, 0, 0, d.width, d.element_bytes, d.height, d.depth & 0xffff | d.mips << 16, format, d.block, 0, 0x100 | d.swizzle.0, 0, 0];
+    let odd = !key[4].is_power_of_two() || !key[6].is_power_of_two();
+    let whole = matches!(key[8], 3 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62);
+    if !odd && !whole {
+        return;
+    }
+    let mut all: Vec<u8> = key.iter().chain(&levels).chain(&[offset as u32, (offset >> 32) as u32]).flat_map(|w| w.to_le_bytes()).collect();
+    all.extend_from_slice(bytes);
+    let name = format!("{:06}-{kind}-{handle:x}-{}x{}x{}-m{}-f{}.bin", NEXT.fetch_add(1, Relaxed), key[4], key[6], key[7] & 0xffff, key[7] >> 16, key[8]);
+    let _ = std::fs::write(to.join(name), all);
+}
+
 /// A texture of the files as a view shows it.
 #[derive(Clone)]
 pub(crate) struct FileTexture {
@@ -954,6 +973,7 @@ impl Files {
             None => Read { bytes, offset: b.offset, image: &layout, shift: 0 },
         };
         let (pieces, partly) = read.pieces(new);
+        dump("read", b.handle, (&layout, tex.format()), [image.as_ref().map_or(0, |i| i.1), new.0, new.1, read.shift], b.offset, bytes);
         if partly {
             self.odd("a read with levels cut in two", || format!("{} bytes at {:#x} of {:#x} for {new:?} of {:?}, slices of {:#x}", b.bytes, b.offset, b.handle, layout.desc, layout.slice_size));
         }
@@ -985,6 +1005,7 @@ impl Files {
         let began = Instant::now();
         let read = Read { bytes, offset: 0, image: layout, shift: 0 };
         let (pieces, partly) = read.pieces((0, layout.desc.mips));
+        dump("load", handle, (layout, tex.format()), [0, 0, layout.desc.mips, 0], 0, bytes);
         let (mut uploads, done) = match (!pieces.is_empty()).then(|| self.card.lay(tex, &read, &pieces)).flatten() {
             Some((upload, done)) => (vec![upload], done),
             None => (Vec::new(), Vec::new()),

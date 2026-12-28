@@ -263,6 +263,10 @@ impl Tex {
         })
     }
 
+    pub(super) fn format(&self) -> u32 {
+        self.desc.Format.0 as u32
+    }
+
     /// Where it lies now; it is made if it was not. `None`: the card would not.
     pub(super) fn there(&self) -> Option<Arc<Made>> {
         let mut made = lock(&self.made);
