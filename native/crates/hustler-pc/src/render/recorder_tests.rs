@@ -1298,6 +1298,20 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         barrier(&mut d, colour, 2, 6);
         assert_eq!(picture(&mut d, 30), want);
 
+        // The same without a word of the engine's before the dispatch either, as it makes the pages of its ground: what was drawn into may be read.
+        d.raise(engine::PIPELINE | engine::TARGETS);
+        d.set(at::SCISSOR, [0i32, 1, 8, 1]);
+        d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 0 });
+        want[1] = [RED; 8];
+        let drawn = d.r.textures.get(colour).unwrap();
+        assert_eq!(d.rec.tracker.layout(&drawn, 0), crate::render::layouts::Layout::Target);
+        d.set(at::PROGRAM, compute[0]);
+        d.bind(0, 6, d.record(30));
+        d.raise(engine::table_bits(0));
+        d.rec.dispatch([1, 1, 1], None);
+        assert_eq!(d.rec.tracker.layout(&drawn, 0), crate::render::layouts::Layout::Home);
+        assert_eq!(d.results(64).as_chunks::<8>().0, want);
+
         // Nothing was done with the other one so far: it takes no memory, and its views show nothing. A barrier for programs that read it
         // changes nothing of that; when some are to write it, it is there, and in the views that were written before.
         assert!(d.r.textures.get(other).is_none() && d.r.textures.get(colour).is_some());

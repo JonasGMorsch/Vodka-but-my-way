@@ -1344,6 +1344,10 @@ impl Recorder {
             self.note_tables(1, bits);
             self.put(at::WORKED, 1u8);
             self.barriers();
+            // What was drawn into is over, and this may read it: the engine does not always say so. It paints the pages of its ground into three
+            // pictures and packs them with a program right behind, with no barrier of its own for them. Read while still laid out as targets they
+            // are half written: coloured blocks, and squares of another ground.
+            self.tracker.unbind();
             let r = self.shared();
             let program: usize = ctx!(self, at::PROGRAM);
             // (A program whose pipeline the engine has not made yet has another number there.)

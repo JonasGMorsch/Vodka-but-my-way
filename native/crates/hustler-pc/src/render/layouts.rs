@@ -448,7 +448,6 @@ impl Tracker {
     }
 
     /// Nothing is drawn into for now: targets go back to what the engine said of them.
-    #[cfg(test)]
     pub(crate) fn unbind(&mut self) {
         for b in std::mem::take(&mut self.bound) {
             self.back(&b);
@@ -543,7 +542,7 @@ impl Tracker {
 
     /// Whether a texture is written by shaders as far as the engine said (for the log).
     #[cfg(test)]
-    fn layout(&self, tex: &Tex, subresource: usize) -> Layout {
+    pub(super) fn layout(&self, tex: &Tex, subresource: usize) -> Layout {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
