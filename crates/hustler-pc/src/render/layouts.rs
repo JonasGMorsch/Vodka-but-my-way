@@ -295,7 +295,7 @@ pub(super) unsafe fn after_the_draws(list: &ID3D12GraphicsCommandList7) {
 enum Wait {
     #[default]
     Nothing,
-    /// What copies wrote, and what they read. Behind a small dispatch 0.7 us where everything takes 3.9 (`what_barriers_cost`).
+    /// What copies wrote. Behind a small dispatch 0.7 us where everything takes 3.9 (`what_barriers_cost`).
     Copies,
     /// What programs wrote: all the engine means when it says so itself. (What is written otherwise is written by commands of ours, copies and
     /// structures for rays, and each of those asks for [`Wait::Everything`] itself. A target is written back when it changes its layout.) Everything
@@ -313,8 +313,7 @@ impl Wait {
             Wait::Copies => D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_COPY,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                // (Read by them, too: it may be written anew behind this.)
-                AccessBefore: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0),
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             },
             Wait::Both => {
@@ -358,7 +357,7 @@ impl Wait {
     /// `LARP_PC_WAIT_PROGRAMS=0`: everything for everything each time, as before.
     fn of_the_engine() -> Wait {
         static SET: Live = Live::new("LARP_PC_WAIT_PROGRAMS");
-        if matches!(SET.get(), Some(0 | 2)) { Wait::Everything } else { Wait::Programs }
+        if SET.get() == Some(0) { Wait::Everything } else { Wait::Programs }
     }
 }
 
@@ -573,18 +572,10 @@ impl Tracker {
     }
 
     /// A copy between textures of ours is done, and all of them are on their way back to what the engine said ([`Self::after_visit`]). That is a
-    /// barrier behind the copy for the one it wrote, and nothing else was written: no wait for everything is needed beside it.
-    ///
-    /// But the one it read was at home and stays there. Whoever writes that one next has the way from home as its barrier, and an RX 6800 does not let
-    /// that wait for the copy (12/27/2026). The engine paints the ground's pages into three pictures, packs one after the other into the same small
-    /// texture and copies each from there: the next was packed while the one before was still being copied, and blocks of the bumps stood in the
-    /// colours. So what copies did is waited for. `LARP_PC_WAIT_COPIED=0`: not, as before.
+    /// barrier behind the copy for each of them, and nothing else was written: no wait for everything is needed beside it.
     pub(crate) fn copied(&mut self) {
-        static SET: Live = Live::new("LARP_PC_WAIT_COPIED");
-        match SET.get() {
-            Some(0) => {}
-            Some(2) => self.memory(),
-            _ => self.copies(),
+        if Wait::of_the_engine() == Wait::Everything {
+            self.memory();
         }
     }
 
@@ -734,7 +725,7 @@ impl Tracker {
 
     /// Whether a texture is written by shaders as far as the engine said (for the log).
     #[cfg(test)]
-    fn layout(&self, tex: &Tex, subresource: usize) -> Layout {
+    pub(super) fn layout(&self, tex: &Tex, subresource: usize) -> Layout {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
@@ -1066,7 +1057,7 @@ mod tests {
                     t.leave();
                     t.emit(l);
                     put(l, Wait::Everything, &[]);
-                    let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(71), Width: 4 * SMALL * ACROSS, Height: 4 * SMALL * ACROSS, Depth: 1, RowPitch: row };
+                    let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(71), Width: 4 * SMALL * ACROSS, Height: 4 * SMALL * ACROSS, Depth: 1, RowPitch: row };
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint } },

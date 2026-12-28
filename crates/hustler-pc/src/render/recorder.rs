@@ -1361,8 +1361,11 @@ impl Recorder {
             self.note_tables(1, bits);
             self.put(at::WORKED, 1u8);
             self.barriers();
+            // What was drawn into is over, and may be read by this: the engine does not always say so. It paints the pages of its ground into three
+            // pictures and packs them with a program right behind, with no barrier of its own for them. A console's card reads what is there; an RX
+            // 6800 found pictures half written, and coloured blocks stood on the floor of the sea (12/27/2026). `LARP_PC_TARGETS_BACK=0`: as it was.
             static BACK: super::live::Live = super::live::Live::new("LARP_PC_TARGETS_BACK");
-            if BACK.get() == Some(1) {
+            if BACK.get() != Some(0) {
                 self.tracker.unbind();
             }
             let r = self.shared();
