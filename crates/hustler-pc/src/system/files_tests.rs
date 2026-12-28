@@ -231,3 +231,71 @@ fn the_games_own_files_can_be_read() {
     println!("{files} files, blocks by kind {blocks:?}, {} MiB", bytes >> 20);
     assert!(files > 100 && blocks[8] > 1000 && blocks[1] > 100 && blocks[7] > 10);
 }
+
+/// What a read costs that Windows has not got in memory, with a handle for overlapped reads (as it was) and with plain ones, while others work.
+/// `HUSTLER_TEST_FILE`: a large file nobody has read lately; `HUSTLER_BUSY`: so many threads that only work.
+#[test]
+#[ignore = "a measurement (HUSTLER_TEST_FILE, HUSTLER_BUSY)"]
+fn how_long_a_read_of_the_drive_takes() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    use windows_sys::Win32::System::IO::GetOverlappedResult;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    const READERS: usize = 8;
+    const BYTES: usize = 35 << 10;
+    let path = PathBuf::from(std::env::var("HUSTLER_TEST_FILE").unwrap());
+    let busy: usize = std::env::var("HUSTLER_BUSY").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let plain = open_at(&path).file();
+    let over = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OVERLAPPED).open(&path).unwrap();
+    let (stop, seed) = (AtomicBool::new(false), AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64));
+    // (Any place, another one each time.)
+    let place = || {
+        let mut x = seed.fetch_add(0x9E37_79B9_7F4A_7C15, Relaxed);
+        x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (x ^ x >> 31) % (plain.bytes - BYTES as u64)
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..busy {
+            scope.spawn(|| while !stop.load(Relaxed) { std::hint::black_box((0..10_000u64).sum::<u64>()); });
+        }
+        for round in 0..6 {
+            let overlapped = round % 2 == 1;
+            let began = std::time::Instant::now();
+            let mut took: Vec<f64> = std::thread::scope(|scope| {
+                let all: Vec<_> = (0..READERS).map(|_| scope.spawn(|| {
+                    let mut out = vec![0u8; BYTES];
+                    // SAFETY: an event of the test's own.
+                    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+                    (0..400).map(|_| {
+                        let (at, began) = (place(), std::time::Instant::now());
+                        if overlapped {
+                            // SAFETY: numbers; the read is waited for here.
+                            unsafe {
+                                let mut there: OVERLAPPED = std::mem::zeroed();
+                                there.Anonymous.Anonymous.Offset = at as u32;
+                                there.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
+                                there.hEvent = event;
+                                let mut n = 0;
+                                let on = ReadFile(over.as_raw_handle(), out.as_mut_ptr(), BYTES as u32, std::ptr::null_mut(), &mut there) != 0 || GetLastError() == ERROR_IO_PENDING;
+                                assert!(on && GetOverlappedResult(over.as_raw_handle(), &there, &mut n, 1) != 0 && n as usize == BYTES);
+                            }
+                        } else {
+                            plain.read(at, &mut out).unwrap();
+                        }
+                        began.elapsed().as_secs_f64() * 1e3
+                    }).collect::<Vec<f64>>()
+                })).collect();
+                all.into_iter().flat_map(|one| one.join().unwrap()).collect()
+            });
+            let all = began.elapsed().as_secs_f64();
+            took.sort_by(f64::total_cmp);
+            let at = |part: f64| took[((took.len() - 1) as f64 * part) as usize];
+            println!("{busy} busy, {}: {:.0} MB/s, a read {:.2} ms in the middle, {:.2} at 95%, {:.2} at 99%, {:.1} the longest", if overlapped { "overlapped" } else { "plain     " }, (took.len() * BYTES) as f64 / 1e6 / all, at(0.5), at(0.95), at(0.99), at(1.0));
+        }
+        stop.store(true, Relaxed);
+    });
+}

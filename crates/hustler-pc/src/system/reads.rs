@@ -77,6 +77,20 @@ pub(super) struct Read {
     pub(super) bytes: u32,
 }
 
+impl Read {
+    /// Which bytes of which file it is, if one read of the drive may have them and others beside them. (Not a texture the console's way: that may be
+    /// kept unpacked, and is large by itself. Nor a stream that may be kept.)
+    fn piece(&self) -> Option<(&'static File, u64, u64)> {
+        let Source::File(file, at) = self.from else { return None };
+        let fits = match self.packing {
+            Packing::Blocks(_) => false,
+            Packing::Stream => self.bytes < STREAM,
+            _ => true,
+        };
+        (fits && self.stored > 0 && self.bytes > 0 && self.to != 0).then(|| (file, at, at + u64::from(self.stored)))
+    }
+}
+
 /// How many reads somebody waits for are still on their way.
 #[derive(Default)]
 pub(super) struct Left {
@@ -181,6 +195,33 @@ impl Lanes {
         Some(next)
     }
 
+    /// Those that go with `first`, whose turn it is: the next ones in its line for as long as they lie right behind each other in its file.
+    ///
+    /// The engine asks for most things in pieces of 64 KB unpacked, one behind the other. A drive that is behind gives so many answers a second, and
+    /// hardly fewer if each has more: 412 MB/s piece by piece, and 580 with three in each read, by the notes of VIctory Bogdy 3.2 DELUXE, which this
+    /// is from (GPL-3.0-or-later).
+    fn with(&mut self, first: &Read) -> Vec<Underway> {
+        /// Unpacking is done by one thread for all of them, so they are not too many.
+        const TOGETHER: u64 = 256 << 10;
+        /// What lies between two of them is read, too.
+        const GAP: u64 = 4 << 10;
+        let mut all = Vec::new();
+        let Some((file, from, mut end)) = first.piece() else { return all };
+        // (It was the first of its line: the others are, by now.)
+        let next = |lanes: &Lanes, lane: usize, end: u64| {
+            let (other, at, its_end) = lanes.waiting[lane].front()?.read.piece()?;
+            (std::ptr::eq(file, other) && (end..=end + GAP).contains(&at) && its_end - from <= TOGETHER).then_some(its_end)
+        };
+        let Some(lane) = (0..3).find(|&lane| next(self, lane, end).is_some()) else { return all };
+        while let Some(its_end) = next(self, lane, end) {
+            let Some(one) = self.waiting[lane].pop_front() else { break };
+            self.paid[lane] += one.cost() * Self::PRICE[lane];
+            end = its_end;
+            all.push(one);
+        }
+        all
+    }
+
     /// How many of the threads behind to wake: one for each read the first ones have nobody for, if it is one they take.
     fn wanted_behind(&self) -> usize {
         let urgent = self.waiting[URGENT].len();
@@ -229,6 +270,8 @@ struct Counts {
     reads: AtomicU64,
     /// Those of them that the threads behind did.
     behind: AtomicU64,
+    /// With the same read of the drive as the one before.
+    together: AtomicU64,
     stored: AtomicU64,
     bytes: AtomicU64,
     kept: AtomicU64,
@@ -281,6 +324,10 @@ impl Drop for Behind {
 /// 1.7 ms instead of 0.1 in a player's log.) `LARP_PC_READS_RANK=0` (live): beside them all the time, as before.
 static RANKED: crate::render::live::Live = crate::render::live::Live::new("LARP_PC_READS_RANK");
 
+/// Reads that lie one behind the other are one read of the drive when more wait than there are threads ([`Lanes::with`]). `LARP_PC_READS_TOGETHER=0`
+/// (live): each by itself, as before.
+static TOGETHER: crate::render::live::Live = crate::render::live::Live::new("LARP_PC_READS_TOGETHER");
+
 fn stand(at: i32) {
     // SAFETY: this thread's own priority.
     unsafe { SetThreadPriority(GetCurrentThread(), at) };
@@ -296,6 +343,8 @@ struct Room {
     above: bool,
     packed: Vec<u8>,
     other: Vec<u8>,
+    /// What one read of the drive had for several.
+    together: Vec<u8>,
     unpacker: Option<larp_deflate::Decompressor>,
 }
 
@@ -372,12 +421,15 @@ impl Reads {
     }
 
     /// The next read for one of the first threads, or for one of those behind, as soon as there is one.
-    fn next(&self, behind: bool) -> Underway {
+    /// With it those that one read of the drive has as well, when there are more than the first threads could do now.
+    fn next(&self, behind: bool) -> (Underway, Vec<Underway>) {
         let which = usize::from(behind);
         let mut lanes = lock(&self.lanes);
         loop {
             if let Some(next) = lanes.next(behind) {
-                return next;
+                let many = lanes.waiting.iter().map(VecDeque::len).sum::<usize>() > lanes.patient / Lanes::MANY;
+                let with = if many && TOGETHER.get() != Some(0) { lanes.with(&next.read) } else { Vec::new() };
+                return (next, with);
             }
             lanes.idle[which] += 1;
             lanes = self.more[which].wait(lanes).unwrap_or_else(|e| e.into_inner());
@@ -393,17 +445,37 @@ impl Reads {
             if room.ranked && !std::mem::replace(&mut room.above, RANKED.get() != Some(0)) && room.above {
                 stand(THREAD_PRIORITY_ABOVE_NORMAL);
             }
-            let next = self.next(behind);
+            let (next, with) = self.next(behind);
             self.counts.waited.fetch_max(next.since.elapsed().as_micros() as u64, Relaxed);
-            self.finish(next, &mut room);
+            if with.is_empty() { self.finish(next, None, &mut room) } else { self.finish_all(next, with, &mut room) }
         }
     }
 
-    /// Does a read, and says so.
-    fn finish(&self, underway: Underway, room: &mut Room) {
+    /// Does reads that lie one behind the other ([`Lanes::with`]), with one read of the drive.
+    fn finish_all(&self, first: Underway, with: Vec<Underway>, room: &mut Room) {
+        let ends = with.last().and_then(|last| last.read.piece());
+        let (Some((file, from, _)), Some((_, _, end))) = (first.read.piece(), ends) else {
+            return std::iter::once(first).chain(with).for_each(|one| self.finish(one, None, room));
+        };
+        let mut together = std::mem::take(&mut room.together);
+        let bytes = part(&mut together, (end - from) as usize);
+        let began = Instant::now();
+        let read = file.read(from, bytes).is_ok();
+        self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        self.counts.together.fetch_add(with.len() as u64, Relaxed);
+        for one in std::iter::once(first).chain(with) {
+            // (If it could not be read, each is by itself: perhaps some can.)
+            let had = one.read.piece().filter(|_| read).map(|(_, at, end)| &bytes[(at - from) as usize..(end - from) as usize]);
+            self.finish(one, had, room);
+        }
+        room.together = together;
+    }
+
+    /// Does a read, and says so. `had`: its bytes as they are stored, if somebody has read them already.
+    fn finish(&self, underway: Underway, had: Option<&[u8]>, room: &mut Room) {
         let Underway { read, landing, left, number, .. } = underway;
         let there = matches!(landing, Landing::There);
-        let ok = !matches!(landing, Landing::Across) && self.do_it(&read, room);
+        let ok = !matches!(landing, Landing::Across) && self.do_it(&read, had, room);
         self.counts.reads.fetch_add(1, Relaxed);
         self.counts.behind.fetch_add(u64::from(room.behind), Relaxed);
         if !ok {
@@ -417,7 +489,7 @@ impl Reads {
     }
 
     /// Whether the bytes are in their place. If not, there are noughts.
-    fn do_it(&self, read: &Read, room: &mut Room) -> bool {
+    fn do_it(&self, read: &Read, had: Option<&[u8]>, room: &mut Room) -> bool {
         if read.bytes == 0 {
             return true;
         }
@@ -429,8 +501,8 @@ impl Reads {
         let out = unsafe { std::slice::from_raw_parts_mut(read.to as *mut u8, read.bytes as usize) };
         let mut why = String::new();
         // (Damaged bytes are read once more.)
-        for _ in 0..2 {
-            let done = self.unpacked(read, out, room);
+        for from in [had.map_or(read.from, |had| Source::Memory(had.as_ptr() as usize)), read.from] {
+            let done = self.unpacked(&Read { from, ..*read }, out, room);
             room.tidy();
             match done {
                 Ok(n) => {
@@ -559,7 +631,7 @@ pub(super) fn now(all: Vec<Read>) -> bool {
         start(URGENT, all);
     }
     for read in mine {
-        ROOM.with_borrow_mut(|room| reads().finish(read, room));
+        ROOM.with_borrow_mut(|room| reads().finish(read, None, room));
     }
     left.wait();
     left.failed.load(SeqCst) == 0
@@ -577,9 +649,10 @@ pub(super) fn line() -> String {
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting: usize = lock(&reads.lanes).waiting.iter().map(VecDeque::len).sum();
     format!(
-        "files: {} reads, {} of them by the threads behind, {:.1} MiB to {:.1} MiB, {} textures as they were kept; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}",
+        "files: {} reads, {} of them by the threads behind, {} together with the one before, {:.1} MiB to {:.1} MiB, {} textures as they were kept; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}",
         take(&counts.reads),
         take(&counts.behind),
+        take(&counts.together),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
         take(&counts.kept),
