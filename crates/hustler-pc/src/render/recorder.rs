@@ -1150,8 +1150,10 @@ impl Recorder {
 
     /// Tests: what the engine says of the pictures its ground is made of.
     fn say_barrier(&self, what: &str, tex: &Tex, layouts: [u32; 2]) {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_PC_FILES_DUMP").is_some());
-        if *ON && matches!(tex.title.width, 330 | 1320 | 5808) {
+        // (`LARP_PC_RENDER_SAID=330,1320`: those as wide as this.)
+        static WIDE: std::sync::LazyLock<Vec<u64>> =
+            std::sync::LazyLock::new(|| std::env::var("LARP_PC_RENDER_SAID").unwrap_or_default().split(',').filter_map(|w| w.trim().parse().ok()).collect());
+        if listing::on() && WIDE.contains(&tex.title.width) {
             tracing::info!("SAID frame {} list {} call {}: {what} tex{} ({} format {}) {layouts:?}, open {}", self.r.space.frames(), self.number, self.calls, tex.id, tex.title.width, tex.title.format, self.open.is_some());
         }
     }
