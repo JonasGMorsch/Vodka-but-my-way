@@ -16,12 +16,22 @@ Each topic has switches, so it can be turned off and measured alone. In commit t
 | **clang for the C parts** | `crates/larp-deflate/build.rs`, `crates/larp-opus/build.rs` | dc81c9f5 |
 | **Memory and loading** | `dstorage/`, `mips.rs`, `resource*`; `LARP_TILE_QUEUE`, `LARP_INFLATE_CACHE_MB` | cee1e178, 9687a2b1, feb0dc47 |
 | **Console instructions on older processors** | `crates/larp-loader/src/console_insn*` | 2b04d2af, ab5a1f18, 18e5d1d5, 93e7f98a |
-| **The direct renderer** | `crates/hustler-pc`, `crates/hustler-pack`, `crates/hustler-sound`; `LARP_DIRECT` | 42f8a465 (as it came), then everything after 89572d05 |
+| **The Radeon native renderer** | `crates/hustler-pc`, `crates/hustler-pack`, `crates/hustler-sound`; `LARP_DIRECT` | 42f8a465 (as it came), then everything after 89572d05 |
 | — rays beside the drawing | `render/rays.rs`, `render/structures.rs` | 2aaea021, ae65cfa5, 7923292a |
 | — joined and sorted draws | `render/runs.rs`, `render/rows.rs` | c7045c30, f64007a6, 2c12053d |
 | — no memory, no read (lost card) | `render/space.rs`, `render/views.rs` | 18e32e9d, 571a783e |
 | **Starting the game by itself** | `crates/larp-hle/src/modules/gameinput.rs`; `LARP_AUTO_ENTER=1` | 24519c75, 2c53c13f |
 | **The improvement loop** | `scripts/improve`, `docs/improvement-loop` | the last commits |
+
+**Three renderers, and what we call them:**
+
+| Name | What it does | Where |
+|---|---|---|
+| **usual renderer** | translates the console's drawing commands; for every card | the normal program (*Normal* in the launcher) |
+| **your native renderer** | draws from the engine's own data, without that translation: Hustler, by CoinTosser and contributors | `native/`, a program of its own, mostly used on RTX |
+| **Radeon native renderer** | the same kind, from Hustler's AMD version by Macko, changed by us | `crates/hustler-pc`, inside the normal program, `LARP_DIRECT=1` |
+
+The last two are relatives, not steps: neither contains the other. The switch, the folder `scripts/improve/direct` and older commits still say "direct"; that is the Radeon native renderer.
 
 **Two copies.** `crates/hustler-pc` stands beside `native/crates/hustler-pc`. We did not merge them: ours needs this program's translator and settings, yours has its own launcher. Six fixes are brought over to `native/` already (next table); the rest can follow if it is wanted.
 
@@ -36,7 +46,7 @@ Each topic has switches, so it can be turned off and measured alone. In commit t
 | "No constants" read as ones instead of zeros on AMD | `views.rs`, `records.rs` | 426715ad |
 | A texture that goes away left an empty view of the wrong kind | `views.rs` | 7a6374ec |
 
-Tested by the renderer's own tests on the card, **not in the game with `native/`**: your launcher keeps it closed on RX 6000, the only card we have. In the game the same cures run in our direct renderer. What `native/` needs is a drive on an RTX, and on an RX 7000 or 9000.
+Tested by the renderer's own tests on the card, **not in the game with `native/`**: your launcher keeps it closed on RX 6000, the only card we have. In the game the same cures run in our Radeon native renderer. What `native/` needs is a drive on an RTX, and on an RX 7000 or 9000.
 
 ## Not ours
 
@@ -44,7 +54,7 @@ Everything below is under GPL-3.0-or-later like this project. If your name is mi
 
 **The project itself:** Vodka Continued and its contributors; VODKA by skuzadev and contributors, and larp, which it comes from.
 
-**The direct renderer:** Hustler by CoinTosser and contributors; its AMD version by Macko (`hustler-amd`, state 6c788106f), brought in with 42f8a465.
+**The Radeon native renderer:** Hustler by CoinTosser and contributors; its AMD version by Macko (`hustler-amd`, state 6c788106f), brought in with 42f8a465.
 
 **Open pull requests of this repository inside this branch.** They stay their authors' work and should be merged from there, not from here:
 

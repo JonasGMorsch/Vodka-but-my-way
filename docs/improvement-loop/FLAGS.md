@@ -28,7 +28,7 @@ Try, in this order: `-Group cpu`, then `-Group stutter`. **With 16 threads and f
 
 ## NVIDIA RTX
 
-DLSS and Reflex are untouched. The native renderer has six small fixes ([MAP](MAP.md)), five of them for every card: please tell us if anything looks different. The changes in the usual renderer apply to you too. The direct renderer of this branch was made for Radeon: use the one in `native/`. *Not measured on any RTX card.*
+DLSS and Reflex are untouched. The native renderer has six small fixes ([MAP](MAP.md)), five of them for every card: please tell us if anything looks different. The changes in the usual renderer apply to you too. The Radeon native renderer is not for you: use the one in `native/`. *Not measured on any RTX card.*
 
 **A long frame every few seconds?** NVIDIA's driver compiles shaders again in the background while you play. Look with `loop.ps1 trace -Frame 1` what the long frames wait for, and at the thread table for *D3D Background Thread*. Leave `LARP_DRIVER_THREADS` and `LARP_DRIVER_CORES` alone at first: holding those threads on one core gave players of Tequila such frames (its reports 116 and 197).
 
@@ -36,7 +36,7 @@ DLSS and Reflex are untouched. The native renderer has six small fixes ([MAP](MA
 
 On by default, nothing to do: FSR 3.1 instead of the newer one (0.94 against 2.24 ms at 1440p), the register work for compute shaders, and compute shaders with more lanes at once where that was faster. For XeSS frame generation add `LARP_XEFG_QUEUE=own`: 2.0 instead of 3.7 ms of the card per real frame. It works with `libxess_fg` 1.3.1.78; with any other version it falls back by itself.
 
-For the largest step, the [direct renderer](DIRECT-RENDERER.md).
+For the largest step, the [Radeon native renderer](RADEON-NATIVE.md).
 
 ## RX 7000 and 9000 (RDNA 3 and 4)
 
@@ -52,7 +52,7 @@ Our PC has 36 slow threads, yours few fast ones, so some of our settings may be 
 
 ## 16 GB of RAM
 
-`LARP_INFLATE_CACHE_MB=256`, no `LARP_LARGE_HEAP_MB`, and `LARP_DSTORAGE_STORE_ZLIB=1` if you have 20 GB free on an SSD: unpacked data then lies on the disk, not in memory. *Not measured on such a PC.* The panel leaves out memory in large pages; the loop's table counts it. With the set below the usual renderer uses some 4 GB *more* than the release, so do not copy it to such a PC. For the direct renderer take `LARP_LARGE_HEAP_MB=1024` in it: 15 GB in all, against 17 of the release.
+`LARP_INFLATE_CACHE_MB=256`, no `LARP_LARGE_HEAP_MB`, and `LARP_DSTORAGE_STORE_ZLIB=1` if you have 20 GB free on an SSD: unpacked data then lies on the disk, not in memory. *Not measured on such a PC.* The panel leaves out memory in large pages; the loop's table counts it. With the set below the usual renderer uses some 4 GB *more* than the release, so do not copy it to such a PC. For the Radeon native renderer take `LARP_LARGE_HEAP_MB=1024` in it: 15 GB in all, against 17 of the release.
 
 ## The set we play with
 

@@ -1,8 +1,8 @@
-# The direct renderer (RX 6000 and newer)
+# The Radeon native renderer (RX 6000 and newer)
 
 Experimental and off by default (`LARP_DIRECT=1`). It draws from the engine's own data instead of translating the console's command lists. It is Hustler's renderer by CoinTosser and contributors, in its AMD version by Macko, brought into this program and changed in some 100 commits. `native/` holds another version of the same renderer; ours is a second copy, and which parts should go over there is one of the questions of this pull request.
 
-**Measured on an RX 6800**, 1920x1088 to 3840x2160, by day, three starts each: 34.4 real fps against 32.6 of this branch's usual renderer and 22.5 of the official 1.1.3 (which uses its translating renderer there, because `native/` does not accept RX 6000); 1% low 28.9, 26.5 and 13.3.
+**Measured on an RX 6800**, 1920x1088 to 3840x2160, by day, three starts each: 34.4 real fps against 32.6 of this branch's usual renderer and 22.5 of the official 1.1.3 (which uses its translating renderer there, because its launcher keeps `native/` closed on RX 6000); 1% low 28.9, 26.5 and 13.3.
 
 ## Known faults
 

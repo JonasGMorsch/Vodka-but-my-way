@@ -1,4 +1,4 @@
-"""Reads the programs of a pack of the direct renderer (HUSTLER2). SPDX-License-Identifier: GPL-3.0-or-later"""
+"""Reads the programs of a pack of the Radeon native renderer (HUSTLER2). SPDX-License-Identifier: GPL-3.0-or-later"""
 import struct
 def rows(pack):
     f=open(pack,'rb'); h=f.read(16); assert h[:8]==b'HUSTLER2'; n=struct.unpack_from('<I',h,8)[0]; t=f.read(56*n); R={}

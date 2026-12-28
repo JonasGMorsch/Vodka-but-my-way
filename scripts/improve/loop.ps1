@@ -9,7 +9,7 @@ The improvement loop: the PC flies the same route again and again, tries one cha
     .\loop.ps1 improve -Status            what was kept, dropped and is left; starts nothing
     .\loop.ps1 status                     is a loop at work, and its last lines; starts nothing
     .\loop.ps1 ab "A:" "B:LARP_X=1"       two or more sets of switches (or builds: "B:exe=C:\path\vodka.exe"), -Starts 6
-    .\loop.ps1 laps "A:" "B:LARP_PC_SORT=0"   one start, a switch turned between laps (switches of the direct renderer only), -Laps 9
+    .\loop.ps1 laps "A:" "B:LARP_PC_SORT=0"   one start, a switch turned between laps (switches of the Radeon native renderer only), -Laps 9
     .\loop.ps1 trace                      one start; what each frame waited for, thread by thread, and what ran meanwhile (asks for administrator rights)
     .\loop.ps1 trace "B:LARP_X=1"         the same with switches; -Thread <name> walks back from that thread; trace -Read <file> reads one again:
         -Frame 1                          the longest frame, step by step: who worked, who slept, in what code, who woke whom (2: the second longest)
@@ -44,7 +44,7 @@ $GameExe = 'game_scarlett_master.exe'
 $VirageUrl = 'https://github.com/VIrage-bench/VIrage/releases/tag/v0.7.3.post1'
 $Runtimes = 'D3D12', 'dlss', 'fsr', 'xess', 'streamline', 'mfg', 'dlss-int8', 'plugins'   # folders the program looks for beside itself (scripts/get-runtimes.ps1 fetches them)
 $RuntimePaths = [ordered]@{ LARP_FSR_PATH = 'fsr'; LARP_XESS_PATH = 'xess'; LARP_DLSS_PATH = 'dlss'; LARP_STREAMLINE_DIR = 'streamline'; LARP_DLSS_INT8_DIR = 'dlss-int8' }      # and has to be told of
-# Switches the direct renderer reads again while the game runs (LARP_PC_LIVE). All others are read once, at the start.
+# Switches the Radeon native renderer reads again while the game runs (LARP_PC_LIVE). All others are read once, at the start.
 $Live = -split 'LARP_FG_LAYER LARP_FG_PATCHES LARP_PC_BY_CARD LARP_PC_FINER_MIB LARP_PC_FRAME_HELPERS LARP_PC_HOME_READS LARP_PC_HOME_SHADING LARP_PC_KNOWN_BUFFERS
 LARP_PC_KNOWN_FRAMES LARP_PC_POOL_PACE_MS LARP_PC_RAYS_AHEAD LARP_PC_RAYS_BESIDE LARP_PC_RAYS_EARLY LARP_PC_RAYS_SPLIT LARP_PC_RUNS LARP_PC_SORT LARP_PC_TEXTURE_JOBS_US
 LARP_PC_TEXTURE_WAIT_MS LARP_PC_VIEWS_TWICE LARP_PC_WAIT_COPIES LARP_PC_WAIT_ENDS LARP_PC_WAIT_PROGRAMS LARP_TITLE_BORROWED'
@@ -238,7 +238,7 @@ function Test-Setup($c) {
     }
     if (-not $c.shaders) { $ok = $false; Write-Host 'shaders    MISSING: no shader-replace folder with .dxil files beside the build (setup -Shaders <folder>)' }
     $have = if (Test-Path -LiteralPath $c.exe) { @((Get-Beside $c.exe).Keys) }
-    Write-Host ('runtimes   ' + $(if ($have -contains 'D3D12') { $have -join ', ' } else { 'no D3D12 folder beside the build: scripts\get-runtimes.ps1 -Destination <folder of the build> (the direct renderer needs it, upscalers too)' }))
+    Write-Host ('runtimes   ' + $(if ($have -contains 'D3D12') { $have -join ', ' } else { 'no D3D12 folder beside the build: scripts\get-runtimes.ps1 -Destination <folder of the build> (the Radeon native renderer needs it, upscalers too)' }))
     $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($c.work))).AvailableFreeSpace / 1GB
     Write-Host ('disk       {0:0} GB free{1}' -f $free, $(if ($free -lt 15) { $ok = $false; ': 15 at the least' }))
     $r = @(Get-Running $c); Write-Host ('running    ' + $(if ($r) { $ok = $false; ($r -join ', ') + ': close it first' } else { 'nothing in the way' }))
@@ -581,7 +581,7 @@ function Invoke-Improve {
         foreach ($x in $all | Where-Object { $_.name -notin $S.done.name -and (-not $Group -or $Group -in $_.for) }) {
             if ($flown -ge $Most) { break }
             $old = ConvertFrom-Switches $S.kept; $add = ConvertFrom-Switches $x.set; $new = Join-Sets $old $add; $base = ConvertFrom-Switches $c.base
-            if ($x.direct -and -not (Join-Sets $base $old).Contains('LARP_DIRECT')) { Say "$($x.name): for the direct renderer only, passed over"; continue }
+            if ($x.direct -and -not (Join-Sets $base $old).Contains('LARP_DIRECT')) { Say "$($x.name): for the Radeon native renderer only, passed over"; continue }
             if ($x.card -and $gpu -notmatch $x.card) { Say "$($x.name): not for this card, passed over"; continue }
             $flown++; $tag = New-Tag $c 'im'; Say "== ${tag}: $($x.name) ($($x.set))"; $G = @(@{ name = 'kept'; set = $old }, @{ name = 'new'; set = $new }); $lost = 0
             foreach ($again in 0, 1) {

@@ -4,9 +4,9 @@ One PC: Xeon E5-2696 v3 (18 cores, 36 threads, **held at 2.3 GHz on purpose:** t
 
 ## The whole, against the official release
 
-The 1.1.3 release program as downloaded with its own settings, against this branch with the direct renderer and our settings. `fast-drive` by day, 1920x1088 to 3840x2160, XeSS 2x on both sides, warm caches, three starts each, taking turns.
+The 1.1.3 release program as downloaded with its own settings, against this branch with the Radeon native renderer and our settings. `fast-drive` by day, 1920x1088 to 3840x2160, XeSS 2x on both sides, warm caches, three starts each, taking turns.
 
-| | official 1.1.3 | this branch, usual renderer | this branch, direct renderer |
+| | official 1.1.3 | this branch, usual renderer | this branch, Radeon native renderer |
 |---|---|---|---|
 | real fps | 22.5 | **32.6** | **34.4** |
 | 1% low | 13.3 | 26.5 | **28.9** |
@@ -17,13 +17,13 @@ The 1.1.3 release program as downloaded with its own settings, against this bran
 | processor / card power | 91 / 151 W | 96 / 159 W | 92 / 169 W |
 | RAM the start adds on the PC | 17.2 GB | 20.7 GB | 19.6 GB; **15.0** with a smaller block |
 
-**The older renderer uses more RAM than the release, the direct one can use less.** The panel shows 13.9 GB for the official release and 8.6 for the direct renderer, and that is misleading: like Task Manager's list of programs it leaves out memory in large pages. We locked 6 GB of those (`LARP_LARGE_HEAP_MB=6144`, off unless you set it). So the table counts what the whole PC has less, good to about half a GB. Looking closer paid off:
+**The older renderer uses more RAM than the release, the Radeon native one can use less.** The panel shows 13.9 GB for the official release and 8.6 for the Radeon native renderer, and that is misleading: like Task Manager's list of programs it leaves out memory in large pages. We locked 6 GB of those (`LARP_LARGE_HEAP_MB=6144`, off unless you set it). So the table counts what the whole PC has less, good to about half a GB. Looking closer paid off:
 
-- **The direct renderer needs 1 GB of them, not 6.** It ever wrote 685 MB. With 1 GB: 15.0 GB in all in place of 19.9, 34.5 against 34.4 fps, processor 372 against 382 ms a frame (two laps each). With none: 14.5 GB, 34.3 fps, 384 ms (two laps). We had tested the switch with the usual renderer and carried it over unseen.
+- **The Radeon native renderer needs 1 GB of them, not 6.** It ever wrote 685 MB. With 1 GB: 15.0 GB in all in place of 19.9, 34.5 against 34.4 fps, processor 372 against 382 ms a frame (two laps each). With none: 14.5 GB, 34.3 fps, 384 ms (two laps). We had tested the switch with the usual renderer and carried it over unseen.
 - **Unpacked files in RAM (usual renderer): 2 GB by default, not 12.** An earlier state of this branch took 12 GB when a PC has 48 GB or more. 2 GB: 20.4 GB in all in place of 26.2, both 35.5 fps, 1% low 17.5 and 18.1 (2560x1440 by day, no other switches, two laps each). Below 48 GB it is what the release has. With unpacked files kept on the SSD as well, frames over 50 ms fell from 7.3 to 3.0 a drive, because Windows no longer moved memory about in play.
 - **What is left:** the usual renderer without any switches still takes about 4 GB more than the release on a PC with 64 GB. Memory kept ready for uploads, things kept a few seconds longer, and the game's heaps in large pages, which are taken whole, are the likely ones (`loop.ps1 improve -Group ram`).
 
-The card uses *more* power because it waits less. The official one refuses its native renderer on RX 6000, so it draws with the usual one: the first two columns compare like with like, as far as the renderer goes. The middle column was flown ten hours after the others, three laps in a row; the direct renderer, flown again beside it, gave 34.4 fps once more.
+The card uses *more* power because it waits less. The official one keeps its native renderer closed on RX 6000, so it draws with the usual one: the first two columns compare like with like, as far as the renderer goes. The middle column was flown ten hours after the others, three laps in a row; the Radeon native renderer, flown again beside it, gave 34.4 fps once more.
 
 **The usual renderer at a smaller picture,** where the processor is the limit: 2560x1440, by night, no frame generation.
 
@@ -85,4 +85,4 @@ Lists of slow functions gave us little. This gave most of the table above: take 
 
 ## Not tested
 
-RX 7000, RX 9000, any NVIDIA or Intel card, processors with few cores, PCs with 16 or 32 GB, Linux, HDR, long play with the direct renderer.
+RX 7000, RX 9000, any NVIDIA or Intel card, processors with few cores, PCs with 16 or 32 GB, Linux, HDR, long play with the Radeon native renderer.

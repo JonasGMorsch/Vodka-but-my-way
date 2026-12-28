@@ -34,10 +34,10 @@
   {"name": "memory-short", "set": "LARP_UPLOAD_READY_MB=0 LARP_LINGER_S=0 LARP_XMA_CACHE_MB=64", "for": ["ram"], "note": "for 16 GB: nothing kept in store. Costs some reading again; never measured by us"},
   {"name": "memory-shared", "set": "LARP_ALIAS_SHARE=1", "for": ["ram", "card"], "note": "for 8 GB on the card: resources share memory as they do in the game"},
   {"name": "even-pictures", "set": "LARP_FRAME_GENERATION=2x LARP_XEFG_PRESENT_THREAD=1 LARP_XEFG_SMOOTH_MS=12", "for": ["stutter"], "look": true, "note": "XeSS pictures at an even beat. The numbers hardly show it, the eye does: look at it"},
-  {"name": "draws-as-they-come", "set": "LARP_PC_SORT=0", "for": ["card"], "direct": true, "note": "direct renderer. Sorting them was worth 0.55 fps on an RX 6800. Finer: loop.ps1 laps"},
-  {"name": "rays-on-the-drawing-queue", "set": "LARP_PC_RAYS_BESIDE=0", "for": ["card"], "direct": true, "note": "direct renderer. Beside the drawing was better on an RX 6800"},
-  {"name": "draws-apart", "set": "LARP_PC_RUNS=0", "for": ["card"], "direct": true, "note": "direct renderer. Joined draws off (they need LARP_PC_RUNS_FILE): there 0.3 to 0.5 fps less"},
-  {"name": "rays-in-one-list", "set": "LARP_PC_RAYS_SPLIT=0 LARP_PC_RAYS_EARLY=0", "for": ["card"], "direct": true, "note": "direct renderer. The older, more careful way for rays"},
-  {"name": "textures-all-at-once", "set": "LARP_PC_TEXTURE_JOBS_US=0 LARP_PC_FINER_MIB=0", "for": ["card", "stutter"], "direct": true, "note": "direct renderer. Without the limit on texture work in one frame: there the stutter when the camera starts to move"}
+  {"name": "draws-as-they-come", "set": "LARP_PC_SORT=0", "for": ["card"], "direct": true, "note": "Radeon native renderer. Sorting them was worth 0.55 fps on an RX 6800. Finer: loop.ps1 laps"},
+  {"name": "rays-on-the-drawing-queue", "set": "LARP_PC_RAYS_BESIDE=0", "for": ["card"], "direct": true, "note": "Radeon native renderer. Beside the drawing was better on an RX 6800"},
+  {"name": "draws-apart", "set": "LARP_PC_RUNS=0", "for": ["card"], "direct": true, "note": "Radeon native renderer. Joined draws off (they need LARP_PC_RUNS_FILE): there 0.3 to 0.5 fps less"},
+  {"name": "rays-in-one-list", "set": "LARP_PC_RAYS_SPLIT=0 LARP_PC_RAYS_EARLY=0", "for": ["card"], "direct": true, "note": "Radeon native renderer. The older, more careful way for rays"},
+  {"name": "textures-all-at-once", "set": "LARP_PC_TEXTURE_JOBS_US=0 LARP_PC_FINER_MIB=0", "for": ["card", "stutter"], "direct": true, "note": "Radeon native renderer. Without the limit on texture work in one frame: there the stutter when the camera starts to move"}
  ]
 }

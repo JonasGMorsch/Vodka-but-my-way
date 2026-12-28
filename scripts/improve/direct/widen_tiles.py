@@ -1,4 +1,4 @@
-"""Striped shadows in the direct renderer, cured: the programs of a pack that read the lighting's tile list in the game's own layout (column in 8 bits, row from bit 8) are made to
+"""Striped shadows in the Radeon native renderer, cured: the programs of a pack that read the lighting's tile list in the game's own layout (column in 8 bits, row from bit 8) are made to
 read the wide one (column in 9 bits, row from bit 9), which `shaders/replace/b8f3f7979d6bbc50` writes. A pack of ours has its writer from `shaders/replace` and these 14 readers,
 all of them trace rays, from another maker: with both layouts in one pack every second row of tiles got no light. The layout is explained in `crates/larp-shader/src/wide_tiles.rs`.
 usage: widen_tiles.py <pack> <out folder>     then LARP_PC_RENDER_SWAP=<out folder>

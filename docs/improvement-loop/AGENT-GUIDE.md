@@ -63,7 +63,7 @@ measure the noise -> find what the worst frames wait for -> change that one thin
 - who had to finish that, and what did *that* wait for?
 - go on to the end of the chain. The cause is there, and it was often a wait of our own, not slow work.
 
-The loop's table begins with it: the card's working time and gaps, and the line *in the long frames* with what all threads did there (direct renderer). Then:
+The loop's table begins with it: the card's working time and gaps, and the line *in the long frames* with what all threads did there (Radeon native renderer). Then:
 
 ```powershell
 .\scripts\improve\loop.ps1 trace
@@ -85,7 +85,7 @@ flies one lap and records 15 seconds of it: every switch between threads, who wo
 
 **5. Look.** Anything that touches drawing: `scripts/improve/shots.ps1` beside a drive with the old and one with the new setting, same moments, side by side, whole frames and details. In motion too: flicker, trails and shadows do not show in one picture. A large gain is suspect until you have seen that nothing is missing.
 
-**6. Measure.** `loop.ps1 improve` for the list; `loop.ps1 ab` for a build or two switches; `loop.ps1 laps` for switches the direct renderer turns live. Six starts, or nine laps. No answer after that means *no change*, not more runs until it looks good.
+**6. Measure.** `loop.ps1 improve` for the list; `loop.ps1 ab` for a build or two switches; `loop.ps1 laps` for switches the Radeon native renderer turns live. Six starts, or nine laps. No answer after that means *no change*, not more runs until it looks good.
 
 **7. Decide by this order:** frames over 50 ms, then the 1% low, then fps, then processor time, then RAM. A gain further down never pays for a loss further up. Small gains that repeat are worth stacking: test the stack, for they do not simply add up.
 
