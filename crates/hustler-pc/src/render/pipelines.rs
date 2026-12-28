@@ -2676,4 +2676,65 @@ pub(crate) mod tests {
         }
         went.print(began);
     }
+
+    /// Registers and spills of every set of programs, by AMD's analyzer ([`super::super::spilled`]). `HUSTLER_TEST_PACK`; `HUSTLER_PIPELINES=<the game's list>`;
+    /// `HUSTLER_SPILLS=<file>`: a line for each, goes on where it stopped; `HUSTLER_KIND=compute` or `graphics`: those alone;
+    /// `HUSTLER_ONLY=<hashes>`; `HUSTLER_THREADS`. With `LARP_PC_RENDER_SWAP` those of the folder in their place.
+    #[test]
+    #[ignore = "a tool: needs the pack, the list of the game's pipelines and an AMD card; minutes of all processors"]
+    fn what_every_program_spills() {
+        use std::io::Write;
+        let asked = |name: &str| std::env::var(name).unwrap_or_default();
+        let device = chosen_device(false);
+        let analyzer = super::super::spilled::Analyzer::new(&device).unwrap();
+        println!("the analyzer {}", if analyzer.takes_all() { "takes all pipelines" } else { "takes no streams: compute programs only" });
+        let pack = Arc::new(Pack::open(&real()).unwrap().with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+        let (file, wanted) = (asked("HUSTLER_SPILLS"), asked("HUSTLER_KIND"));
+        let done: std::collections::BTreeSet<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(|l| Some(l.split_once(" | ")?.0.to_owned())).collect();
+        let mut sets: BTreeMap<String, Pipeline> = BTreeMap::new();
+        if wanted != "graphics" {
+            let of = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
+            sets.extend(pack.programs().filter(|p| p.1 == Stage::Compute).map(|(hash, _)| (format!("cs={hash:016x}"), of(hash))));
+        }
+        if wanted != "compute" {
+            for p in created::pipelines(Path::new(&asked("HUSTLER_PIPELINES"))).unwrap().into_iter().filter(|p| p.compute.is_none()) {
+                let name = [("ms", p.mesh), ("vs", p.vertex), ("ps", p.pixel)].into_iter().filter_map(|(s, h)| Some(format!("{s}={:016x}", h?))).collect::<Vec<_>>().join(" ");
+                sets.entry(name).or_insert(p);
+            }
+        }
+        let only = asked("HUSTLER_ONLY");
+        let named = |name: &str| only.is_empty() || only.split(',').any(|h| name.contains(h));
+        let todo: Vec<(String, Pipeline)> = sets.into_iter().filter(|(name, _)| !done.contains(name) && named(name)).collect();
+        println!("{} done, {} to do", done.len(), todo.len());
+        let out = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&file).unwrap());
+        let (next, pipelines, began) = (std::sync::atomic::AtomicUsize::new(0), Pipelines::new(&device, pack.clone(), 0).unwrap(), Instant::now());
+        std::thread::scope(|s| {
+            for _ in 0..asked("HUSTLER_THREADS").parse().unwrap_or(30) {
+                let work = || {
+                    while let Some((name, p)) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let made = pipelines.get(p, false);
+                        let told = made.recipe.as_ref().ok_or("no recipe".to_owned()).and_then(|r| {
+                            let (first, pixel) = r.programs.code(&pack)?;
+                            if p.compute.is_some() {
+                                return analyzer.compute(&r.signature, &first).map_err(|e| e.to_string());
+                            }
+                            let mut stats = Vec::new();
+                            r.described(&first, pixel.as_deref(), None, |desc| analyzer.made(desc, p.compute.is_some()).map(|(state, all)| {
+                                stats = all;
+                                state
+                            }))?;
+                            Ok(stats)
+                        });
+                        let line = match told {
+                            Ok(all) => all.iter().filter(|s| s.isa > 0 || s.vgprs > 0).map(|s| format!("stage {:#x} v {} of {} s {} spilled {} group {} isa {}", s.stages, s.vgprs, s.available[0], s.sgprs, s.spilled, s.group_bytes, s.isa)).collect::<Vec<_>>().join(" ; "),
+                            Err(why) => format!("not made: {}", why.replace('\n', " ").chars().take(160).collect::<String>()),
+                        };
+                        let _ = writeln!(out.lock().unwrap(), "{name} | {line}");
+                    }
+                };
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, work).unwrap();
+            }
+        });
+        println!("all done in {:.0} s", began.elapsed().as_secs_f32());
+    }
 }

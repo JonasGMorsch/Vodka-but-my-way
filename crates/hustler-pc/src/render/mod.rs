@@ -123,6 +123,8 @@ mod queues_side;
 mod unmapped_side;
 #[cfg(test)]
 mod triangles_cost;
+#[cfg(test)]
+mod spilled;
 
 pub(crate) use files::Landing;
 pub use prepare::{compile_everything, only_compiles};
