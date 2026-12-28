@@ -295,7 +295,7 @@ pub(super) unsafe fn after_the_draws(list: &ID3D12GraphicsCommandList7) {
 enum Wait {
     #[default]
     Nothing,
-    /// What copies wrote. Behind a small dispatch 0.7 us where everything takes 3.9 (`what_barriers_cost`).
+    /// What copies wrote, and what they read. Behind a small dispatch 0.7 us where everything takes 3.9 (`what_barriers_cost`).
     Copies,
     /// What programs wrote: all the engine means when it says so itself. (What is written otherwise is written by commands of ours, copies and
     /// structures for rays, and each of those asks for [`Wait::Everything`] itself. A target is written back when it changes its layout.) Everything
@@ -313,7 +313,8 @@ impl Wait {
             Wait::Copies => D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_COPY,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                // (Read by them, too: it may be written anew behind this.)
+                AccessBefore: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0),
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             },
             Wait::Both => {
@@ -572,10 +573,18 @@ impl Tracker {
     }
 
     /// A copy between textures of ours is done, and all of them are on their way back to what the engine said ([`Self::after_visit`]). That is a
-    /// barrier behind the copy for each of them, and nothing else was written: no wait for everything is needed beside it.
+    /// barrier behind the copy for the one it wrote, and nothing else was written: no wait for everything is needed beside it.
+    ///
+    /// But the one it read was at home and stays there. Whoever writes that one next has the way from home as its barrier, and an RX 6800 does not let
+    /// that wait for the copy (12/27/2026). The engine paints the ground's pages into three pictures, packs one after the other into the same small
+    /// texture and copies each from there: the next was packed while the one before was still being copied, and blocks of the bumps stood in the
+    /// colours. So what copies did is waited for. `LARP_PC_WAIT_COPIED=0`: not, as before.
     pub(crate) fn copied(&mut self) {
+        static SET: Live = Live::new("LARP_PC_WAIT_COPIED");
         if Wait::of_the_engine() == Wait::Everything {
             self.memory();
+        } else if SET.get() != Some(0) {
+            self.copies();
         }
     }
 
