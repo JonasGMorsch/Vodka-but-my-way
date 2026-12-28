@@ -380,3 +380,132 @@ fn what_bad_pixels_leave_in_the_larger_picture() {
         }
     }
 }
+
+/// Lays texels into a texture, from home and back.
+fn put(gpu: &Gpu, texture: &ID3D12Resource, [width, height]: [u32; 2], format: DXGI_FORMAT, texel: usize, bytes: &[u8]) {
+    let row = (width as usize * texel).next_multiple_of(256);
+    let up = super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, (row * height as usize) as u64, D3D12_RESOURCE_FLAG_NONE);
+    let mut at = std::ptr::null_mut();
+    // SAFETY: memory of the upload's own size, written within it before the list runs.
+    unsafe {
+        up.Map(0, None, Some(&mut at)).expect("mapped");
+        for (y, line) in bytes.chunks_exact(width as usize * texel).enumerate() {
+            std::ptr::copy_nonoverlapping(line.as_ptr(), at.cast::<u8>().add(y * row), line.len());
+        }
+        up.Unmap(0, None);
+    }
+    let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: width, Height: height, Depth: 1, RowPitch: row as u32 } };
+    let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(up.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint } };
+    let to = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(texture.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+    // SAFETY: a texture at home and an upload as large as it.
+    gpu.run(|list| unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) });
+}
+
+fn of_half(h: u16) -> f32 {
+    let (e, m) = (i32::from(h >> 10 & 31), f32::from(h & 1023));
+    let v = if e == 0 { m / 16_777_216.0 } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+    if h & 0x8000 == 0 { v } else { -v }
+}
+
+/// A straight wire in a picture of 3840x2160: a place on it, its direction, half its width.
+#[derive(Clone, Copy)]
+struct Wire([f32; 2], [f32; 2], f32);
+
+/// Does it make a difference to thin wires that the engine draws 1088 rows for 2160, 1.985 to one, and not 1080? Drawn by the processor as a card does
+/// it, one place looked at in each pixel, with the camera moved within the pixel; upscaled by each version; held against what was meant. Something
+/// to look at, not a claim (`--ignored --nocapture`): `HUSTLER_FSR=<the folder of AMD's libraries>`.
+#[test]
+#[ignore = "prints how whole thin wires are"]
+fn thin_wires_by_the_rows_they_are_drawn_with() {
+    const FRAMES: usize = 34;
+    let (Some(folder), Some(gpu)) = (std::env::var_os("HUSTLER_FSR").map(PathBuf::from), Gpu::get()) else { return };
+    let (library, _) = Library::load(&folder, &gpu.device).expect("the library");
+    let halton = |mut i: usize, b: usize| { let (mut f, mut r) = (1.0, 0.0); while i > 0 { f /= b as f32; r += f * (i % b) as f32; i /= b; } r - 0.5 };
+    // 48 wires: twelve directions, four widths; each long enough for 300 places along it.
+    let wires: Vec<Wire> = (0..48).map(|i| {
+        let a = (i % 12) as f32 * std::f32::consts::PI / 12.0 + 0.07;
+        Wire([260.0 + 430.0 * (i % 8) as f32 + 13.7 * i as f32 % 9.0, 230.0 + 330.0 * (i / 8) as f32 + 0.37 * i as f32], [a.cos(), a.sin()], [0.35, 0.5, 0.75, 1.0][i / 12])
+    }).collect();
+    const LONG: f32 = 150.0;
+    let inside = |p: [f32; 2], w: &Wire| {
+        let d = [p[0] - w.0[0], p[1] - w.0[1]];
+        (d[0] * w.1[0] + d[1] * w.1[1]).abs() < LONG && (d[1] * w.1[0] - d[0] * w.1[1]).abs() < w.2
+    };
+    let only = std::env::var("HUSTLER_WIRES").unwrap_or_default();
+    for (id, name) in library.versions(&gpu.device, CREATE).into_iter().filter(|(_, n)| only.is_empty() && !n.starts_with('2') || !only.is_empty() && n.starts_with(&only)) {
+        let (mut own, _) = Library::load(&folder, &gpu.device).expect("the library");
+        own.pick = id;
+        let own: &'static Library = Box::leak(Box::new(own));
+        for (drawn, shown) in [([1920u32, 1080u32], [3840u32, 2160u32]), ([1920, 1088], [3840, 2160]), ([1920, 1088], [3840, 2176]), ([2560, 1440], [3840, 2160])] {
+            for step in [[0.0f32, 0.0], [0.62, 0.41]] {
+                let engines = Create { header: Header::of(CREATE), flags: 0x29, render: drawn, output: shown, message: None };
+                // SAFETY: a description that is there for the call.
+                let mut upscaler = unsafe { Upscaler::new(own, &gpu.device, (&raw const engines).cast()) }.expect("an upscaler");
+                let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT];
+                let given = formats.map(|f| texture(&gpu.device, drawn, f, target));
+                let output = texture(&gpu.device, shown, DXGI_FORMAT_R16G16B16A16_FLOAT, target | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                let textures = [Some(given[0].clone()), Some(given[1].clone()), Some(given[2].clone()), None, None, None, Some(output.clone())];
+                // (Pixels of the picture for one drawn; the scene is 3840x2160 whatever it is shown in.)
+                let (w, h, by) = (drawn[0] as usize, drawn[1] as usize, [3840.0 / drawn[0] as f32, 2160.0 / drawn[1] as f32]);
+                gpu.run(|list| fill(&gpu, list, &given[2], [-step[0] / 3840.0, -step[1] / 2160.0, 0.0, 0.0]));
+                let [dark, light] = [[0x2E66u16, 0x2E66, 0x2E66, 0x3C00], [0x3A00, 0x3A00, 0x3A00, 0x3C00]].map(|c| c.map(u16::to_le_bytes).concat());
+                let phases = 8 * (shown[0] * shown[0]).div_ceil(drawn[0] * drawn[0]) as usize;
+                let moved = |frame: usize| [step[0] * frame as f32, step[1] * frame as f32];
+                for frame in 0..FRAMES {
+                    let jitter = [halton(frame % phases + 1, 2), halton(frame % phases + 1, 3)];
+                    let (mut colour, mut depth) = (dark.repeat(w * h), 0.01f32.to_le_bytes().repeat(w * h));
+                    for wire in &wires {
+                        let m = moved(frame);
+                        let wire = Wire([wire.0[0] + m[0], wire.0[1] + m[1]], wire.1, wire.2);
+                        let from = |c: usize, n: usize| (((wire.0[c] - LONG - 4.0) / by[c]).max(0.0) as usize, (((wire.0[c] + LONG + 4.0) / by[c]) as usize).min(n - 1));
+                        let ((x0, x1), (y0, y1)) = (from(0, w), from(1, h));
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                if inside([(x as f32 + 0.5 - jitter[0]) * by[0], (y as f32 + 0.5 - jitter[1]) * by[1]], &wire) {
+                                    colour[(y * w + x) * 8..][..8].copy_from_slice(&light);
+                                    depth[(y * w + x) * 4..][..4].copy_from_slice(&0.02f32.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                    put(&gpu, &given[0], drawn, formats[0], 8, &colour);
+                    put(&gpu, &given[1], drawn, formats[1], 4, &depth);
+                    let engines = Dispatch {
+                        header: Header::of(DISPATCH), list: std::ptr::null_mut(), textures: [Resource::NONE; TEXTURES],
+                        jitter, motion_scale: [drawn[0] as f32, drawn[1] as f32], render: drawn, output: shown,
+                        sharpen: 0, sharpness: 0.0, frame_ms: 33.3, pre_exposure: 1.0, reset: u8::from(frame == 0),
+                        near_far: [10000.0, 0.15], angle: 0.56, metres: 1.0, flags: 0,
+                    };
+                    // SAFETY: textures that are there until the list has run.
+                    gpu.run(|list| assert_eq!(unsafe { upscaler.record(&engines, list, &textures, 0.0) }, DONE, "frame {frame}"));
+                }
+                let seen: Vec<f32> = reds(&gpu, &output, shown).into_iter().map(of_half).collect();
+                let (sw, tall) = (shown[0] as usize, shown[1] as f32 / 2160.0);
+                let at = |p: [f32; 2]| {
+                    let (x, y) = (p[0] - 0.5, p[1] * tall - 0.5);
+                    let (x0, y0, fx, fy) = (x as usize, y as usize, x.fract(), y.fract());
+                    let s = |x: usize, y: usize| seen[y * sw + x];
+                    (s(x0, y0) * (1.0 - fx) + s(x0 + 1, y0) * fx) * (1.0 - fy) + (s(x0, y0 + 1) * (1.0 - fx) + s(x0 + 1, y0 + 1) * fx) * fy
+                };
+                // Of each wire: how bright it is across, summed (what does not depend on how sharp it is), at 240 places along it: how much that
+                // changes from place to place, for one of its mean.
+                let mut kinds = [[0.0f32; 3]; 2];
+                for wire in &wires {
+                    let m = moved(FRAMES - 1);
+                    let light: Vec<f32> = (0..240).map(|i| {
+                        let along = i as f32 - 119.5;
+                        (-6..=6).map(|o| { let o = o as f32 * 0.5; at([wire.0[0] + m[0] + along * wire.1[0] - o * wire.1[1], wire.0[1] + m[1] + along * wire.1[1] + o * wire.1[0]]) - 0.1 }).sum::<f32>() * 0.5
+                    }).collect();
+                    let mean = light.iter().sum::<f32>() / 240.0;
+                    let rough = (light.iter().map(|l| (l - mean) * (l - mean)).sum::<f32>() / 240.0).sqrt() / mean.max(1e-3);
+                    let k = &mut kinds[usize::from(wire.1[0].abs() < std::f32::consts::FRAC_1_SQRT_2)];
+                    *k = [k[0] + rough, k[1] + mean / (2.0 * wire.2 * 0.65), k[2] + 1.0];
+                }
+                let [flat, steep] = kinds.map(|k| (100.0 * k[0] / k[2], 100.0 * k[1] / k[2]));
+                println!("{name} | {}x{} to {}x{} | {} | uneven along: flat wires {:.1}%, steep {:.1}% | light kept: flat {:.0}%, steep {:.0}%",
+                    drawn[0], drawn[1], shown[0], shown[1], if step == [0.0; 2] { "still " } else { "moving" }, flat.0, steep.0, flat.1, steep.1);
+            }
+        }
+    }
+}
