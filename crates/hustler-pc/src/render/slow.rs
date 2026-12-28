@@ -154,6 +154,28 @@ pub(crate) fn span(began: Instant, what: &'static str, detail: impl FnOnce() -> 
 
 type Sums = [[u64; 2]; NAMES.len()];
 
+/// A frame a player sees as a stop. Each is told of at once, with what held it up, also in a log that has warnings only ...
+const STOP: Duration = Duration::from_millis(150);
+/// ... up to so many.
+const STOPS: u64 = 200;
+/// `LARP_PC_LONG_MARK=<file>`: the same line goes into this file, for a recorder that waits for it (at most every ten seconds).
+static MARK: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| std::env::var_os("LARP_PC_LONG_MARK").map(Into::into));
+
+fn stopped(long: &Long) {
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if TOLD.fetch_add(1, Relaxed) < STOPS {
+        tracing::warn!("PC renderer: the picture stood still: {long}");
+    }
+    let Some(file) = &*MARK else { return };
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.is_none_or(|l| l.elapsed() > Duration::from_secs(10)) {
+        *last = Some(Instant::now());
+        let line = long.to_string();
+        std::thread::spawn(move || std::fs::write(file, line));
+    }
+}
+
 /// A frame that took long.
 struct Long {
     number: u64,
@@ -193,6 +215,9 @@ impl Slow {
         self.before = now;
         if !is_long(took, usual) {
             return;
+        }
+        if took >= STOP && !usual.is_zero() {
+            stopped(&Long { number, took, over: SystemTime::now(), of, spans: String::new() });
         }
         let at = self.longest.partition_point(|l| l.took >= took);
         let most = if *SPANS { 40 } else { TOLD };
