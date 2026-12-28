@@ -47,7 +47,7 @@ $Live = -split 'LARP_FG_LAYER LARP_FG_PATCHES LARP_PC_BY_CARD LARP_PC_FINER_MIB 
 LARP_PC_KNOWN_FRAMES LARP_PC_POOL_PACE_MS LARP_PC_RAYS_AHEAD LARP_PC_RAYS_BESIDE LARP_PC_RAYS_EARLY LARP_PC_RAYS_SPLIT LARP_PC_RUNS LARP_PC_SORT LARP_PC_TEXTURE_JOBS_US
 LARP_PC_TEXTURE_WAIT_MS LARP_PC_VIEWS_TWICE LARP_PC_WAIT_COPIES LARP_PC_WAIT_ENDS LARP_PC_WAIT_PROGRAMS LARP_TITLE_BORROWED'
 # In this order: what decides first. key, words, +1 = more is better, the least difference that counts.
-$Measures = @(@('over50', 'frames over 50 ms', -1, 1.0), @('low1', '1% low', 1, 0.7), @('fps', 'fps', 1, 0.3), @('cpu', 'processor ms a frame', -1, 4.0), @('ram', 'GB of RAM', -1, 0.3))
+$Measures = @(@('over50', 'frames over 50 ms', -1, 1.0), @('low1', '1% low', 1, 0.7), @('fps', 'fps', 1, 0.3), @('cpu', 'processor ms a frame', -1, 4.0), @('ram', 'GB of RAM', -1, 0.5))
 $CardLost = [regex]"0x887A000[567]|DXGI_ERROR_DEVICE_(REMOVED|HUNG|RESET)|card's device is gone"
 $script:LogFile = $null                                         # work\loop.log while something flies: for `status`, from any other window
 $script:Turbo = $false
@@ -271,7 +271,7 @@ function Start-Flight($c, [string]$Label, $Set, [string]$Route) {
     $toml = "$($c.work)\$Route.toml"; if (-not (Test-Path -LiteralPath $toml)) { $toml = $Route }
     # Left by a start that was cut off; VIrage refuses to start over it. Such a game may hold its files for a few seconds more.
     for ($i = 0; $i -lt 20 -and (Test-Path "$($c.work)\mods\virage*.dll"); $i++) { try { Remove-Item "$($c.work)\mods\virage*.dll" } catch { Start-Sleep 1 } }
-    $s = @{ c = $c; label = $Label; set = $Set; old = @(Get-ChildItem -LiteralPath $c.runs -Directory | ForEach-Object Name); run = $null; log = $null; at = [long]0; seen = Get-Date; bad = $null; due = Get-Date; turn = 0; counters = (New-Object ImproveLoop.Counters); load = New-Object Collections.ArrayList; threads = New-Object Collections.ArrayList }
+    $s = @{ c = $c; label = $Label; set = $Set; old = @(Get-ChildItem -LiteralPath $c.runs -Directory | ForEach-Object Name); run = $null; log = $null; at = [long]0; seen = Get-Date; bad = $null; due = Get-Date; turn = 0; ram = [ImproveLoop.Counters]::RamUsed(); counters = (New-Object ImproveLoop.Counters); load = New-Object Collections.ArrayList; threads = New-Object Collections.ArrayList }
     if ($c.sensors) {
         $a = Format-Arguments '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Here\sensors.ps1", '-Dll', $c.sensors, '-Out', "$($c.logs)\sensors-$Label.csv", '-Process', $c.name       # it ends with the game
         if ($c.elevate -and -not (Test-Admin)) { try { Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $a } catch { Say 'no administrator rights for the sensors: this start goes without them' } } else { Start-Process powershell -WindowStyle Hidden -ArgumentList $a }
@@ -290,7 +290,7 @@ function Watch-Flight($s) {
         $s.due = $now.AddSeconds(3); $g = Get-Process -Name $c.name -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 | Select-Object -Last 1       # the largest: while it compiles it has helpers of the same name
         try {
             if ($g) {
-                $u = $s.counters.Read($g.Id); [void]$s.load.Add((@((Get-Now), $g.Id, $g.TotalProcessorTime.TotalMilliseconds, ($g.WorkingSet64 / 1GB)) + $u) -join ',')
+                $u = $s.counters.Read($g.Id); [void]$s.load.Add((@((Get-Now), $g.Id, $g.TotalProcessorTime.TotalMilliseconds, ([ImproveLoop.Counters]::RamUsed() - $s.ram)) + $u) -join ',')
                 if ($s.turn++ % 3 -eq 0) { $q = Get-Now; foreach ($t in [ImproveLoop.Threads]::Of($g)) { [void]$s.threads.Add("$q,$($t.Id),$($t.Ms),$($t.Name)") } }
             }
         } catch { }                                                                                # it ended just now
@@ -396,7 +396,7 @@ function Add-Waits($Lines, $r, [long]$From, [long]$To, [double]$Hz) {
 function Get-Table($c, [string]$Title, $Groups, $R) {
     $f = { param($x, $d = 1) if ($null -eq $x) { '-' } else { ([double]$x).ToString("F$d") } }
     $T = @('', "### $(Get-Date -Format 'yyyy-MM-dd HH:mm'), $Title", '', '| setting | laps | fps | 1% low | 0.1% low | longest ms | frames over 50 ms | processor ms a frame | card works, gaps (ms a frame) |', ('|' + '---|' * 9))
-    $U = @('', '| setting | processor GHz | load % | busiest core % | processor W | RAM GB | card: drawing, compute, copy queue % | MHz | W | memory GB |', ('|' + '---|' * 10)); $base = $script:Nominal
+    $U = @('', '| setting | processor GHz | load % | busiest core % | processor W | RAM GB (what the start added on the PC) | card: drawing, compute, copy queue % | MHz | W | memory GB |', ('|' + '---|' * 10)); $base = $script:Nominal
     if (-not $base) { $base = $script:Nominal = (Get-CimInstance Win32_Processor | Select-Object -First 1).MaxClockSpeed / 1000 }
     foreach ($g in $Groups) {
         $q = @($R | Where-Object { $_.v -eq $g.name }); if (-not $q) { continue }; $a = { param($k, $d = 1) & $f (Get-Mean ($q | ForEach-Object { $_[$k] })) $d }; $ghz = Get-Mean ($q | ForEach-Object { if ($_.clock) { $_.clock * $base / 100 } })

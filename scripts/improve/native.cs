@@ -85,6 +85,10 @@ public class Counters {
     [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern int PdhAddEnglishCounterW(IntPtr query, string path, IntPtr user, out IntPtr counter);
     [DllImport("pdh.dll")] static extern int PdhCollectQueryData(IntPtr query);
     [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern int PdhGetFormattedCounterArrayW(IntPtr counter, uint format, ref uint bytes, out uint count, IntPtr items);
+    [StructLayout(LayoutKind.Sequential)] struct Memory { public uint Size, Load; public ulong Total, Free, A, B, C, D, E; }
+    [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref Memory m);
+    // GB of RAM in use on the whole PC. What a program adds to it is the honest figure: its working set leaves out memory in large pages
+    public static double RamUsed() { var m = new Memory { Size = 64 }; GlobalMemoryStatusEx(ref m); return (m.Total - m.Free) / (double)(1 << 30); }
     readonly IntPtr query, clock, engines, memory;
     public Counters() {
         PdhOpenQueryW(IntPtr.Zero, IntPtr.Zero, out query); PdhAddEnglishCounterW(query, @"\Processor Information(*)\% Processor Performance", IntPtr.Zero, out clock);

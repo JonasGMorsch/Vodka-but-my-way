@@ -4,7 +4,7 @@ All of these are environment variables, read when the game starts. `loop.ps1` tr
 
 The long list, with what we found for each, is [SWITCHES.md](SWITCHES.md).
 
-**Everything here was measured on one PC:** Xeon E5-2696 v3 (18 cores, 36 threads, 2.3 GHz), RX 6800 16 GB, 64 GB DDR4-2133, Windows 11. Where it says *not measured*, it is a reason to try, not a promise. Please send your numbers.
+**Everything here was measured on one PC:** Xeon E5-2696 v3 (18 cores, 36 threads, held at 2.3 GHz on purpose, turbo off), RX 6800 16 GB, 64 GB DDR4-2133, Windows 11. Where it says *not measured*, it is a reason to try, not a promise. Please send your numbers.
 
 ## First: what is your limit?
 
@@ -50,7 +50,7 @@ Our PC has 36 slow threads, yours few fast ones, so some of our settings may be 
 
 ## 16 GB of RAM
 
-`LARP_INFLATE_CACHE_MB=256`, no `LARP_LARGE_HEAP_MB`, and `LARP_DSTORAGE_STORE_ZLIB=1` if you have 20 GB free on an SSD: unpacked data then lies on the disk, not in memory. *Not measured on such a PC.* In our comparison the direct renderer held 8.6 GB where the official 1.1.3 held 13.9.
+`LARP_INFLATE_CACHE_MB=256`, no `LARP_LARGE_HEAP_MB`, and `LARP_DSTORAGE_STORE_ZLIB=1` if you have 20 GB free on an SSD: unpacked data then lies on the disk, not in memory. *Not measured on such a PC.* The panel leaves out memory in large pages; the loop's table counts it. With the set below we use 2 to 4 GB *more* than the release, so do not copy it to such a PC.
 
 ## The set we play with
 

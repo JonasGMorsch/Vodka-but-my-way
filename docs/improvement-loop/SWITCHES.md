@@ -1,6 +1,6 @@
 # The switches we tested, and what came of it
 
-[FLAGS.md](FLAGS.md) says where to begin. This page is the long list, so that nobody has to test the same thing twice, and so that you can see which of our choices may be **wrong for your PC**. All of it is from one PC (18 cores with 36 threads at 2.3 GHz, RX 6800 16 GB, 64 GB RAM) unless it says otherwise. fps are real frames; numbers of different rows are from different days and do not add up.
+[FLAGS.md](FLAGS.md) says where to begin. This page is the long list, so that nobody has to test the same thing twice, and so that you can see which of our choices may be **wrong for your PC**. All of it is from one PC (18 cores with 36 threads, held at 2.3 GHz on purpose, RX 6800 16 GB, 64 GB RAM) unless it says otherwise. fps are real frames; numbers of different rows are from different days and do not add up.
 
 `*` = `loop.ps1 improve` tries it. *On* and *off* are what the build does if you set nothing.
 
@@ -25,9 +25,9 @@
 
 | Switch | If you set nothing | What we found | Try |
 |---|---|---|---|
-| `LARP_LARGE_HEAP_MB` * | off | 2 MiB pages: 1.5 to 3% less processor time. Needs the right to lock pages | `6144` from 32 GB on |
+| `LARP_LARGE_HEAP_MB` * | off | 2 MiB pages: 1.5 to 3% less processor time. Takes the 6 GB whether they are needed or not. Needs the right to lock pages | `6144` from 32 GB on |
 | `LARP_LARGE_TITLE_HEAPS`, `LARP_LARGE_CODE_PAGES` | on; data only | The same for the game's own memory: 38.0 against 37.8 fps | `0` if RAM is short |
-| `LARP_INFLATE_CACHE_MB` * | by RAM | Unpacked files kept in RAM | 256 with 16 GB, 2048 with 64 |
+| `LARP_INFLATE_CACHE_MB` * | by RAM: 2048 from 48 GB on, 512, 192 | Unpacked files kept in RAM (usual renderer only). 2 GB against 12, with the store on the SSD: 37.6 against 37.2 fps, fewer long frames, 10 GB less RAM | 256 with 16 GB, 2048 with 64 |
 | `LARP_UPLOAD_READY_MB` * | 1024, less if little is free | Memory for uploads made in the menu, not during play | `0` with 16 GB |
 | `LARP_LINGER_S`, `LARP_LINGER_KINDS` * | 8 s; 5,29 | What the game lets go stays 8 s longer: more than half came back within 20 s | `0` with 16 GB |
 | `LARP_XMA_CACHE_MB` | 192 | Decoded sound kept | `64` with 16 GB |

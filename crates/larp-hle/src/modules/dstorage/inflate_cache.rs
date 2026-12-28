@@ -470,12 +470,11 @@ fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
         // Streaming repeats many decoded zlib blocks across camera changes;
         // a 2 GiB working set on large-RAM hosts lifts reuse from ~18% at
-        // 768 MiB to ~29% (measured on the fast-drive route) without
-        // competing with the title's memory. On 48 GiB+ hosts a 12 GiB set
-        // holds what a whole drive through the city unzips, so that blocks
-        // are not evicted and unzipped again; resources shed it under
-        // memory pressure (`release_decoded`).
-        Some(48..) => 12288,
+        // 768 MiB to ~29% (measured on the fast-drive route). It is a store:
+        // what is allowed gets used. 12 GiB made the PC hold 28 GB more
+        // during one drive, against 17 with 768 MiB. Ask for that much by
+        // `LARP_INFLATE_CACHE_MB`; nobody should get it unasked.
+        Some(48..) => 2048,
         Some(24..) => 512,
         Some(15..) => 192,
         _ => 0,

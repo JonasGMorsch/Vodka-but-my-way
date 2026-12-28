@@ -1,6 +1,6 @@
 # What helped, what did not, and how we know
 
-One PC: Xeon E5-2696 v3 (18 cores, 36 threads, held at 2.3 GHz for even runs), RX 6800 16 GB (driver 32.0.21045.35002), 64 GB DDR4-2133, Windows 11. **No other card or processor was measured.** "Card" is the graphics card's time for a frame, "processor" the time of all the game's threads together for a frame. fps are the game's own frames, without generated pictures.
+One PC: Xeon E5-2696 v3 (18 cores, 36 threads, **held at 2.3 GHz on purpose:** the turbo is off, so that runs are even and slow code stands out in the laps and in traces), RX 6800 16 GB (driver 32.0.21045.35002), 64 GB DDR4-2133, Windows 11. **No other card or processor was measured.** "Card" is the graphics card's time for a frame, "processor" the time of all the game's threads together for a frame. fps are the game's own frames, without generated pictures.
 
 ## The whole, against the official release
 
@@ -15,8 +15,9 @@ The 1.1.3 release program as downloaded with its own settings, against this bran
 | frames over 50 ms, three laps together | 326 | 1 | **0** |
 | processor a frame | 591 ms | 468 ms | **365 ms** |
 | processor / card power | 91 / 151 W | 96 / 159 W | 92 / 169 W |
-| RAM of the game, by the panel | 13.9 GB | - | **8.6 GB** |
-| RAM of the game at the lap's end, by its log | 16.2 GB | 11.7 GB | - |
+| RAM the start adds on the PC | **17.2 GB** | 20.7 GB | 19.6 GB |
+
+**We use more RAM, not less.** The panel shows 13.9 GB for the official release and 8.6 for the direct renderer, and that is misleading: like Task Manager's list of programs it leaves out memory in large pages. We lock 6 GB of those (`LARP_LARGE_HEAP_MB=6144`, off unless you set it), and the game's own heaps, 2.3 GB, are in them by default. So the table counts what the whole PC has less, good to about half a GB. Without our settings an earlier state of this branch added 28 GB on this PC: it kept up to 12 GB of unpacked files when a PC has 48 GB or more. That default is 2 GB now, as we play: with unpacked files kept on the SSD, 2 GB in place of 12 took some 10 GB less, and frames over 50 ms fell from 7.3 to 3.0 a drive, because Windows no longer moved memory about in play. *Without* the store on the SSD, which is what you get if you set nothing, 2 GB is not flown yet. Below 48 GB it is what the release has. The direct renderer does not use this store in RAM.
 
 The card uses *more* power because it waits less. The official one refuses its native renderer on RX 6000, so it draws with the usual one: the first two columns compare like with like, as far as the renderer goes. The middle column was flown ten hours after the others, three laps in a row; the direct renderer, flown again beside it, gave 34.4 fps once more.
 
