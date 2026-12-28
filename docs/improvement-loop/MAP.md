@@ -23,7 +23,20 @@ Each topic has switches, so it can be turned off and measured alone. In commit t
 | **Starting the game by itself** | `crates/larp-hle/src/modules/gameinput.rs`; `LARP_AUTO_ENTER=1` | 24519c75, 2c53c13f |
 | **The improvement loop** | `scripts/improve`, `docs/improvement-loop` | the last commits |
 
-**Two copies.** `crates/hustler-pc` stands beside `native/crates/hustler-pc`. We did not merge them: ours needs this program's translator and settings, yours has its own launcher. If a topic is wanted, it can be brought over to `native/`; two such pieces are ready.
+**Two copies.** `crates/hustler-pc` stands beside `native/crates/hustler-pc`. We did not merge them: ours needs this program's translator and settings, yours has its own launcher. Six fixes are brought over to `native/` already (next table); the rest can follow if it is wanted.
+
+**Fixes in your native renderer** (`native/crates/hustler-pc/src/render`), found on an RX 6800:
+
+| What | File | Commit |
+|---|---|---|
+| Coloured blocks and noise on the sea floor and other ground: what was drawn into was read before it was ready | `recorder.rs` | 931122e0 |
+| Light from rays written into pictures that were laid out for reading (`LARP_PC_WRITES_LAID=0`: as it was) | `recorder.rs`, `layouts.rs` | b1eaf80d |
+| Lost card: a program read where no memory lies (AMD only; `LARP_PC_GROUND=0`: as it was) | `mapper.rs`, `space.rs` | 0d09b364 |
+| Answers to queries (what is hidden, the game's clocks) never arrived on AMD | `transfer.rs` | ad3c0a8c |
+| "No constants" read as ones instead of zeros on AMD | `views.rs`, `records.rs` | 426715ad |
+| A texture that goes away left an empty view of the wrong kind | `views.rs` | 7a6374ec |
+
+Tested by the renderer's own tests on the card, **not in the game with `native/`**: it does not accept RX 6000. In the game the same cures run in our direct renderer.
 
 ## Not ours
 

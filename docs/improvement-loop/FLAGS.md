@@ -28,7 +28,7 @@ Try, in this order: `-Group cpu`, then `-Group stutter`. **With 16 threads and f
 
 ## NVIDIA RTX
 
-DLSS, Reflex and the native renderer are untouched. The changes in the usual renderer apply to you too. The direct renderer of this branch was made for Radeon: use the one in `native/`. *Not measured on any RTX card.*
+DLSS and Reflex are untouched. The native renderer has six small fixes ([MAP](MAP.md)), five of them for every card: please tell us if anything looks different. The changes in the usual renderer apply to you too. The direct renderer of this branch was made for Radeon: use the one in `native/`. *Not measured on any RTX card.*
 
 **A long frame every few seconds?** NVIDIA's driver compiles shaders again in the background while you play. Look with `loop.ps1 trace -Frame 1` what the long frames wait for, and at the thread table for *D3D Background Thread*. Leave `LARP_DRIVER_THREADS` and `LARP_DRIVER_CORES` alone at first: holding those threads on one core gave players of Tequila such frames (its reports 116 and 197).
 
