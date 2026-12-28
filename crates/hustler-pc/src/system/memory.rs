@@ -114,10 +114,24 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
             }
             heap.at
         }),
+        OTHERS if bytes as u64 == SPARE && !std::env::var("LARP_PC_SPARE_HEAP").is_ok_and(|v| v.trim() == "0") => spare(bytes, align),
         OTHERS => pieces::large(bytes, align).or_else(|| pieces::new(bytes, align)),
         _ => range(bytes, align, kind & MEM_COMMIT.0 != 0),
     };
     new.unwrap_or(0)
+}
+
+/// The size of the general heap the game keeps for more than it ever has on a PC: 16 of its 563 MiB had been written after hours, and in pages of
+/// 2 MiB all of them were taken from the PC. (`LARP_PC_SPARE_HEAP=0`: as the others.)
+const SPARE: u64 = 0x2330_0000;
+
+/// Memory in one range, of which only the beginning is there and shown to the card at once. The rest costs nothing until somebody writes it; should the
+/// card ever need some of it, it is opened by its address (`render::space`).
+fn spare(bytes: usize, align: usize) -> Option<usize> {
+    const FIRST: usize = 32 << 20;
+    let at = range(bytes, align, false)?;
+    tracing::info!("memory: {} MiB at {at:#x} that cost nothing until they are written", bytes >> 20);
+    (pieces::fill(at, FIRST.min(bytes)) && (bytes <= FIRST || commit(at + FIRST, bytes - FIRST))).then_some(at)
 }
 
 // ---- The heap both processors use ----------------------------------------------------------------------------------------------------------
@@ -127,8 +141,10 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
 const PIECE: usize = 16 << 20;
 /// So many pieces behind the last one that is used are there before somebody needs them, if the card is: showing it 16 MiB took up to 90 ms while the
 /// driver was busy with other memory, on a thread that drew, and five threads came for some within half a second of a drive.
-/// (`LARP_PC_HEAP_AHEAD=<n>`: another number, 0: none. The engine puts single blocks far apart, and behind each of them these are made as well.)
-const AHEAD: usize = 2;
+/// None by itself since pieces have 16 MiB: the engine puts single blocks far apart, and behind each of them these were made as well (69 of 87 pieces),
+/// and without them two drives had no frame over 50 ms (3.0 before), a 1% low of 25.8 in place of 23.8, and 0.8 GB less in use.
+/// `LARP_PC_HEAP_AHEAD=<n>`: so many.
+const AHEAD: usize = 0;
 
 fn ahead() -> usize {
     static AT: OnceLock<usize> = OnceLock::new();
@@ -495,6 +511,20 @@ mod tests {
         for at in [plain, none] {
             // SAFETY: ranges of this test's.
             unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_spare_heap_is_there_to_its_end() {
+        let bytes = 100 << 20;
+        let at = spare(bytes, 2 << 20).unwrap();
+        assert!(at.is_multiple_of(2 << 20) && is_there(at + bytes - 1));
+        assert_eq!(pieces::around(at).map(|p| (p.from, p.to)), Some((at, at + (32 << 20))));
+        assert!(pieces::around(at + (32 << 20)).is_none());
+        // SAFETY: memory of this test's.
+        unsafe {
+            ((at + bytes - 8) as *mut u64).write(7);
+            assert_eq!(((at + bytes - 8) as *const u64).read() + ((at + bytes / 2) as *const u64).read(), 7);
         }
     }
 
