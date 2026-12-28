@@ -35,6 +35,9 @@ const TO_WRITE_BY_CARD: u16 = 0x80;
 /// A buffer of fewer bytes is copied sooner than looked at.
 const SMALL: u64 = 8 << 10;
 static KNOWN: Live = Live::new("LARP_PC_KNOWN_BUFFERS");
+/// What both processors use lies in the title's memory, and the card reads it there, over the bus. 1: only what the card writes itself; the rest gets
+/// memory on the card, and copies whenever the title says it wrote. (For buffers made from then on.)
+static IN_PLACE: Live = Live::new("LARP_PC_IN_PLACE");
 /// `LARP_PC_KNOWN_PAGES=0`: what somebody else wrote is known of 64 KiB at a time, not of 4.
 static PAGES: Live = Live::new("LARP_PC_KNOWN_PAGES");
 
@@ -355,7 +358,8 @@ impl Buffers {
             return;
         }
         self.space.fillers().made(object, s.address, s.len, s.bind & TO_WRITE_BY_CARD != 0);
-        let shown = if s.coherent() && self.may_be_shown(&s) {
+        let over_the_bus = s.bind & TO_WRITE_BY_CARD != 0 || IN_PLACE.get() != Some(1);
+        let shown = if s.coherent() && over_the_bus && self.may_be_shown(&s) {
             match self.space.show(s.address, s.len, Wants::Buffer) {
                 Ok(true) => {
                     self.counts.shown.fetch_add(1, Relaxed);
