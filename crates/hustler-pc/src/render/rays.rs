@@ -592,9 +592,11 @@ impl Rays {
     }
 
     /// So many builds run beside each other at the most, if there is a limit. RX 6000 cards are lost in long rows of them; there nothing of ours runs
-    /// beside them either. (VODKA's and VIctory Bogdy's, too.) `LARP_PC_RAYS_AT_ONCE=<n>` (live): another number.
+    /// beside them either. (VODKA's and VIctory Bogdy's, too, with 4. A new scene has hundreds, and in rows of 4 the card stood still between them: a
+    /// route of nine scenes on an RX 6800, two drives each, 1% low 17.9 fps with 4, 22.5 with 16; one drive without a limit 23.8.)
+    /// `LARP_PC_RAYS_AT_ONCE=<n>` (live): another number.
     pub(super) fn at_once(&self) -> Option<usize> {
-        let most = AT_ONCE.get().map_or(4, |n| n.max(1) as usize);
+        let most = AT_ONCE.get().map_or(16, |n| n.max(1) as usize);
         (self.rdna2 && CAREFUL.get() != Some(0)).then_some(most)
     }
 
