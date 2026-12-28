@@ -4209,15 +4209,11 @@ fn sync_driver_compiler_priority(bulk: bool) {
         use std::collections::HashMap;
         use std::ffi::c_void;
         use std::sync::atomic::AtomicU64;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
-            Thread32Next,
-        };
+        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
         use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
         use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetCurrentProcessId, OpenThread, SetThreadPriority,
+            GetCurrentProcess, OpenThread, SetThreadPriority,
             THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
             THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
         };
@@ -4278,27 +4274,7 @@ fn sync_driver_compiler_priority(bulk: bool) {
         let nvcomp = module_range(c"nvgpucomp64.dll");
         let nvwgf = module_range(c"nvwgf2umx.dll");
 
-        // Enumerate all threads belonging to our own process via ToolHelp32.
-        let me = unsafe { GetCurrentProcessId() };
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return;
-        }
-        let mut tids: Vec<u32> = Vec::with_capacity(128);
-        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        if unsafe { Thread32First(snap, &mut entry) } != 0 {
-            loop {
-                if entry.th32OwnerProcessID == me && entry.th32ThreadID != 0 {
-                    tids.push(entry.th32ThreadID);
-                }
-                entry.dwSize = size_of::<THREADENTRY32>() as u32;
-                if unsafe { Thread32Next(snap, &mut entry) } == 0 {
-                    break;
-                }
-            }
-        }
-        unsafe { CloseHandle(snap) };
+        let tids = larp_core::own_threads();
 
         // UTF-16 prefix for "D3D Background Thread" (D3D12Core.dll background shader compiler pool).
         const D3D_BG_PREFIX: &[u16] = &[

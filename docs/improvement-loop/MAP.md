@@ -58,6 +58,6 @@ Everything below is under GPL-3.0-or-later like this project. If your name is mi
 | Habib (HabibX34) | 5237 |
 | not recorded in what we have; please tell us | 768, 1141, 1738, 3607, 4605, 4613, 5141 |
 
-**From other projects:** loop tails and loop exit by Aintor (vodka-rdna 196 and 159). `apps/larp/src/title_opt.rs`, `priority_scan.rs`, `rt_collector.rs` and `borrowed.rs` from larp-more-better 0.8.1 and 0.9.1. Wide lighting tiles by challi1337, after fablinoo/kelvaroq.
+**From other projects:** asking the process itself for its threads instead of the whole PC (`crates/larp-core/src/own_threads.rs`) after mayathaim-hue (tequila 209). Loop tails and loop exit by Aintor (vodka-rdna 196 and 159). `apps/larp/src/title_opt.rs`, `priority_scan.rs`, `rt_collector.rs` and `borrowed.rs` from larp-more-better 0.8.1 and 0.9.1. Wide lighting tiles by challi1337, after fablinoo/kelvaroq.
 
 **Tools used, not included:** VIrage, LibreHardwareMonitor, PresentMon, Radeon GPU Analyzer, Windows Performance Toolkit, Microsoft's DirectX shader compiler.

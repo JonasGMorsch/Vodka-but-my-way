@@ -73,6 +73,7 @@ try {
         [ImproveLoop.TraceFile]::Save($file, [ImproveLoop.TraceFile]::Join($rows), $paths, $names, $say, 0, 12000, 1e6); $f = [ImproveLoop.TraceFile]::Load($file); $c = $f.Walk(0, 12000, 1, $true); $s = $f.Sum($c.RunPaths, 5)
         "$($s[0].Key) $([math]::Round($s[0].Value))", "$($s[1].Key) $([math]::Round($s[1].Value))", $f.Say(($c.Steps | Where-Object { $_.What -eq 'slept until worker woke it' } | Select-Object -First 1).Path, 5, $false), [math]::Round($f.Through('frame', 0, 12000, 5)[0].Item2)
     } 'record < draw 6', 'lay_out < frame 4', 'wait_for < frame', 6
+    Test 'a start without its camera is flown again, a lost card is not' { (Test-Camera @{ lost = $false; why = 'The flyover failed: camera_not_on_route' }), (Test-Camera @{ lost = $true; why = 'camera_not_on_route' }), (Test-Camera @{ lost = $false; why = '' }) } $true, $false, $false
     Test 'one loop at a time' { $a = Get-Hold "$tmp\l"; $b = Get-Hold "$tmp\l"; $a.Close(); $d = Get-Hold "$tmp\l"; $d.Close(); [bool]$a, [bool]$b, [bool]$d } 'True', 'False', 'True'
     Test 'arguments keep their spaces' { Format-Arguments 'a b', '--x', 'C:\d e\', '' } '"a b" --x "C:\d e\\" ""'
     Test 'what it started ends with it when it is killed' {

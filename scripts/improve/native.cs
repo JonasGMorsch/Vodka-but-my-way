@@ -66,10 +66,10 @@ public static class Threads {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetThreadDescription(IntPtr h, out IntPtr text);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
     [DllImport("kernel32.dll")] static extern bool GetThreadTimes(IntPtr h, out long made, out long ended, out long kernel, out long user);
-    static readonly Dictionary<int, string> known = new Dictionary<int, string>();
+    static readonly Dictionary<int, string> known = new Dictionary<int, string>(); static int process;            // of one process: Windows gives a number again to a thread of the next
     public struct One { public int Id; public double Ms; public string Name; }
     public static List<One> Of(Process p) {
-        var r = new List<One>();
+        if (p.Id != process) { known.Clear(); process = p.Id; } var r = new List<One>();
         foreach (ProcessThread t in p.Threads) {
             IntPtr h = OpenThread(0x800, false, (uint)t.Id); if (h == IntPtr.Zero) continue; long a, b, k, u; string name;
             if (!known.TryGetValue(t.Id, out name) || name == "") { IntPtr s; name = ""; if (GetThreadDescription(h, out s) >= 0 && s != IntPtr.Zero) { name = Marshal.PtrToStringUni(s).Replace(',', ' ').Replace(';', ' '); LocalFree(s); } known[t.Id] = name; }
@@ -184,7 +184,8 @@ public class Symbols : IDisposable {
     public string Of(ulong ip) {
         string s; if (known.TryGetValue(ip, out s)) return s; if (ip >= 0x8000000000000000ul) return known[ip] = "Windows' kernel"; var m = modules.FirstOrDefault(x => ip >= x.Item1 && ip < x.Item2);
         if (m == null || m.Item3.StartsWith("larp-image")) return known[ip] = "the game's own code"; var b = new byte[88 + 2048]; BitConverter.GetBytes(88).CopyTo(b, 0); BitConverter.GetBytes(1000).CopyTo(b, 80); ulong off;
-        s = SymFromAddrW(me, ip, out off, b) ? Encoding.Unicode.GetString(b, 84, 2 * Math.Min(1000, BitConverter.ToInt32(b, 76))).TrimEnd('\0') : ""; return known[ip] = s == "" ? m.Item3 : m.Item3.EndsWith(".exe") ? s : m.Item3 + ": " + s;
+        s = SymFromAddrW(me, ip, out off, b) ? Encoding.Unicode.GetString(b, 84, 2 * Math.Min(1000, BitConverter.ToInt32(b, 76))).TrimEnd('\0') : ""; if (off > 2048 && (BitConverter.ToInt32(b, 40) & 0x200) != 0) s = "";      // no .pdb: only what the file gives out has a name, and the nearest of those is far away
+        return known[ip] = s == "" ? m.Item3 : m.Item3.EndsWith(".exe") ? s : m.Item3 + ": " + s;
     }
     public void Dispose() { SymCleanup(me); }
 }

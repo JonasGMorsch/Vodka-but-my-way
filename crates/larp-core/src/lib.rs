@@ -8,6 +8,7 @@
 pub mod beat;
 pub mod config;
 pub mod logging;
+mod own_threads;
 pub mod pad;
 pub mod patience;
 pub mod text;
@@ -17,6 +18,7 @@ pub mod start_menu;
 pub mod switch;
 pub mod sync;
 
+pub use own_threads::own_threads;
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 pub use processors::processors;

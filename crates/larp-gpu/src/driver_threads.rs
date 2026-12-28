@@ -90,46 +90,30 @@ pub(crate) fn sync(_bulk: bool) {}
 /// Binds every "D3D Background Thread" of this process; how many there were.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn bind(mask: usize) -> usize {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadAffinityMask, THREAD_QUERY_INFORMATION,
-        THREAD_SET_INFORMATION,
+        GetThreadDescription, OpenThread, SetThreadAffinityMask, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
     };
     const NAME: &str = "D3D Background Thread";
     let mut bound = 0;
-    // SAFETY: a snapshot and thread handles opened and closed here, of this process; the
-    // description is the system's string, freed with `LocalFree`.
-    unsafe {
-        let me = GetCurrentProcessId();
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return 0;
-        }
-        let mut entry: THREADENTRY32 = std::mem::zeroed();
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        let mut more = Thread32First(snapshot, &mut entry) != 0;
-        while more {
-            if entry.th32OwnerProcessID == me {
-                let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, entry.th32ThreadID);
-                if !thread.is_null() {
-                    let mut text: *mut u16 = std::ptr::null_mut();
-                    if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
-                        let named = NAME.encode_utf16().enumerate().all(|(i, c)| *text.add(i) == c);
-                        LocalFree(text.cast());
-                        if named && SetThreadAffinityMask(thread, mask) != 0 {
-                            bound += 1;
-                        }
-                    }
-                    CloseHandle(thread);
+    for id in larp_core::own_threads() {
+        // SAFETY: a thread handle opened and closed here, of this process; the description is
+        // the system's string, freed with `LocalFree`.
+        unsafe {
+            let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, id);
+            if thread.is_null() {
+                continue;
+            }
+            let mut text: *mut u16 = std::ptr::null_mut();
+            if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
+                let named = NAME.encode_utf16().enumerate().all(|(i, c)| *text.add(i) == c);
+                LocalFree(text.cast());
+                if named && SetThreadAffinityMask(thread, mask) != 0 {
+                    bound += 1;
                 }
             }
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
-            more = Thread32Next(snapshot, &mut entry) != 0;
+            CloseHandle(thread);
         }
-        CloseHandle(snapshot);
     }
     bound
 }

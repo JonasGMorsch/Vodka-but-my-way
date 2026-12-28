@@ -63,11 +63,13 @@ Then `-Frame 2`, `3`, `4`. If they end at the same place, you have it. If each e
 | | |
 |---|---|
 | A function you know is not called there | The linker keeps one copy of functions with the same code, under one of their names. Look at the caller |
+| Only the file's name, `amdxc64.dll` | The driver and Windows' own files come without names |
 | A function is missing from a path | The compiler put it into its caller |
 | *the game's own code* | It has no names. The functions of ours it calls, and is called by, do |
 | *(no path)* | Windows could not walk the stack there. A few percent are normal |
 | *woken by nobody of the game* | The card, a timer, a file and other programs look the same from here. The path tells: a wait for a fence is the card |
 | The waker is not always the cause | A thread that only passes the word on is one step of the chain. Go on behind it |
+| VIrage is in the recording | Once a second it goes through all programs on the PC, inside the game: 27 ms on a thread of its own. Frames with it were 0.4 ms longer here. It is not there in play |
 | The fps of a traced lap | Recording costs a little. Never compare them with other laps |
 
 ## 6. When this is not enough

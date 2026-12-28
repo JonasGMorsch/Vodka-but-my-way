@@ -444,11 +444,15 @@ function Get-Verdict($a, $b) {
 function Get-Order([int]$N, [int]$Count) { $o = @(); while ($o.Count -lt $Count) { $o += 0..($N - 1); $o += ($N - 1)..0 }; if ($Count) { $o[0..($Count - 1)] } }
 
 # separate starts -> laps. A first one warms up and does not count: it may compile shaders.
+# VIrage could not place its camera (2 of 45 starts here): nothing to do with the setting, so the start is flown once more
+function Test-Camera($Flight) { -not $Flight.lost -and "$($Flight.why)" -match 'script_camera_not_created|camera_not_on_route' }
+
 function Compare-Starts($c, [string]$Tag, $Groups, [int]$Count, [string]$Route) {
     $good = @(); $lost = $bad = 0; $i = 0
     foreach ($k in @($Groups.Count - 1) + @(Get-Order $Groups.Count $Count)) {
         $g = $Groups[$k]; $label = "$Tag-$i-$($g.name -replace '\W')"; Say "start $i of ${Count}: $($g.name)$(if (-not $i) { ' (warming up, not counted)' })"
-        $x = Complete-Flight (Start-Flight $c $label (Join-Sets (ConvertFrom-Switches $c.base) $g.set) $Route); $lost += [int]$x.lost; $L = @(if (-not $x.lost) { Read-Run $c $x.run $label })
+        $set = Join-Sets (ConvertFrom-Switches $c.base) $g.set; $x = Complete-Flight (Start-Flight $c $label $set $Route)
+        if (Test-Camera $x) { Say "  the test tool could not place its camera ($($x.why)): once more"; $label += '-again'; $x = Complete-Flight (Start-Flight $c $label $set $Route) }; $lost += [int]$x.lost; $L = @(if (-not $x.lost) { Read-Run $c $x.run $label })
         if (-not $L) {
             Say "  no lap came through (exit $($x.code)): $($x.why)  $($c.logs)\$label.log"; $bad++
             if ($bad -eq 2 -and $i -eq 1) { Say 'two starts and no lap: something else is wrong, not the setting. Stopped.'; break }
@@ -549,9 +553,13 @@ function Invoke-Trace {
     $sets = @(if ($Rest) { $Rest | ForEach-Object { $n, $x = $_ -split ':', 2; @{ name = $n; set = (ConvertFrom-Switches "$x") } } } else { @{ name = 'A'; set = [ordered]@{} } }); $route = $(if ($Track) { $Track } else { $c.track }); Enter-Loop $c; $tag = New-Tag $c 'trace'; $good = @(); $text = ''; $i = 0
     foreach ($g in $sets) {
         $label = "$tag-$i-$($g.name -replace '\W')"; $i++; $go = "$($c.logs)\$label.go"; $out = "$($c.logs)\$label.trace"; $program = $(if ($g.set.Contains('exe')) { $g.set['exe'] } else { $c.exe }); Say "${label}: one start with a trace"
-        $a = Format-Arguments '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Here\trace.ps1", '-Process', $c.name, '-Go', $go, '-Out', $out, '-Pdb', (Split-Path $program), '-Seconds', "$Seconds"
-        try { if (Test-Admin) { Start-Process powershell -WindowStyle Hidden -ArgumentList $a } else { Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $a } } catch { Stop-Loop 'a trace needs administrator rights, and Windows did not give them' }
-        $s = Start-Flight $c $label (Join-Sets (ConvertFrom-Switches $c.base) @{ LARP_CARD_TIMES = '1' } $g.set) $route; $s.go = $go; $x = Complete-Flight $s; for ($k = 0; $k -lt 30 -and -not (Test-Path "$out*"); $k++) { Start-Sleep 1 }
+        foreach ($try in 1, 2) {
+            Remove-Item -LiteralPath $go, "$out.txt" -ErrorAction SilentlyContinue
+            $a = Format-Arguments '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Here\trace.ps1", '-Process', $c.name, '-Go', $go, '-Out', $out, '-Pdb', (Split-Path $program), '-Seconds', "$Seconds"
+            try { if (Test-Admin) { Start-Process powershell -WindowStyle Hidden -ArgumentList $a } else { Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $a } } catch { Stop-Loop 'a trace needs administrator rights, and Windows did not give them' }
+            $s = Start-Flight $c $label (Join-Sets (ConvertFrom-Switches $c.base) @{ LARP_CARD_TIMES = '1' } $g.set) $route; $s.go = $go; $x = Complete-Flight $s; for ($k = 0; $k -lt 30 -and -not (Test-Path "$out*"); $k++) { Start-Sleep 1 }
+            if ($try -eq 2 -or -not (Test-Camera $x)) { break }; Say "  the test tool could not place its camera ($($x.why)): once more"
+        }
         if (-not (Test-Path -LiteralPath $out)) { Say "  no trace: $(Get-Content "$out.txt" -ErrorAction SilentlyContinue)  $($x.why)"; continue }
         Copy-Item -LiteralPath "$($c.runs)\$($x.run)\presents.csv" "$out.presents.csv"; foreach ($r in @(Read-Run $c $x.run $label)) { $r.v = $g.name; $good += $r }; $text += "`r`n#### $($g.name): what the frames wait for`r`n`r`n" + (Get-TraceText $out "$out.presents.csv" $Thread) + "`r`n"
         Say "  $out"

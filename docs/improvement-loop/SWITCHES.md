@@ -8,6 +8,7 @@
 
 | Switch | If you set nothing | What we found | Try |
 |---|---|---|---|
+| `LARP_DRIVER_CORES` | off | The driver's own compile threads ("D3D Background Thread") held on so many processors. No difference on a Radeon, where they had nothing to do in play: 35.8 against 35.7 fps | **Try with care on NVIDIA:** crowded into one corner they starve, and whoever waits for them stands still. Tequila did so by default; players there went from 47 frames over 50 ms to 0 with `LARP_DRIVER_THREADS=0`, which is its name in `native/` too and off here unless set to `1` |
 | `LARP_DEFER_LISTS` * | on | Large gain here: drawing lists are written down and translated by eight threads. **But:** a tester with a Ryzen 7 5700G (16 threads) and an RTX 3060 measured 20 to 25% *less* fps with it, on an earlier version | `0` with 16 threads and fewer. The first thing to try |
 | `LARP_THIN_THREADS` * | by cores: 2 to 8 | 12: 1% low 25 to 26 instead of 23.5, same average | 12 from 24 threads on; fewer than the default if one thread is at 100% |
 | `LARP_SUBRENDER_WORKERS` * | by cores, 8 from 16 threads | 6, 7 and 8 were level | 6, 7 |

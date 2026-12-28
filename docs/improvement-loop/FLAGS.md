@@ -30,6 +30,8 @@ Try, in this order: `-Group cpu`, then `-Group stutter`. **With 16 threads and f
 
 DLSS, Reflex and the native renderer are untouched. The changes in the usual renderer apply to you too. The direct renderer of this branch was made for Radeon: use the one in `native/`. *Not measured on any RTX card.*
 
+**A long frame every few seconds?** NVIDIA's driver compiles shaders again in the background while you play. Look with `loop.ps1 trace -Frame 1` what the long frames wait for, and at the thread table for *D3D Background Thread*. Leave `LARP_DRIVER_THREADS` and `LARP_DRIVER_CORES` alone at first: holding those threads on one core gave players of Tequila such frames (its reports 116 and 197).
+
 ## RX 6000 (RDNA 2)
 
 On by default, nothing to do: FSR 3.1 instead of the newer one (0.94 against 2.24 ms at 1440p), the register work for compute shaders, and compute shaders with more lanes at once where that was faster. For XeSS frame generation add `LARP_XEFG_QUEUE=own`: 2.0 instead of 3.7 ms of the card per real frame. It works with `libxess_fg` 1.3.1.78; with any other version it falls back by itself.
