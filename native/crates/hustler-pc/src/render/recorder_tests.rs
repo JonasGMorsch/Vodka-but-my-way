@@ -1331,7 +1331,21 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         d.rec.dispatch([1, 1, 1], None);
         barrier(&mut d, other, 3, 6);
         let got = picture(&mut d, 33);
-        assert_eq!(got, std::array::from_fn(|y| std::array::from_fn(|x| 0xff00_0000 | (y as u32) << 8 | x as u32)));
+        let numbers: [[u32; 8]; 8] = std::array::from_fn(|y| std::array::from_fn(|x| 0xff00_0000 | (y as u32) << 8 | x as u32));
+        assert_eq!(got, numbers);
+        // Written once more with nothing said of it in this list: it is laid out for that all the same.
+        let laid = d.r.textures.get(other).unwrap();
+        assert_eq!(d.rec.tracker.layout(&laid, 0), crate::render::layouts::Layout::Home);
+        // (By the view's record, as the engine's device writes it.)
+        let name = super::super::resources::Name { object: other, turn: 0 };
+        put(d.record(32), super::super::records::of_object(true, name, Some(&[28, 4, 0, 0, 0, 0, 0, 0, 0, 0]), 32).unwrap());
+        d.set(at::PROGRAM, compute[1]);
+        d.bind(1, 2, d.record(32));
+        d.raise(engine::table_bits(0));
+        d.rec.dispatch([1, 1, 1], None);
+        assert_eq!(d.rec.tracker.layout(&laid, 0), crate::render::layouts::Layout::Written);
+        barrier(&mut d, other, 3, 6);
+        assert_eq!(picture(&mut d, 33), numbers);
     }
     d.rec.segment();
     d.r.frame();

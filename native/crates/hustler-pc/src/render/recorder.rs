@@ -462,6 +462,25 @@ impl Renderer {
         text
     }
 
+    /// The texture of ours a view's record is for programs to write, and the view's words. (Quick to say no: most are buffers.)
+    ///
+    /// # Safety
+    /// A record of the engine's, or 0.
+    unsafe fn written_by(&self, record: u64) -> Option<(Arc<Tex>, Option<[u32; 10]>)> {
+        if record == 0 {
+            return None;
+        }
+        // SAFETY: the caller's.
+        match unsafe { self.views.read(record) }? {
+            Says::Unordered { resource, desc } if desc.is_none_or(|d| d[1] != super::decode::BUFFER) => Some((self.textures.get(resource.object)?, desc)),
+            Says::Placed { unordered: true, resource, desc } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                let object = self.textures.target_at(u64::from(desc[10]) | u64::from(desc[11]) << 32)?;
+                Some((self.textures.get(object)?, desc[..10].try_into().ok()))
+            }
+            _ => None,
+        }
+    }
+
     /// What a view's record says, for people.
     ///
     /// # Safety
@@ -1367,6 +1386,7 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            self.lay_out_what_it_writes(pipe, made);
             let list = commands(&self.open);
             self.tracker.emit(list);
             let began = slow::begins();
@@ -1388,6 +1408,41 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
+        }
+    }
+
+    /// The textures a dispatch has bound for writing are laid out for that, whatever the engine said of them here. It says so once, and not always in the
+    /// list that writes: the pictures of the light that rays bring are made ready at the end of one context's list, with nothing behind it, and
+    /// written in another's. At the end of ours everything goes home, so they were written while laid out for reading.
+    /// `LARP_PC_WRITES_LAID=0`: as it was.
+    ///
+    /// # Safety
+    /// See [`Self::begin`]; `made`'s arguments were just set.
+    unsafe fn lay_out_what_it_writes(&mut self, pipe: Pipe, made: &Made) {
+        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_WRITES_LAID").is_ok_and(|v| v.trim() == "0"));
+        if *OFF {
+            return;
+        }
+        let plan = &made.plan;
+        let written = plan.stages.iter().flat_map(|s| s.uavs.iter().flat_map(|run| run.views.iter().map(|(_, v)| (v.slot, v.entry))));
+        // (Those a program names by their number alone may be read or written: the view says which.)
+        let all = written.chain(plan.slot_entries.iter().copied());
+        // SAFETY: the caller's.
+        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else { return };
+        for (slot, entry) in all {
+            let Some(i) = roots.table_at(slot) else { continue };
+            // SAFETY: the caller's: the record is the engine's, bound now.
+            let Some((tex, words)) = (unsafe {
+                let c = self.cell(1, i, entry);
+                self.r.written_by(c.record)
+            }) else {
+                continue;
+            };
+            if !self.tracker.all_written(&tex)
+                && let Some((_, part)) = tex.view(words.as_ref(), true)
+            {
+                self.tracker.write(&tex, Range::of_part(&part, part.plane));
+            }
         }
     }
 
