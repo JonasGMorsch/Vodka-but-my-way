@@ -1655,6 +1655,22 @@ impl Recorder {
             {
                 says.push_str(&format!("~{shown}"));
             }
+            let view = match self.r.views.read(c.record) {
+                Some(Says::Shader { resource, desc }) => Some((resource.object, desc, false)),
+                Some(Says::Unordered { resource, desc }) => Some((resource.object, desc, true)),
+                Some(Says::Placed { unordered, resource, desc }) if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    let object = self.r.textures.target_at(address).or_else(|| self.r.textures.copied_at(address));
+                    object.map(|o| (o, desc[..10].try_into().ok(), unordered))
+                }
+                _ => None,
+            };
+            if let Some((object, words, unordered)) = view
+                && let Some(t) = self.r.textures.get(object)
+                && let Some((_, part)) = t.view(words.as_ref(), unordered)
+            {
+                says.push_str(&self.tracker.amiss(&t, &part, unordered));
+            }
             says
         }
     }

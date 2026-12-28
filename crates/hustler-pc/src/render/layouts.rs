@@ -729,6 +729,21 @@ impl Tracker {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
+    /// For the list of a frame: the layouts of a view's part that are not the ones the card reads it in (or programs write it in).
+    pub(crate) fn amiss(&self, tex: &Tex, part: &Part, unordered: bool) -> String {
+        let [mips, slices, _] = shape(tex);
+        let now = |i: usize| self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[i]);
+        let right = |l: Layout| if unordered { l == Layout::Written } else { matches!(l, Layout::Home | Layout::DepthRead) };
+        let mut found: Vec<String> = Vec::new();
+        for l in Range::of_part(part, part.plane).within(tex).each(mips, slices).map(now).filter(|&l| !right(l)) {
+            let name = format!("{l:?}");
+            if !found.contains(&name) {
+                found.push(name);
+            }
+        }
+        if found.is_empty() { String::new() } else { format!("!!AMISS[{}]", found.join(",")) }
+    }
+
     /// Whether barriers wait for the next call.
     #[inline]
     pub(crate) fn waits(&self) -> bool {
