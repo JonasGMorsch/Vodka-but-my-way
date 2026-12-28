@@ -871,6 +871,91 @@ extern "system" fn unlocked(lock: usize) -> u64 {
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
+/// Three lists the engine keeps room for thousands of entries for, writes a few of from the first on, and says nothing of how many: all of their 7.5 MiB went
+/// to the card each frame, 0.5 of them written (12/28/2026). It has the number where it unlocks them:
+/// - the objects rays may meet: 64 bytes each, their number in ebx;
+/// - which lamp lights which part of the picture: four bytes each, and the function that fills it says how many ([rsi+0x24]). The parts name none behind that;
+/// - a list of entries of 164 bytes, counted at its +0x18, from none on in every frame.
+///
+/// So the call of each goes through here with the bytes, for [`Buffers::unlocked`]. (All other registers that count belong to the caller.)
+mod counted {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use crate::render::buffers;
+    use crate::title::get;
+
+    /// Where the engine calls its unlock, and the call.
+    const CALLS: [(usize, [u8; 5]); 3] =
+        [(0x7_58E3, [0xE8, 0xE8, 0x52, 0xE1, 0x04]), (0xA0_5D80, [0xE8, 0x5B, 0x4E, 0x48, 0x04]), (0x3_84CE, [0xE8, 0xFD, 0x26, 0xE5, 0x04])];
+    /// The engine's unlock.
+    static UNLOCK: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn unlock(lock: usize, bytes: u64) -> u64 {
+        buffers::written(Some(bytes));
+        // SAFETY: the engine's own function, called as it did.
+        let result = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(UNLOCK.load(Relaxed))(lock) };
+        buffers::written(None);
+        result
+    }
+
+    /// `entries` of the size the lock's object says.
+    extern "system" fn unlock_entries(lock: usize, entries: u64) -> u64 {
+        // SAFETY: a lock of the engine's with its object, both alive.
+        let size = unsafe { get::<u16>(get::<usize>(lock + 0x30) + 0xc) } & 0xfff;
+        unlock(lock, entries * u64::from(size))
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "system" fn objects() {
+        core::arch::naked_asm!("mov edx, ebx", "shl rdx, 6", "jmp {}", sym unlock)
+    }
+    #[unsafe(naked)]
+    unsafe extern "system" fn lamps() {
+        core::arch::naked_asm!("mov edx, dword ptr [rsi + 0x24]", "shl rdx, 2", "jmp {}", sym unlock)
+    }
+    #[unsafe(naked)]
+    unsafe extern "system" fn entries() {
+        core::arch::naked_asm!("mov edx, dword ptr [rsi + 0x18]", "jmp {}", sym unlock_entries)
+    }
+
+    /// # Safety
+    /// The image is the build [`crate::title::BUILD`], mapped at `base` for good; `unlock` is its unlock.
+    pub(super) unsafe fn install(base: usize, unlock: usize) -> Result<(), String> {
+        UNLOCK.store(base + unlock, Relaxed);
+        for ((at, was), by) in CALLS.iter().zip([objects as *const () as usize, lamps as *const () as usize, entries as *const () as usize]) {
+            // SAFETY: the caller's; the call is compared first.
+            unsafe { larp_loader::call_site(base + at, was, by) }.map_err(|e| format!("the unlock of a counted list at {at:#x}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The engine's side: its counts are in registers a callee must keep, or in memory rsi points to.
+    #[test]
+    fn each_call_brings_the_bytes_that_were_counted() {
+        #[unsafe(naked)]
+        unsafe extern "system" fn as_the_engine(_lock: usize, _count: usize, _by: unsafe extern "system" fn()) -> u64 {
+            core::arch::naked_asm!("push rbx", "push rsi", "sub rsp, 40", "mov rbx, rdx", "mov rsi, rdx", "call r8", "cmp rbx, rsi", "jne 2f", "add rsp, 40", "pop rsi", "pop rbx", "ret", "2: ud2")
+        }
+        extern "system" fn says(_lock: usize) -> u64 {
+            buffers::taken().unwrap_or(u64::MAX)
+        }
+        UNLOCK.store(says as *const () as usize, Relaxed);
+        let mut words = [0u32; 16];
+        (words[0x24 / 4], words[0x18 / 4]) = (9, 274);
+        let object = [0u32, 0, 6976, 0x8800_00a4];
+        let lock = [0usize, 0, 0, 0, 0, 0, object.as_ptr() as usize];
+        let (at, list) = (lock.as_ptr() as usize, words.as_ptr() as usize);
+        // SAFETY: a lock with its object and a list, as those three read them.
+        unsafe {
+            assert_eq!(as_the_engine(at, 1757, objects), 1757 * 64);
+            assert_eq!(as_the_engine(at, 0, objects), 0);
+            assert_eq!(as_the_engine(at, list, lamps), 9 * 4);
+            assert_eq!(as_the_engine(at, list, entries), 274 * 164);
+        }
+        assert_eq!(buffers::taken(), None);
+    }
+}
+
 extern "system" fn released(object: usize) -> u64 {
     listening("a buffer's end", |s| s.buffers.released(object));
     original!(O_RELEASE, fn(usize) -> u64, object)
@@ -1264,6 +1349,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         on256::install(base)?;
+        counted::install(base, 0x4E8_ABE0)?;
         upscaler::install(base, &card)?;
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());

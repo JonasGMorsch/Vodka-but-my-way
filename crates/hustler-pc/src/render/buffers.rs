@@ -38,6 +38,23 @@ static KNOWN: Live = Live::new("LARP_PC_KNOWN_BUFFERS");
 /// `LARP_PC_KNOWN_PAGES=0`: what somebody else wrote is known of 64 KiB at a time, not of 4.
 static PAGES: Live = Live::new("LARP_PC_KNOWN_PAGES");
 
+/// `LARP_PC_COUNTED_LISTS=0` (live): of the lists whose length the engine knows ([`written`]) all goes, as before.
+static COUNTED: Live = Live::new("LARP_PC_COUNTED_LISTS");
+
+thread_local! {
+    static WRITTEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The buffer this thread unlocks next was written from its first byte on for so many, and nobody reads what lies behind them. (None: that is over.)
+pub(super) fn written(bytes: Option<u64>) {
+    WRITTEN.set(bytes);
+}
+
+/// What [`written`] said, which holds for one unlock.
+pub(super) fn taken() -> Option<u64> {
+    WRITTEN.take()
+}
+
 /// `LARP_PC_KNOWN_CHECK=1`: looks whether the card has what it is taken to have.
 fn checked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -149,6 +166,8 @@ pub(crate) struct Buffers {
     moved: Box<dyn Fn(u64, u64) + Send + Sync>,
     /// Of buffers that are written again and again what the card has, by address.
     again: Mutex<HashMap<u64, Arc<Mutex<Sent>>>>,
+    /// Of counted lists what lay there at the last unlock ([`Self::look_behind`]; a test's).
+    behind: Mutex<HashMap<usize, Vec<u64>>>,
     counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
@@ -174,6 +193,9 @@ struct Counts {
     /// Bytes copied when a buffer was made; and at an unlock without a look: of small ones, of those the card writes.
     at_making: AtomicU64,
     as_they_are: [AtomicU64; 2],
+    /// Bytes of counted lists that went, and that nobody had written; pieces of 256 bytes looked at behind the ends, and those with something new.
+    counted: [AtomicU64; 2],
+    behind: [AtomicU64; 2],
     /// Bytes the card had already; pieces that were looked at again, and those that were others.
     spared: AtomicU64,
     looked: AtomicU64,
@@ -191,7 +213,7 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, again: Mutex::default(), counts: Counts::default(), whys: Mutex::default() }
+        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, again: Mutex::default(), behind: Mutex::default(), counts: Counts::default(), whys: Mutex::default() }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -265,6 +287,25 @@ impl Buffers {
                 self.counts.spared.fetch_add(len - went, Relaxed);
             }
             Err(why) => self.why(&why),
+        }
+    }
+
+    /// Did anybody write behind the bytes a counted list is said to have, since it was unlocked the last time? (Then the count is not all.)
+    ///
+    /// # Safety
+    /// `from` is readable for `len` bytes.
+    unsafe fn look_behind(&self, from: usize, len: u64, bytes: u64) {
+        // SAFETY: the caller's.
+        let all = unsafe { std::slice::from_raw_parts(from as *const u8, len as usize) };
+        let marks: Vec<u64> = all.chunks(256).map(|c| std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(), c)).collect();
+        let had = self.behind.lock().unwrap_or_else(|e| e.into_inner()).insert(from, marks.clone());
+        let first = bytes.div_ceil(256) as usize;
+        let Some(had) = had.filter(|h| h.len() == marks.len() && first < h.len()) else { return };
+        let other = had[first..].iter().zip(&marks[first..]).filter(|(a, b)| a != b).count() as u64;
+        self.counts.behind[0].fetch_add((marks.len() - first) as u64, Relaxed);
+        self.counts.behind[1].fetch_add(other, Relaxed);
+        if other != 0 {
+            self.why(&format!("a counted list has something new behind its end, of {len} bytes"));
         }
     }
 
@@ -394,7 +435,21 @@ impl Buffers {
         let [begin, end] = unsafe { get::<[u64; 2]>(lock + 0x20) };
         let inside = s.flags & INSIDE != 0;
         let part = !inside && begin < end && end <= s.len;
-        let (at, len) = if part { (begin, end - begin) } else { (0, s.len) };
+        let (at, mut len) = if part { (begin, end - begin) } else { (0, s.len) };
+        if let Some(bytes) = taken().filter(|&n| !part && n <= s.len && COUNTED.get() != Some(0)) {
+            if checked() {
+                // SAFETY: the memory of the lock, all of it.
+                unsafe { self.look_behind(from, s.len, bytes) };
+            }
+            self.counts.counted[0].fetch_add(bytes, Relaxed);
+            self.counts.counted[1].fetch_add(s.len - bytes, Relaxed);
+            len = bytes;
+            if len == 0 {
+                self.counts.unlocks.fetch_add(1, Relaxed);
+                self.took(began);
+                return;
+            }
+        }
         self.counts.unlocks.fetch_add(1, Relaxed);
         self.counts.parts.fetch_add(u64::from(part), Relaxed);
         // (Inside another object's bytes the pointer says where.)
@@ -525,6 +580,9 @@ impl Buffers {
                 n(&c.as_they_are[0]) >> 20,
                 n(&c.as_they_are[1]) >> 20,
             )
+        } + &{
+            let [went, not] = c.counted.each_ref().map(|v| n(v) >> 10);
+            format!("; counted lists: {went} KiB went, {not} KiB nobody had written did not; behind their ends {} pieces looked at, {} new", n(&c.behind[0]), n(&c.behind[1]))
         }
     }
 }
@@ -656,6 +714,22 @@ mod tests {
         assert_eq!(on_card(m + 0x100), 1);
         unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize) };
         assert_eq!([0, 4, 8].map(|i| on_card(m + 0x100 + i)), [11, 21, 30]);
+        // Of a list the engine has counted what it counted goes, once; the next lock is of all again.
+        put(m + 0x100, [12u32, 22, 32]);
+        written(Some(8));
+        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!([0, 4, 8].map(|i| on_card(m + 0x100 + i)), [12, 22, 30]);
+        put(m + 0x100, [13u32, 23]);
+        written(Some(0));
+        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!([0, 4, 8].map(|i| on_card(m + 0x100 + i)), [12, 22, 30]);
+        // (More than there is room for is no count.)
+        for n in [Some(4096), None] {
+            put(m + 0x100, [n.map_or(11, |_| 14u32), n.map_or(21, |_| 24), n.map_or(30, |_| 34)]);
+            written(n);
+            unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize) };
+            assert_eq!([0, 4, 8].map(|i| on_card(m + 0x100 + i)), if n.is_some() { [14, 24, 34] } else { [11, 21, 30] });
+        }
         // Without a lock.
         put(m + 0x100, 12u32);
         unsafe { buffers.filled(at(&a)) };
