@@ -180,6 +180,8 @@ struct State {
     want: Box<[Layout]>,
     /// The list being recorded may write it.
     wrote: bool,
+    /// Of each subresource: the state the engine wanted it in first in this segment (and one more), as long as nothing was done with it since ([`Tracker::first`]).
+    fresh: Box<[u8]>,
     /// The engine drew into it or wrote it in this segment. (Copies and what libraries do are none of that.)
     left: bool,
 }
@@ -212,6 +214,37 @@ struct Change {
     to: Layout,
     /// `None`: all of it.
     range: Option<Range>,
+    /// Nothing in this list has touched the part: there is nothing to wait for ([`fresh`]).
+    fresh: bool,
+}
+
+/// The state shaders write a texture in, as the engine's note of a first use has it.
+pub(crate) const WRITTEN_FIRST: u8 = 5;
+
+/// Which first uses of a texture wait for nothing: a bit for each of the engine's states. A texture that leaves home waited for all programs before, for one
+/// of them might still read it. But the engine tells of its first use in a segment, a list of ours begins with a wait for everything, and what nobody has
+/// touched since then nobody reads: small programs with nothing to do with each other run side by side. `LARP_PC_FRESH=0`: as it was.
+fn fresh() -> u64 {
+    static SET: Live = Live::new("LARP_PC_FRESH");
+    SET.get().unwrap_or(0)
+}
+
+/// What became of first uses, by the engine's state: the layout they went to with nothing between (the last: none).
+static FIRSTS: [[AtomicU64; 8]; 64] = [const { [const { AtomicU64::new(0) }; 8] }; 64];
+
+/// `LARP_PC_FRESH_COUNT=1`: they are counted, whatever is made of them.
+fn counted() -> bool {
+    static SET: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LARP_PC_FRESH_COUNT").is_ok_and(|v| v == "1"));
+    *SET
+}
+
+/// The counts, for the log.
+fn firsts() -> String {
+    let all = FIRSTS.iter().enumerate().filter_map(|(state, to)| {
+        let n: Vec<u64> = to.iter().map(|n| n.load(Relaxed)).collect();
+        n.iter().any(|&n| n != 0).then(|| format!("{state}: {n:?}"))
+    });
+    all.collect::<Vec<_>>().join(", ")
 }
 
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
@@ -243,6 +276,11 @@ impl Pending {
         self.changes.push(c);
         false
     }
+}
+
+/// The barrier of a part that nothing was done with in this list: only its layout changes.
+fn barrier_of_fresh(c: &Change) -> D3D12_TEXTURE_BARRIER {
+    D3D12_TEXTURE_BARRIER { SyncBefore: D3D12_BARRIER_SYNC_NONE, AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS, ..barrier(c.resource, c.from, c.to, c.range) }
 }
 
 /// One texture barrier.
@@ -501,8 +539,8 @@ pub(crate) fn line() -> String {
     kinds.sort_by(|a, b| b.cmp(a));
     let kinds: Vec<String> = kinds.into_iter().map(|(n, what)| format!("{n} {what}")).collect();
     format!(
-        "waits: for programs {} alone and {} with layouts, for everything {} and {}, for layouts only {}, for copies {} and {}, for both {} and {}; {}",
-        calls[2][0], calls[2][1], calls[4][0], calls[4][1], calls[0][1], calls[1][0], calls[1][1], calls[3][0], calls[3][1], kinds.join(", ")
+        "waits: for programs {} alone and {} with layouts, for everything {} and {}, for layouts only {}, for copies {} and {}, for both {} and {}; {}; first uses by state (to home, written, target, depth, depth read, filled, lent, none): {}",
+        calls[2][0], calls[2][1], calls[4][0], calls[4][1], calls[0][1], calls[1][0], calls[1][1], calls[3][0], calls[3][1], kinds.join(", "), firsts()
     )
 }
 
@@ -535,11 +573,21 @@ impl Tracker {
         state.wrote |= range.each(mips, slices).any(|i| !matches!(to(i), Layout::Home | Layout::Lent));
         state.left |= range.each(mips, slices).any(|i| !matches!(to(i), Layout::Home | Layout::Lent | Layout::Filled));
         let (from, target) = (state.now[first], to(first));
+        // (Whatever this is, the part is touched now.)
+        let mut new = true;
+        for i in range.each(mips, slices) {
+            let was = std::mem::take(&mut state.fresh[i]);
+            new &= was != 0 && fresh() >> (was - 1) & 1 != 0;
+            if was != 0 && counted() {
+                FIRSTS[usize::from(was - 1)][if state.now[i] == to(i) { 7 } else { to(i) as usize }].fetch_add(1, Relaxed);
+            }
+        }
+        let new = new && twins[0] == 0;
         let alike = each.all(|i| state.now[i] == from && to(i) == target);
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
-                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range), fresh: new && from == Layout::Home }) {
                     *wait = Wait::Everything;
                 }
                 range.each(mips, slices).for_each(|i| state.now[i] = target);
@@ -549,7 +597,7 @@ impl Tracker {
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(i));
             if from != to {
-                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) }) {
+                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)), fresh: new && from == Layout::Home }) {
                     *wait = Wait::Everything;
                 }
                 state.now[i] = to;
@@ -560,13 +608,34 @@ impl Tracker {
     fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
         self.states.entry(tex.id).or_insert_with(|| {
             let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false, left: false }
+            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false, fresh: vec![0; n].into(), left: false }
         })
+    }
+
+    /// The engine wants a part in a state (`first`) for the first time in its segment. `now`: as for [`Self::state`].
+    pub(crate) fn first(&mut self, tex: &Arc<Tex>, range: Range, first: u8, now: bool) {
+        // (In front of a list there is nothing to win: it begins with a wait for everything.)
+        if now && (fresh() >> first & 1 != 0 || counted()) {
+            let [mips, slices, _] = shape(tex);
+            let state = self.entry(tex);
+            // (Only what is at home and is not wanted elsewhere: whoever moved it did something with it.)
+            range.each(mips, slices).filter(|&i| state.now[i] == Layout::Home && state.want[i] == Layout::Home).for_each(|i| state.fresh[i] = first + 1);
+        }
+        self.told(tex, range, first == WRITTEN_FIRST, now);
     }
 
     /// The engine says how a part of a texture is used from here on: shaders write it, or not. `now`: the change is due (a list of ours is
     /// being recorded, and it is no target the part becomes, which binding it sees to).
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
+        // (A barrier of its own: the part was used before.)
+        if let Some(state) = self.states.get_mut(&tex.id) {
+            let [mips, slices, _] = shape(tex);
+            range.each(mips, slices).for_each(|i| state.fresh[i] = 0);
+        }
+        self.told(tex, range, written, now);
+    }
+
+    fn told(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
         let to = if written && tex.written() { Layout::Written } else { Layout::Home };
         if to == Layout::Written && !tex.stored.load(std::sync::atomic::Ordering::Relaxed) {
             tex.stored.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -577,7 +646,9 @@ impl Tracker {
         let [mips, slices, _] = shape(tex);
         let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
-        if now {
+        // (One that stays at home is as fresh as it was: a target is bound later.)
+        let stays = to == Layout::Home && range.each(mips, slices).all(|i| state.fresh[i] != 0 && state.now[i] == Layout::Home);
+        if now && !stays {
             Self::turn(&mut self.pending, &mut self.wait, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
@@ -813,7 +884,7 @@ impl Tracker {
             let (mut before, mut after) = (Vec::with_capacity(of.len()), Vec::new());
             for c in of {
                 if !c.hands_over() {
-                    before.push(barrier(c.resource, c.from, c.to, c.range));
+                    before.push(if c.fresh { barrier_of_fresh(c) } else { barrier(c.resource, c.from, c.to, c.range) });
                     continue;
                 }
                 match (c.from, c.to) {
@@ -837,7 +908,7 @@ impl Tracker {
             let wait = if hands != 0 { Wait::Everything } else if n == 0 { self.wait } else { Wait::Nothing };
             count(wait, of);
             if super::listing::on() {
-                let layouts: Vec<String> = of.iter().map(|c| format!("{:?}>{:?}", c.from, c.to)).collect();
+                let layouts: Vec<String> = of.iter().map(|c| format!("{:?}>{:?}{}", c.from, c.to, if c.fresh { "*" } else { "" })).collect();
                 self.last.push_str(&format!(" WAIT {wait:?} [{}]", layouts.join(" ")));
             }
             // (Before the first of them all that was said is waited for, and nothing runs between them.)
@@ -1208,6 +1279,105 @@ mod tests {
             after_the_draws(l);
             l.CopyBufferRegion(&to, 128, &from, 128, 128);
         });
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A first use waits for nothing, and only a first use: what was read, copied or said otherwise before it waits as ever. The debug layer takes each.
+    #[test]
+    fn only_what_nobody_touched_waits_for_nothing() {
+        const TARGET_FIRST: u8 = 2;
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let make = |flags| texture(&textures, 3, 1, 10, flags);
+        let (fresh, read, copied, said, target) = (make(UNORDERED), make(UNORDERED), make(UNORDERED), make(UNORDERED), make(TARGET));
+        // (No other test looks at these.)
+        super::fresh();
+        let mut t = Tracker::default();
+        let whole = Range::whole(&fresh);
+        let mask = 1 << WRITTEN_FIRST | 1 << TARGET_FIRST;
+        assert_eq!(super::fresh() & mask, mask, "to be run with LARP_PC_FRESH={mask}");
+        t.first(&fresh, whole, WRITTEN_FIRST, true);
+        // Its first use was another one, and then the engine says that it is written.
+        t.first(&read, whole, 1, true);
+        t.state(&read, whole, true, true);
+        // A copy reads it before a target is made of it.
+        t.first(&copied, whole, TARGET_FIRST, true);
+        t.visit(&copied, whole);
+        t.write(&copied, whole);
+        t.first(&said, whole, TARGET_FIRST, true);
+        t.state(&said, whole, false, true);
+        t.write(&said, whole);
+        // One level of a target.
+        let level = Range { mips: [1, 1], ..Range::whole(&target) };
+        t.first(&target, Range::whole(&target), TARGET_FIRST, true);
+        t.bind(&[Bound { tex: target.clone(), range: level, layout: Layout::Target }]);
+        let raw = |t: &Tex| windows::core::Interface::as_raw(&t.resource) as usize;
+        let of = |t: &Tracker, tex: &Tex| t.pending.changes.iter().filter(|c| c.resource == raw(tex)).map(|c| (c.to, c.fresh)).collect::<Vec<_>>();
+        assert_eq!(of(&t, &fresh), [(Layout::Written, true)]);
+        assert_eq!([of(&t, &read), of(&t, &copied), of(&t, &said)], [const { [(Layout::Written, false)] }; 3].map(|a| a.to_vec()));
+        assert_eq!(of(&t, &target), [(Layout::Target, true)]);
+        gpu.run(|l| {
+            t.emit(l);
+            // Back, and away again: touched now.
+            t.state(&fresh, whole, false, true);
+            t.emit(l);
+            t.state(&fresh, whole, true, true);
+            assert!(of(&t, &fresh).iter().all(|c| !c.1));
+            t.emit(l);
+            _ = t.leave();
+            t.emit(l);
+        });
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// What it is good for (a measurement): programs that each write a texture of their own, one behind the other or side by side.
+    #[test]
+    fn what_first_uses_cost() {
+        const EACH: usize = 60;
+        let Some(gpu) = Gpu::get() else { return };
+        let Some([writer, _]) = writer_and_reader(&gpu) else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let of = |bytes| crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let (a, b, times) = (of(4 << 16), of(256), of(256));
+        let all: Vec<_> = (0..EACH).map(|_| texture(&textures, 1, 1, 10, UNORDERED)).collect();
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        // SAFETY: a plain creation, and a plain query.
+        let rate = unsafe {
+            gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
+            gpu.queue.GetTimestampFrequency().unwrap() as f64
+        };
+        let queries = queries.unwrap();
+        for (what, groups, more) in [("one group", 1, 1), ("32 groups", 32, 400), ("1024 groups", 1024, 100)] {
+            let us = [false, true].map(|fresh| {
+                let one = || {
+                    // SAFETY: an open list, buffers and textures that outlive it.
+                    gpu.run(|l| unsafe {
+                        l.SetComputeRootSignature(&writer.0);
+                        l.SetPipelineState(&writer.1);
+                        l.SetComputeRootUnorderedAccessView(0, a.GetGPUVirtualAddress());
+                        l.SetComputeRootUnorderedAccessView(1, b.GetGPUVirtualAddress());
+                        l.SetComputeRoot32BitConstants(2, 2, [1u32, more].as_ptr().cast(), 0);
+                        put(l, Wait::Everything, &[]);
+                        l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        for t in &all {
+                            let resource = windows::core::Interface::as_raw(&t.resource) as usize;
+                            let c = Change { resource, twins: [0; 2], of: [1, 1], from: Layout::Home, to: Layout::Written, range: None, fresh };
+                            put(l, Wait::Nothing, &[if fresh { barrier_of_fresh(&c) } else { barrier(resource, c.from, c.to, None) }]);
+                            l.Dispatch(groups, 1, 1);
+                        }
+                        put(l, Wait::Everything, &[]);
+                        l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        let back: Vec<_> = all.iter().map(|t| barrier(windows::core::Interface::as_raw(&t.resource) as usize, Layout::Written, Layout::Home, None)).collect();
+                        put(l, Wait::Nothing, &back);
+                        l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                    });
+                    let t: Vec<u64> = gpu.read_buffer(&times, 0, 16).chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                    (t[1] - t[0]) as f64 / rate * 1e6 / EACH as f64
+                };
+                (0..5).map(|_| one()).fold(f64::MAX, f64::min)
+            });
+            println!("{what:>12}: {:.2} us each behind one another, {:.2} side by side", us[0], us[1]);
+        }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

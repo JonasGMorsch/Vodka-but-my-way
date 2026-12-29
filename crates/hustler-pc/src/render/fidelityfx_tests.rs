@@ -512,3 +512,268 @@ fn thin_wires_by_the_rows_they_are_drawn_with() {
 
 #[path = "fidelityfx_passes.rs"]
 mod passes;
+
+/// Small triangles all over a picture, some thousand to a call; with colours they go into four pictures, as the engine's surfaces do.
+const SMALL: &str = "#define S \"RootConstants(num32BitConstants=1, b0)\"
+    cbuffer C : register(b0) { uint more; };
+    struct V { float4 at : SV_Position; nointerpolation float2 a : A; };
+    uint mix(uint h) { h ^= h >> 16; h *= 0x45d9f3bu; h ^= h >> 16; h *= 0x45d9f3bu; return h ^ h >> 16; }
+    [RootSignature(S)] V vertex(uint i : SV_VertexID, uint n : SV_InstanceID) {
+        uint h = mix(i / 3 + more * 4096); float2 p = float2(h & 0xffff, h >> 16) / 32768.0 - 1; float z = frac(h * 1.7e-5);
+        float2 c = i % 3 == 0 ? float2(0, 0) : i % 3 == 1 ? float2(0.012, 0) : float2(0, -0.02); V v; v.at = float4(p + c, z, 1); v.a = float2(z, h & 255); return v; }
+    struct O { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; float2 d : SV_Target3; };
+    O pixel(V v) { float x = v.a.x; for (uint i = 0; i < more; i++) x = sin(x) * 1.7 + v.a.y; O o; o.a = x; o.b = x * 2; o.c = x * 3; o.d = x; return o; }";
+
+/// What the upscaling costs beside drawing (a measurement): each alone, one behind the other on one queue, and the upscaling on a queue of its own while the
+/// other draws. `HUSTLER_FSR`, and 1920x1080 to twice that.
+#[test]
+#[ignore = "a measurement"]
+fn what_an_upscaling_takes_beside_drawing() {
+    use super::super::pipelines::tests::compiled;
+    const FROM: [u32; 2] = [1920, 1080];
+    const TO: [u32; 2] = [3840, 2160];
+    let (Some(folder), Some(gpu)) = (std::env::var_os("HUSTLER_FSR").map(PathBuf::from), Gpu::get()) else { return };
+    let (Some(vertex), Some(pixel)) = (compiled("vs_6_6", &SMALL.replace("V vertex(", "V main(")), compiled("ps_6_6", &SMALL.replace("O pixel(", "O main("))) else { return };
+    let d = &gpu.device;
+    let library: &'static Library = Box::leak(Box::new(Library::load(&folder, d).expect("the library").0));
+    let engines = Create { header: Header::of(CREATE), flags: 1 | 1 << 3 | 1 << 4 | 1 << 5, render: FROM, output: TO, message: None };
+    // SAFETY: a description that is there for the call.
+    let mut upscaler = unsafe { Upscaler::new(library, d, (&raw const engines).cast()) }.expect("an upscaler");
+    println!("{}", upscaler.name);
+    let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    let half = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let (colour, depth, motion) = (texture(d, FROM, half, target), texture(d, FROM, DXGI_FORMAT_R32_FLOAT, target), texture(d, FROM, DXGI_FORMAT_R16G16_FLOAT, target));
+    let output = texture(d, TO, half, target | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    gpu.run(|list| {
+        fill(&gpu, list, &colour, [0.5, 0.25, 0.125, 1.0]);
+        fill(&gpu, list, &depth, [0.25, 0.0, 0.0, 0.0]);
+        fill(&gpu, list, &motion, [0.0; 4]);
+        fill(&gpu, list, &output, [0.0; 4]);
+    });
+    let textures = [Some(colour), Some(depth), Some(motion), None, None, None, Some(output)];
+    let formats = [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, half, DXGI_FORMAT_R16G16_FLOAT];
+    // SAFETY (the rest): plain creations; objects of ours that live until the card is done with them.
+    unsafe {
+        let root: ID3D12RootSignature = d.CreateRootSignature(0, &vertex).expect("a signature");
+        let state = |colours: bool| -> ID3D12PipelineState {
+            let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                VS: code(&vertex),
+                PS: if colours { code(&pixel) } else { Default::default() },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: true.into(),
+                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                    DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: if colours { 4 } else { 0 },
+                DSVFormat: DXGI_FORMAT_D32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            if colours {
+                desc.RTVFormats[..4].copy_from_slice(&formats);
+            }
+            desc.BlendState.RenderTarget.iter_mut().for_each(|b| b.RenderTargetWriteMask = 15);
+            d.CreateGraphicsPipelineState(&desc).expect("a pipeline")
+        };
+        let states = [state(false), state(true)];
+        let heap = |kind, n| -> ID3D12DescriptorHeap { d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: n, ..Default::default() }).expect("a heap") };
+        let (views, tests) = (heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4), heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1));
+        let step = d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let into: Vec<_> = formats.iter().map(|&f| texture(d, FROM, f, target)).collect();
+        let at: Vec<_> = (0..4).map(|i| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i * step }).collect();
+        into.iter().zip(&at).for_each(|(t, &at)| d.CreateRenderTargetView(t, None, at));
+        let tested = texture(d, FROM, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let dsv = tests.GetCPUDescriptorHandleForHeapStart();
+        d.CreateDepthStencilView(&tested, None, dsv);
+        let turn = |l: &ID3D12GraphicsCommandList7, t: &ID3D12Resource, from, to| {
+            let mut b = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, ..Default::default() };
+            b.Anonymous.Transition = std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::transmute_copy(t),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: from,
+                StateAfter: to,
+            });
+            l.ResourceBarrier(&[b]);
+        };
+        gpu.run(|l| {
+            into.iter().for_each(|t| turn(l, t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET));
+            turn(l, &tested, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        });
+        let draws = |l: &ID3D12GraphicsCommandList7, colours: bool, calls: u32, more: u32| {
+            l.SetGraphicsRootSignature(&root);
+            l.SetPipelineState(&states[usize::from(colours)]);
+            l.SetGraphicsRoot32BitConstant(0, more, 0);
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: FROM[0] as f32, Height: FROM[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: FROM[0] as i32, bottom: FROM[1] as i32, ..Default::default() }]);
+            l.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+            l.OMSetRenderTargets(if colours { 4 } else { 0 }, if colours { Some(at.as_ptr()) } else { None }, false, Some(&dsv));
+            (0..calls).for_each(|n| l.DrawInstanced(3 * 1024, 1, 0, n % 1024));
+        };
+        let beside: ID3D12CommandQueue = d.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).expect("a queue");
+        let (gate, ends): (ID3D12Fence, [ID3D12Fence; 2]) = (d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), std::array::from_fn(|_| d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()));
+        let mut frame = 0u64;
+        // The time from the gate until all is done. `scaled`: not, on the queue that draws in front of the drawing, on its own.
+        let mut run = |drawn: Option<(bool, u32, u32)>, scaled: usize| -> f64 {
+            frame += 1;
+            let list = |kind| {
+                let room: ID3D12CommandAllocator = d.CreateCommandAllocator(kind).unwrap();
+                let l: ID3D12GraphicsCommandList = d.CreateCommandList(0, kind, &room, None).unwrap();
+                (l.cast::<ID3D12GraphicsCommandList7>().unwrap(), room)
+            };
+            let (a, b) = (list(D3D12_COMMAND_LIST_TYPE_DIRECT), list(D3D12_COMMAND_LIST_TYPE_COMPUTE));
+            let phase = [0.25, -0.25][frame as usize % 2];
+            let engines = Dispatch {
+                header: Header::of(DISPATCH),
+                list: std::ptr::null_mut(),
+                textures: [Resource::NONE; TEXTURES],
+                jitter: [phase, -phase],
+                motion_scale: [FROM[0] as f32, FROM[1] as f32],
+                render: FROM,
+                output: TO,
+                sharpen: 0,
+                sharpness: 0.0,
+                frame_ms: 16.7,
+                pre_exposure: 1.0,
+                reset: u8::from(frame == 1),
+                near_far: [f32::MAX, 0.1],
+                angle: 0.9,
+                metres: 1.0,
+                flags: 0,
+            };
+            if scaled != 0 {
+                assert_eq!(upscaler.record(&engines, if scaled == 1 { &a.0 } else { &b.0 }, &textures, 0.0), DONE);
+            }
+            if let Some((colours, calls, more)) = drawn {
+                draws(&a.0, colours, calls, more);
+            }
+            for (n, (queue, l)) in [(&gpu.queue, &a.0), (&beside, &b.0)].into_iter().enumerate() {
+                l.Close().expect("a closed list");
+                queue.Wait(&gate, frame).unwrap();
+                queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                queue.Signal(&ends[n], frame).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let began = std::time::Instant::now();
+            gate.Signal(frame).unwrap();
+            while ends.iter().any(|e| e.GetCompletedValue() < frame) {
+                std::hint::spin_loop();
+            }
+            let took = began.elapsed().as_secs_f64() * 1e3;
+            d.GetDeviceRemovedReason().expect("the card is there");
+            took
+        };
+        let mut middle = |drawn, scaled| {
+            let mut all: Vec<f64> = (0..41).map(|_| run(drawn, scaled)).collect();
+            all.sort_by(f64::total_cmp);
+            all[20]
+        };
+        middle(None, 1);
+        let (own, other) = (middle(None, 1), middle(None, 2));
+        println!("nothing at all: {:.2} ms; the upscaling alone: {own:.2} ms on the queue that draws, {other:.2} on its own", middle(None, 0));
+        for (what, colours, more) in [("depth alone", false, 0), ("four colours, light", true, 1), ("four colours, 20 turns", true, 20), ("four colours, 80 turns", true, 80)] {
+            // (What the clock takes by itself is no drawing.)
+            let nothing = middle(None, 0);
+            for wanted in [1.0, 2.5, 3.5] {
+                let each = (middle(Some((colours, 2000, more)), 0) - nothing) / 2000.0;
+                let calls = (wanted / each).clamp(1.0, 40_000.0) as u32;
+                let alone = middle(Some((colours, calls, more)), 0);
+                let (behind, beside) = (middle(Some((colours, calls, more)), 1), middle(Some((colours, calls, more)), 2));
+                println!("{what:>24}, {calls:4} calls: alone {alone:.2} ms, behind the upscaling {behind:.2}, beside it {beside:.2}: {:+.2} ms", beside - behind);
+            }
+        }
+        // The whole order of two frames: what is drawn before the upscaling, the upscaling, the frame's end, the next frame's beginning and the rest of it. One
+        // behind the other on the queue that draws; and the upscaling on its own queue beside the next frame's beginning, the end on a second queue that draws.
+        let nothing = middle(None, 0);
+        let each = (middle(Some((true, 4000, 20)), 0) - nothing) / 4000.0;
+        let calls = |ms: f64| (ms / each) as u32;
+        for priority in [D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0, D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0] {
+            let second: ID3D12CommandQueue =
+                d.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: priority, ..Default::default() }).expect("a queue");
+            let fences: [ID3D12Fence; 5] = std::array::from_fn(|_| d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap());
+            let mut turn = 0u64;
+            for begins in [0.5, 1.0, 2.0, 3.0] {
+                let mut both = |apart: bool| -> f64 {
+                    let mut all: Vec<f64> = (0..31)
+                        .map(|_| {
+                            turn += 1;
+                            let list = |kind, f: &mut dyn FnMut(&ID3D12GraphicsCommandList7)| {
+                                let room: ID3D12CommandAllocator = d.CreateCommandAllocator(kind).unwrap();
+                                let l: ID3D12GraphicsCommandList = d.CreateCommandList(0, kind, &room, None).unwrap();
+                                let l: ID3D12GraphicsCommandList7 = l.cast().unwrap();
+                                f(&l);
+                                l.Close().expect("a closed list");
+                                (l, room)
+                            };
+                            let (drawing, computing) = (D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+                            let phase = [0.25, -0.25][turn as usize % 2];
+                            let engines = Dispatch {
+                                header: Header::of(DISPATCH),
+                                list: std::ptr::null_mut(),
+                                textures: [Resource::NONE; TEXTURES],
+                                jitter: [phase, -phase],
+                                motion_scale: [FROM[0] as f32, FROM[1] as f32],
+                                render: FROM,
+                                output: TO,
+                                sharpen: 0,
+                                sharpness: 0.0,
+                                frame_ms: 16.7,
+                                pre_exposure: 1.0,
+                                reset: 0,
+                                near_far: [f32::MAX, 0.1],
+                                angle: 0.9,
+                                metres: 1.0,
+                                flags: 0,
+                            };
+                            let mut part = |ms: f64| list(drawing, &mut |l| draws(l, true, calls(ms), 20));
+                            let [front, end, begin, rest] = [2.0, 1.9, begins, 4.0].map(&mut part);
+                            let scaled = list(if apart { computing } else { drawing }, &mut |l| assert_eq!(upscaler.record(&engines, l, &textures, 0.0), DONE));
+                            let go = |queue: &ID3D12CommandQueue, l: &ID3D12GraphicsCommandList7| queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                            let [gate, upscaled, ended, done, fronted] = &fences;
+                            let q = &gpu.queue;
+                            q.Wait(gate, turn).unwrap();
+                            go(q, &front.0);
+                            if apart {
+                                q.Signal(fronted, turn).unwrap();
+                                beside.Wait(fronted, turn).unwrap();
+                                go(&beside, &scaled.0);
+                                beside.Signal(upscaled, turn).unwrap();
+                                second.Wait(upscaled, turn).unwrap();
+                                go(&second, &end.0);
+                                second.Signal(ended, turn).unwrap();
+                                go(q, &begin.0);
+                                q.Wait(ended, turn).unwrap();
+                            } else {
+                                go(q, &scaled.0);
+                                go(q, &end.0);
+                                go(q, &begin.0);
+                            }
+                            go(q, &rest.0);
+                            q.Signal(done, turn).unwrap();
+                            std::thread::sleep(std::time::Duration::from_millis(3));
+                            let began = std::time::Instant::now();
+                            gate.Signal(turn).unwrap();
+                            while done.GetCompletedValue() < turn {
+                                std::hint::spin_loop();
+                            }
+                            let took = began.elapsed().as_secs_f64() * 1e3;
+                            d.GetDeviceRemovedReason().expect("the card is there");
+                            took
+                        })
+                        .collect();
+                    all.sort_by(f64::total_cmp);
+                    all[15]
+                };
+                let (was, is) = (both(false), both(true));
+                println!("two frames, the second begins with {begins:.1} ms (end's queue priority {priority}): {was:.2} ms one behind the other, {is:.2} overlapped: {:+.2}", is - was);
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+}

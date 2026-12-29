@@ -593,7 +593,7 @@ extern "system" fn first_use(ctx: usize, kind: u64, object: usize, range: *const
         if let Some(c) = s.context(ctx) {
             // SAFETY: a texture object and a part of it, alive for the call.
             let (object, range) = unsafe { (get::<usize>(object + 0x20), get::<[u16; 3]>(range as usize)) };
-            c.inbox.put([Said::First { object, range, written: state & 0x3f == 5 }]);
+            c.inbox.put([Said::First { object, range, state: (state & 0x3f) as u8 }]);
         }
     });
     original!(O_FIRST_USE, fn(usize, u64, usize, *const [u16; 3], u64) -> u64, ctx, kind, object, range, state)

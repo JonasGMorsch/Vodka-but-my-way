@@ -95,8 +95,8 @@ fn at_the_same_place(layouts: [u32; 2], access: [u32; 2]) -> bool {
 /// What the engine says of textures' states and of memory.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Said {
-    /// It wants a texture in a state for the first time in its segment (`written`: shaders write it).
-    First { object: usize, range: [u16; 3], written: bool },
+    /// It wants a texture in a state for the first time in its segment (5: shaders write it).
+    First { object: usize, range: [u16; 3], state: u8 },
     /// A barrier: what waits for what (stages and accesses), the layouts before and after, the texture, the part.
     Texture { sync: [u32; 2], access: [u32; 2], layouts: [u32; 2], object: usize, sub: [u32; 6] },
     /// Buffers, or all memory: what was written must be seen.
@@ -1176,7 +1176,7 @@ impl Recorder {
         let any = !said.is_empty();
         for s in said {
             match s {
-                Said::First { object, range, written } => self.first_use(object, range, written),
+                Said::First { object, range, state } => self.first_use(object, range, state),
                 Said::Texture { sync, access, layouts, object, sub } if self.exact() => {
                     let known = self.texture_state(layouts, object, sub);
                     if !known || at_the_same_place(layouts, access) {
@@ -1240,11 +1240,12 @@ impl Recorder {
         }
     }
 
-    /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
-    pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
+    /// The engine wants a texture in a state for the first time in its segment.
+    pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], state: u8) {
+        let written = state == super::layouts::WRITTEN_FIRST;
         if let Some(tex) = self.r.texture(object, written) {
-            self.say_barrier("first use", &tex, [0, written.into()]);
-            self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some());
+            self.say_barrier("first use", &tex, [0, state.into()]);
+            self.tracker.first(&tex, Range::of_engine(range, &tex), state, self.open.is_some());
         }
     }
 

@@ -1036,10 +1036,10 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         // changes nothing of that; when some are to write it, it is there, and in the views that were written before.
         assert!(d.r.textures.get(other).is_none() && d.r.textures.get(colour).is_some());
         assert_eq!(picture(&mut d, 33), [[0; 8]; 8]);
-        d.rec.first_use(other, [0xffff; 3], false);
+        d.rec.first_use(other, [0xffff; 3], 1);
         assert!(d.r.textures.get(other).is_none());
         println!("{}", d.r.views.line());
-        d.rec.first_use(other, [0xffff; 3], true);
+        d.rec.first_use(other, [0xffff; 3], 5);
         assert!(d.r.textures.get(other).is_some_and(|t| t.bytes >= 4 * 64));
         println!("{}\n{}", d.r.views.line(), d.r.textures.line());
         d.set(at::PROGRAM, compute[1]);
