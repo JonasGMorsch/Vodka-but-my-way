@@ -92,6 +92,8 @@ pub(super) struct Draw {
     /// The bytes of its row, and where that is in the recorder's memory.
     pub(super) row: u32,
     pub(super) at: u64,
+    /// The bytes of the pixel program's, which is behind it; and what stands for its values where they part draws ([`super::runs::pixels`]).
+    pub(super) pixel: (u32, u64),
     pub(super) groups: Groups,
     /// Of those of [`Held`]: from, to.
     pub(super) arguments: (u32, u32),
@@ -101,8 +103,8 @@ pub(super) struct Draw {
 }
 
 impl Draw {
-    pub(super) fn new(twin: *const Made, signature: usize, stencil: Option<u32>, (row, at): (u32, u64), groups: Groups) -> Draw {
-        Draw { twin, signature, stencil, row, at, groups, arguments: (0, 0), words: (0, 0), words_at: 0 }
+    pub(super) fn new(twin: *const Made, signature: usize, stencil: Option<u32>, (row, at): (u32, u64), pixel: (u32, u64), groups: Groups) -> Draw {
+        Draw { twin, signature, stencil, row, at, pixel, groups, arguments: (0, 0), words: (0, 0), words_at: 0 }
     }
 }
 
@@ -155,7 +157,7 @@ impl Held {
     fn same(&self, a: &Draw, b: &Draw) -> bool {
         let arguments = |d: &Draw| &self.arguments[d.arguments.0 as usize..d.arguments.1 as usize];
         let words = |d: &Draw| &self.words[d.words.0 as usize..d.words.1 as usize];
-        a.twin == b.twin && a.stencil == b.stencil && words(a) == words(b) && arguments(a) == arguments(b)
+        a.twin == b.twin && a.stencil == b.stencil && a.pixel == b.pixel && words(a) == words(b) && arguments(a) == arguments(b)
     }
 
     /// Those with the root signature the list has now (`signature`) come first, and of them those with its pipeline (`first`), then the others by who came first; of one
@@ -246,7 +248,7 @@ mod tests {
         for (n, value) in [(1, 7u64), (2, 7), (1, 8), (3, 7), (2, 7), (1, 7), (3, 9)] {
             let at = held.arguments.len() as u32;
             held.arguments.push((0, Kind::Shader, value));
-            held.draws.push(Draw { arguments: (at, at + 1), ..Draw::new(twin(n), n % 2, None, (16, 0), Groups::Said(1)) });
+            held.draws.push(Draw { arguments: (at, at + 1), ..Draw::new(twin(n), n % 2, None, (16, 0), (0, 0), Groups::Said(1)) });
         }
         let order = |h: &Held| h.order.iter().map(|o| o & 0xff).collect::<Vec<_>>();
         held.sort(|_| false, 9);

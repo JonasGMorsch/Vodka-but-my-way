@@ -126,10 +126,10 @@ pub struct Bindings {
 }
 
 impl Bindings {
-    /// Of a mesh program that reads all from a run, but for the shared views.
-    pub fn of_a_run(system: bool, static_samplers: Vec<StaticSampler>) -> Bindings {
+    /// Of a program that reads all from a run, but for the shared views and samplers.
+    pub fn of_a_run(stage: Stage, system: bool, static_samplers: Vec<StaticSampler>, samplers: Vec<SamplerRun>) -> Bindings {
         Bindings {
-            stage: Stage::Mesh,
+            stage,
             words: Vec::new(),
             static_samplers,
             root_cbvs: Vec::new(),
@@ -142,7 +142,7 @@ impl Bindings {
             srvs: Vec::new(),
             bundle: 0,
             uavs: Vec::new(),
-            samplers: Vec::new(),
+            samplers,
             halves: Vec::new(),
             slot_entries: Vec::new(),
             run: true,

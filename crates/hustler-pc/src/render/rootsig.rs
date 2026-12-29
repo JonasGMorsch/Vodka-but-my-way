@@ -98,7 +98,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool, ends: bool) -> Result<
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
         let flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
-        plan.run = b.run.then(|| params.add(visibility(stage), Param::View { kind: D3D12_ROOT_PARAMETER_TYPE_SRV, register: 0, space: RUN_SPACE, flags }));
+        plan.run = b.run.then(|| params.add(visibility(stage), Param::View { kind: D3D12_ROOT_PARAMETER_TYPE_SRV, register: u32::from(stage == Stage::Pixel), space: RUN_SPACE, flags }));
     }
     let system = stages.iter().any(|s| s.1.system).then(|| params.system());
 

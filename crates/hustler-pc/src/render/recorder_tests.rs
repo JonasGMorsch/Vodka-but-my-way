@@ -1058,7 +1058,11 @@ fn draws_of_every_kind_make_the_picture_they_should() {
 /// Mesh programs that fill one row of the picture for each group: which row and which colour stand in the draw's constants, its arena's words, a buffer at a root
 /// address, and a table's constants.
 const ROWS_OF: &str = "
-    struct V { float4 at : SV_Position; nointerpolation uint colour : C; };
+    struct V { float4 at : SV_Position; nointerpolation uint colour : C;
+    #ifdef HANDS
+        nointerpolation uint draw : JOINED;
+    #endif
+    };
     [outputtopology(\"triangle\")] [numthreads(1, 1, 1)]
     void main(uint3 group : SV_GroupID, out vertices V v[4], out indices uint3 t[2]) {
         SetMeshOutputCounts(4, 2);
@@ -1069,6 +1073,9 @@ const ROWS_OF: &str = "
         v[2].at = float4(-1, top - 0.25, z, 1); v[3].at = float4(right, top - 0.25, z, 1);
         t[0] = uint3(0, 1, 2); t[1] = uint3(2, 1, 3);
         for (uint i = 0; i < 4; ++i) v[i].colour = colour;
+    #ifdef HANDS
+        for (uint j = 0; j < 4; ++j) v[j].draw = d;
+    #endif
     }";
 const ROWS_USUAL: &str = "
     cbuffer W : register(b0) { uint4 w; };
@@ -1090,13 +1097,47 @@ const ROWS_COLOUR: &str = "
         uint alpha = words.Load(((w.y >> 5) << 2) + 4) == 0 ? 0 : w.x; // (The second entry of the table; the mesh program reads the first.)
         return float4(colour & 255, colour >> 8 & 255, colour >> 16 & 255, alpha) / 255.0; }";
 
+/// The same in the form for runs: a wave may hold several draws, and it takes one at a time.
+const ROWS_COLOUR_JOINED: &str = "
+    ByteAddressBuffer own : register(t1, space3);
+    ByteAddressBuffer words : register(t252, space1);
+    float4 main(float4 at : SV_Position, nointerpolation uint colour : C, nointerpolation uint draw : JOINED) : SV_Target {
+        float4 o = 0;
+        [loop] for (uint turn = 0; turn < 17; ++turn) {
+            uint first = WaveReadLaneFirst(draw);
+            if (first == draw) {
+                uint4 w = own.Load4(16 * first);
+                uint alpha = words.Load(((w.y >> 5) << 2) + 4) == 0 ? 0 : w.x;
+                o = float4(colour & 255, colour >> 8 & 255, colour >> 16 & 255, alpha) / 255.0;
+                break;
+            }
+        }
+        return o; }";
+
 /// Neighbouring mesh draws with their numbers of groups at the card's are one call, and the picture is what each by itself makes ([`super::super::runs`]).
 #[test]
 fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
+    joined_draws(false);
+}
+
+/// Other values for the pixel program part them no more, where that has a form for it too.
+#[test]
+fn mesh_draws_with_other_pixel_values_are_one_call_too() {
+    joined_draws(true);
+}
+
+fn joined_draws(pixels: bool) {
     const MESHES: u64 = 0x61;
-    let sources = [("ms_6_6", format!("{ROWS_USUAL}{ROWS_OF}")), ("ms_6_6", format!("{ROWS_JOINED}{ROWS_OF}")), ("ps_6_6", ROWS_COLOUR.into()), ("cs_6_0", READS_PICTURE.into())];
+    let hands = if pixels { "#define HANDS\n" } else { "" };
+    let sources = [
+        ("ms_6_6", format!("{ROWS_USUAL}{ROWS_OF}")),
+        ("ms_6_6", format!("{hands}{ROWS_JOINED}{ROWS_OF}")),
+        ("ps_6_6", ROWS_COLOUR.into()),
+        ("cs_6_0", READS_PICTURE.into()),
+        ("ps_6_6", ROWS_COLOUR_JOINED.into()),
+    ];
     let code: Vec<_> = sources.iter().map_while(|(profile, source)| compiled(profile, source)).collect();
-    let Ok([usual, joined, colours, picture]) = <[Vec<u8>; 4]>::try_from(code) else { return };
+    let Ok([usual, joined, colours, picture, colours_joined]) = <[Vec<u8>; 5]>::try_from(code) else { return };
     let a = u32::from(TABLE_A);
     let of_constants = |i: u32| [i, u32::from(CONSTANTS), FROM_CONSTANTS, i];
     let programs = [
@@ -1124,8 +1165,11 @@ fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
         o
     };
     let objects = [meshes, Object { programs: vec![(5, 0x54)], parts: vec![] }, solid(0), solid(1)];
-    let Some(mut d) = Desk::new("joined-draws", &programs, &objects) else { return };
-    d.r.programs.joining(crate::render::runs::tests::file("joined-draws", &[(MESHES, joined, vec![[0, 0, 4], [1, u32::from(ROOT_SRV), 5]], 32)], &[(0x62, &[u32::from(TABLE_A) << 24 | 1])]));
+    let name = if pixels { "joined-draws-pixels" } else { "joined-draws" };
+    let Some(mut d) = Desk::new(name, &programs, &objects) else { return };
+    let forms = [(MESHES, joined, vec![[0, 0, 4], [1, u32::from(ROOT_SRV), 5]], 32)];
+    let theirs = if pixels { vec![(0x62, colours_joined, Vec::new(), 16)] } else { Vec::new() };
+    d.r.programs.joining(crate::render::runs::tests::file(name, &forms, &[(0x62, &[u32::from(TABLE_A) << 24 | 1])], &theirs));
     let pipeline = d.m.take(0x40);
     put(pipeline + 0x1d, 0x80u8);
     put(pipeline + 0x38, 1usize);
@@ -1221,7 +1265,7 @@ fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
     [4, 7].into_iter().for_each(|row| other[row] = other[row] & 0xff_ffff | 80 << 24);
     assert_eq!(shown(&mut d), other);
     let then = counts(&d);
-    assert_eq!([0, 1, 2].map(|i| then[i] - now[i]), [6, 2, 1], "draws, calls, stretches");
+    assert_eq!([0, 1, 2].map(|i| then[i] - now[i]), [6, if pixels { 1 } else { 2 }, 1], "draws, calls, stretches");
 
     // Two solid ones by turns, one over the other, and two values for the pixel program: held back and sorted ([`super::super::sorted`]) they are a call for each pair.
     let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 40, 1, 0, 0, DEPTH, 0u32];
@@ -1267,13 +1311,13 @@ fn mesh_draws_in_one_call_make_the_picture_each_by_itself_makes() {
         assert!(began.elapsed() < Duration::from_secs(20), "{}", d.r.joined.line());
         std::thread::sleep(Duration::from_millis(20));
     }
-    for (most, calls) in [(32, 4), (5, 0)] {
+    for (most, calls) in [(32, if pixels { 2 } else { 4 }), (5, 0)] {
         super::super::sorted::set(most);
         let was = counts(&d);
         assert_eq!(stack(&mut d, 0x20 * most as u32 % 96 + 0x20), nearest(0x20 * most as u32 % 96 + 0x20), "at most {most} held back: {}", d.r.joined.line());
         let now = counts(&d);
         assert_eq!(now[0] - was[0], 12);
-        assert!(if calls != 0 { now[1] - was[1] == calls } else { (5..12).contains(&(now[1] - was[1])) }, "{} calls with {most}: {}", now[1] - was[1], d.r.joined.line());
+        assert!(if calls != 0 { now[1] - was[1] == calls } else { (if pixels { 3 } else { 5 }..12).contains(&(now[1] - was[1])) }, "{} calls with {most}: {}", now[1] - was[1], d.r.joined.line());
     }
     super::super::sorted::set(0);
     d.rec.segment();

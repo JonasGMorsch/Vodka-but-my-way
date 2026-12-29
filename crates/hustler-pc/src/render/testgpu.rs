@@ -48,11 +48,18 @@ impl Gpu {
             }
             let mut device: Option<ID3D12Device> = None;
             // `HUSTLER_TEST_VENDOR=1002`: the card of that maker (a number in base 16), where the PC has more than one.
+            // `HUSTLER_TEST_WARP=1`: none, but Microsoft's software renderer (for what might hang a card).
+            if std::env::var("HUSTLER_TEST_WARP").is_ok_and(|v| v == "1") {
+                let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 = windows::Win32::Graphics::Dxgi::CreateDXGIFactory2(Default::default()).ok()?;
+                let card: windows::Win32::Graphics::Dxgi::IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+                D3D12CreateDevice(&card, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+            }
             match std::env::var("HUSTLER_TEST_VENDOR").ok().and_then(|v| u32::from_str_radix(v.trim(), 16).ok()) {
                 Some(vendor) => {
                     let card = super::card::test_card(vendor).expect("a card of that maker");
                     D3D12CreateDevice(&card, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
                 }
+                None if device.is_some() => {}
                 None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?,
             }
             let device = device?;

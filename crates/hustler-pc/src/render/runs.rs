@@ -12,6 +12,11 @@
 //! after the recorder has closed it, so nobody has to know in advance how long a run gets. Whatever else goes into the list ends the run, and what may have
 //! written numbers of groups ends the stretch: the next draw has the sums made anew.
 //!
+//! Three of four runs used to end because the pixel program's own values were others. So it has a form too (`scripts/improve/direct/join_ps.py`, `.pixels` beside that
+//! file): the mesh program hands on the draw's number, and what the pixel program reads for itself is in a second row, found by it. A wave can hold pixels of several
+//! draws; the program stands in a loop that takes one draw at a time, so its constants stay the same for all lanes at work. `LARP_PC_RUNS_PIXELS=0` (live): a run ends where
+//! those values change, as before (with the same programs, to compare).
+//!
 //! `LARP_PC_RUNS_FILE=<file>`: the programs' forms; without it there is none of this. `LARP_PC_RUNS=0` (live): off.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -20,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::bindings::Bindings;
+use super::desc::Stage;
 use super::live::Live;
 use super::pack::{Code, Map};
 use super::plan::StagePlan;
@@ -43,6 +49,11 @@ pub(super) const MOST: usize = 128;
 const CODE: &[u8] = include_bytes!("../../shaders/runs.dxil");
 
 static ON: Live = Live::new("LARP_PC_RUNS");
+static PIXELS: Live = Live::new("LARP_PC_RUNS_PIXELS");
+/// Whether draws whose pixel programs have other values join.
+pub(super) fn pixels() -> bool {
+    PIXELS.get() != Some(0)
+}
 pub(super) fn on() -> bool {
     ON.get() != Some(0)
 }
@@ -57,7 +68,7 @@ pub(super) enum From {
 }
 
 /// How a draw's row is filled from what its usual plan would set.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Rows {
     /// Bytes.
     pub(super) row: u32,
@@ -66,6 +77,8 @@ pub(super) struct Rows {
     pub(super) from: Vec<(u32, From)>,
     /// Which entries of its tables the pixel program reads through a table's word: slot, entry. `None`: it may be any.
     pub(super) seen: Option<Box<[(u8, u32)]>>,
+    /// How the pixel program's row is filled, where it has a form of its own.
+    pub(super) pixel: Option<Box<Rows>>,
 }
 
 const VIEW: u32 = 0;
@@ -107,8 +120,10 @@ impl Rows {
         }
         // (All it reads has to be in the row: nothing of it is set beside that.)
         let read = plan.srvs.iter().map(|r| r.count as usize).sum::<usize>() + plan.root_srvs.len() + plan.raw_srvs.len() + plan.root_cbvs.len() + plan.cbvs.len();
-        let others = plan.root_uavs.len() + plan.uavs.len() + plan.structures.len() + plan.samplers.len();
-        (read >= from.len() && others == 0 && row as usize <= 4 * MOST && row % 16 == 0).then_some(Rows { row, words, from, seen: None })
+        // (Tables of samplers stay with a pixel program: they are set as ever.)
+        let samplers = if b.stage == Stage::Pixel { 0 } else { plan.samplers.len() };
+        let others = plan.root_uavs.len() + plan.uavs.len() + plan.structures.len() + samplers;
+        (read >= from.len() && others == 0 && row as usize <= 4 * MOST && row % 16 == 0).then_some(Rows { row, words, from, seen: None, pixel: None })
     }
 }
 
@@ -118,6 +133,8 @@ struct Form {
     code: usize,
     entries: usize,
     row: u32,
+    /// Whether it hands the draw's number on to a pixel program.
+    hands: bool,
 }
 
 /// The file with the programs' forms, which stays in it.
@@ -126,6 +143,8 @@ pub(super) struct File {
     all: HashMap<u64, Form>,
     /// What pixel programs read of their tables, from the file beside it (`.reads`, `victory-cache/scripts/ps_reads.py`).
     reads: HashMap<u64, Box<[(u8, u32)]>>,
+    /// The pixel programs' forms (`.pixels`).
+    pixels: Option<Box<File>>,
 }
 
 impl File {
@@ -134,6 +153,7 @@ impl File {
         let path = std::env::var("LARP_PC_RUNS_FILE").ok().filter(|p| !p.trim().is_empty())?;
         match File::open(path.trim().as_ref()) {
             Ok(f) => {
+                tracing::info!("PC renderer: {} pixel programs have one too", f.pixels.as_ref().map_or(0, |p| p.all.len()));
                 tracing::info!("PC renderer: {} mesh programs have a form for many draws in one call ({path})", f.all.len());
                 Some(f)
             }
@@ -154,17 +174,25 @@ impl File {
         }
         let row = |n: u32| {
             let at = 16 + 32 * n as usize;
-            let f = Form { at: long(at + 8)? as usize, code: word(at + 16)? as usize, entries: word(at + 20)? as usize, row: word(at + 24)? };
+            let f = Form { at: long(at + 8)? as usize, code: word(at + 16)? as usize, entries: word(at + 20)? as usize, row: word(at + 24)?, hands: word(at + 28)? != 0 };
             (f.at + f.code + 12 * f.entries <= b.len()).then_some((long(at)?, f))
         };
         let all = (0..word(8).unwrap_or(0)).map(row).collect::<Option<HashMap<_, _>>>().ok_or("it ends too early")?;
         let reads = std::fs::read(path.with_extension("reads")).ok().and_then(|b| reads(&b)).unwrap_or_default();
-        Ok(File { map, all, reads })
+        let beside = path.with_extension("pixels");
+        let pixels = if beside != path && beside.exists() { Some(Box::new(File::open(&beside)?)) } else { None };
+        Ok(File { map, all, reads, pixels })
     }
 
     /// See [`Rows::seen`].
     pub(super) fn seen(&self, pixel: Option<u64>) -> Option<Box<[(u8, u32)]>> {
         pixel.map_or_else(|| Some(Box::default()), |hash| self.reads.get(&hash).cloned())
+    }
+
+    /// The form of pixel program `hash` behind the mesh program with form `mesh`, as [`Self::get`].
+    pub(super) fn pixel(&self, mesh: u64, hash: u64, b: &Bindings, plan: &StagePlan) -> Option<(Code, Rows)> {
+        self.all.get(&mesh).filter(|m| m.hands)?;
+        self.pixels.as_ref()?.get(hash, b, plan)
     }
 
     /// The form of program `hash` whose usual one has these bindings and this plan: its code, and how its rows are filled.
@@ -301,7 +329,8 @@ pub(super) struct Room {
 
 impl Room {
     /// (A frame has some 1,800 runs of 1.9 KB in all recorders together, and the card is three frames behind at the most.)
-    const BYTES: u64 = 12 << 20;
+    /// With the pixel programs' rows a run takes 3.2 KB (12/29: 78 and 124 bytes a draw): 1,200 runs are 4 MB, but as many as before (`LARP_PC_RUNS_PIXELS=0`) 21.
+    const BYTES: u64 = 32 << 20;
 
     pub(super) fn new(device: &ID3D12Device) -> Result<Room, String> {
         let buffer = own_buffer(device, Self::BYTES)?;
@@ -330,6 +359,8 @@ pub(super) struct At {
     draws: usize,
     /// Whose run it is (an address of [`super::pipelines::Made`]).
     whose: usize,
+    /// What the pixel programs' values of its draws are, where that ends it ([`pixels`]).
+    of: u64,
 }
 
 /// Where the card finds a draw's number of groups.
@@ -353,21 +384,21 @@ impl At {
     }
 
     /// Whether one more draw of `whose` fits behind the last one, if nothing came between.
-    pub(super) fn fits(&self, whose: usize) -> bool {
-        self.whose == whose && self.draws < DRAWS
+    pub(super) fn fits(&self, whose: usize, of: u64) -> bool {
+        self.whose == whose && self.of == of && self.draws < DRAWS
     }
 
-    /// Another run of the stretch, with its head at `(place, to)`: where it goes in the room.
-    pub(super) fn run(&mut self, whose: usize, row: u32, (place, to): (u64, *mut u32)) -> u64 {
-        let at = self.room.as_mut().expect("made before the stretch").take((ROWS + u64::from(row) * DRAWS as u64).next_multiple_of(16));
+    /// Another run of the stretch, with its head at `(place, to)`: where it goes in the room. `row`: bytes of the mesh program's rows and of the pixel program's.
+    pub(super) fn run(&mut self, (whose, of): (usize, u64), row: (u32, u32), (place, to): (u64, *mut u32)) -> u64 {
+        let at = self.room.as_mut().expect("made before the stretch").take((ROWS + u64::from(row.0 + row.1) * DRAWS as u64).next_multiple_of(16));
         // SAFETY: room for them ([`HEAD`], [`LIST`]).
         unsafe {
-            to.copy_from_nonoverlapping([0, row, at as u32, 0].as_ptr(), 4);
+            to.copy_from_nonoverlapping([0, row.0, at as u32, row.1].as_ptr(), 4);
             (self.list as *mut u32).add(4 + self.runs).write(place as u32);
             self.runs += 1;
             (self.list as *mut u32).write(self.runs as u32);
         }
-        (self.head, self.draws, self.whose) = (to as usize, 0, whose);
+        (self.head, self.draws, self.whose, self.of) = (to as usize, 0, whose, of);
         at
     }
 
@@ -409,22 +440,17 @@ pub(super) type Twin = (Arc<super::pipelines::Made>, Rows);
 pub(super) mod tests {
     use super::*;
 
-    /// A file with forms: hash, code, layout, bytes of a row; and what pixel programs read of their tables.
-    pub(in crate::render) fn file(name: &str, forms: &[(u64, Vec<u8>, Vec<[u32; 3]>, u32)], reads: &[(u64, &[u32])]) -> File {
-        let (mut head, mut body) = (b"RUNS1\0\0\0".to_vec(), Vec::new());
-        head.extend([forms.len() as u32, 0].iter().flat_map(|w| w.to_le_bytes()));
-        let from = head.len() + 32 * forms.len();
-        for (hash, code, layout, row) in forms {
-            head.extend(hash.to_le_bytes());
-            head.extend(((from + body.len()) as u64).to_le_bytes());
-            head.extend([code.len() as u32, layout.len() as u32, *row, 0].iter().flat_map(|w| w.to_le_bytes()));
-            body.extend(code);
-            body.extend(layout.iter().flatten().flat_map(|w| w.to_le_bytes()));
-        }
-        head.extend(body);
+    type Forms = [(u64, Vec<u8>, Vec<[u32; 3]>, u32)];
+
+    /// A file with forms: hash, code, layout, bytes of a row; what pixel programs read of their tables; and forms of pixel programs, for which the mesh programs hand on
+    /// the draw's number.
+    pub(in crate::render) fn file(name: &str, forms: &Forms, reads: &[(u64, &[u32])], pixels: &Forms) -> File {
         let path = std::env::temp_dir().join("hustler_pc_render_test").join(format!("{name}-{}.runs", std::process::id()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, head).unwrap();
+        std::fs::write(&path, written(forms, !pixels.is_empty())).unwrap();
+        if !pixels.is_empty() {
+            std::fs::write(path.with_extension("pixels"), written(pixels, false)).unwrap();
+        }
         let mut all = b"READS1\0\0".to_vec();
         all.extend([reads.len() as u32, 0].iter().flat_map(|w| w.to_le_bytes()));
         for (hash, entries) in reads {
@@ -433,5 +459,20 @@ pub(super) mod tests {
         }
         std::fs::write(path.with_extension("reads"), all).unwrap();
         File::open(&path).unwrap()
+    }
+
+    fn written(forms: &Forms, hands: bool) -> Vec<u8> {
+        let (mut head, mut body) = (b"RUNS1\0\0\0".to_vec(), Vec::new());
+        head.extend([forms.len() as u32, 0].iter().flat_map(|w| w.to_le_bytes()));
+        let from = head.len() + 32 * forms.len();
+        for (hash, code, layout, row) in forms {
+            head.extend(hash.to_le_bytes());
+            head.extend(((from + body.len()) as u64).to_le_bytes());
+            head.extend([code.len() as u32, layout.len() as u32, *row, hands.into()].iter().flat_map(|w| w.to_le_bytes()));
+            body.extend(code);
+            body.extend(layout.iter().flatten().flat_map(|w| w.to_le_bytes()));
+        }
+        head.extend(body);
+        head
     }
 }

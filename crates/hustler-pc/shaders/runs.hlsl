@@ -2,8 +2,8 @@
 // dxc -T cs_6_6 -E main -O3 -Fo runs.dxil runs.hlsl
 //
 // What the recorder wrote, at places counted in bytes: a list (the number of runs at 0, the places of their heads from 16 on); a head (draws, bytes of a row, where
-// it goes; from 16 on for each draw where its row is, then 0 and which buffer has its number of groups and where, or that number and one more).
-// What a run becomes: 16 bytes for the call that draws, 64 with the sums, the rows.
+// it goes, bytes of what the pixel program has behind it; from 16 on for each draw where its row is, then 0 and which buffer has its number of groups and where, or that number and one more).
+// What a run becomes: 16 bytes for the call that draws, 64 with the sums, room for 16 rows, and for the 16 of the pixel program.
 #define ROOTS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=1, b0), SRV(t0), UAV(u0)"
 cbuffer W : register(b0) { uint list; };
 ByteAddressBuffer said : register(t0);
@@ -13,8 +13,8 @@ RWByteAddressBuffer to : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint run : SV_GroupID, uint i : SV_GroupIndex) {
     uint head = said.Load(list + 16 + 4 * run);
-    uint3 h = said.Load3(head);
-    uint draws = min(h.x, 16u), row = h.y >> 2, at = h.z;
+    uint4 h = said.Load4(head);
+    uint draws = min(h.x, 16u), row = h.y >> 2, at = h.z, pixel = h.w >> 2;
     if (i == 0) {
         uint sum = 0;
         for (uint d = 0; d < 16; ++d) {
@@ -38,5 +38,9 @@ void main(uint run : SV_GroupID, uint i : SV_GroupIndex) {
     for (uint k = i; k < draws * row; k += 64) {
         uint from = said.Load(head + 16 + 16 * (k / row));
         to.Store(at + 80 + 4 * k, said.Load(from + 4 * (k % row)));
+    }
+    for (uint p = i; p < draws * pixel; p += 64) {
+        uint from = said.Load(head + 16 + 16 * (p / pixel)) + 4 * row;
+        to.Store(at + 80 + 64 * row + 4 * p, said.Load(from + 4 * (p % pixel)));
     }
 }

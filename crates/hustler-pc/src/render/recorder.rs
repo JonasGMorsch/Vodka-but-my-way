@@ -2107,6 +2107,27 @@ impl Recorder {
         Some((made[2] as u32, (va - made[0]) as u32))
     }
 
+    /// Fills a row with what the usual plan has just worked out for it. `false`: something lies where we cannot say.
+    fn fill(&mut self, rows: &runs::Rows, row: &mut [u32]) -> bool {
+        let r = self.shared();
+        row[..rows.words as usize].copy_from_slice(&self.said[..rows.words as usize]);
+        for &(at, from) in &rows.from {
+            let at = at as usize;
+            match from {
+                runs::From::View { param, on } => row[at] = r.views.place_of(self.sets[ROW].values[param as usize]) + on,
+                runs::From::Address { param } => {
+                    let va = self.sets[ROW].values[param as usize];
+                    let Some((view, on)) = self.window(if va == 0 { r.nothing.va } else { va }) else {
+                        r.joined.counts.nowhere.fetch_add(1, Relaxed);
+                        return false;
+                    };
+                    (row[at], row[at + 1]) = (view, on);
+                }
+            }
+        }
+        true
+    }
+
     /// Draws a mesh with others in one call ([`runs`]): behind the last one if nothing came between, else as the first of a run. `false`: it has to go by itself,
     /// and nothing is changed but what is the same for it.
     ///
@@ -2137,21 +2158,29 @@ impl Recorder {
             self.into = ROW;
             self.stage(list, Pipe::Graphics, 0, &roots, &made.plan, &made.plan.stages[0], quad);
             self.into = 0;
-            let mut row = [0u32; runs::MOST];
-            row[..rows.words as usize].copy_from_slice(&self.said[..rows.words as usize]);
-            for &(at, from) in &rows.from {
-                let at = at as usize;
-                match from {
-                    runs::From::View { param, on } => row[at] = r.views.place_of(self.sets[ROW].values[param as usize]) + on,
-                    runs::From::Address { param } => {
-                        let va = self.sets[ROW].values[param as usize];
-                        let Some((view, on)) = self.window(if va == 0 { r.nothing.va } else { va }) else {
-                            r.joined.counts.nowhere.fetch_add(1, Relaxed);
-                            return false;
-                        };
-                        (row[at], row[at + 1]) = (view, on);
-                    }
+            let mut row = [0u32; 2 * runs::MOST];
+            if !self.fill(rows, &mut row) {
+                return false;
+            }
+            let mut pixel = (0, 0);
+            if let (Some(p), Some(stage)) = (&rows.pixel, made.plan.stages.get(1)) {
+                self.into = ROW;
+                self.seen = rows.seen.as_deref().map(std::ptr::from_ref);
+                self.stage(list, Pipe::Graphics, 0, &roots, &made.plan, stage, quad);
+                self.seen = None;
+                self.into = 0;
+                let own = &mut row[rows.row as usize / 4..];
+                if !self.fill(p, own) {
+                    return false;
                 }
+                let of = if runs::pixels() {
+                    0
+                } else {
+                    let mut of = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hash::hash(&own[..p.row as usize / 4], &mut of);
+                    std::hash::Hasher::finish(&of)
+                };
+                pixel = (p.row, of);
             }
             let groups = match work {
                 Work::Groups { count } => runs::Groups::Said(count),
@@ -2202,9 +2231,10 @@ impl Recorder {
                 self.end_run(6);
                 self.stretch_open.set(false);
             }
-            let (at, to) = self.room(u64::from(rows.row), 16);
-            to.copy_from_nonoverlapping(row.as_ptr(), rows.row as usize / 4);
-            let draw = sorted::Draw::new(Arc::as_ptr(twin), signature.as_raw() as usize, self.stencil, (rows.row, at), groups);
+            let bytes = rows.row + pixel.0;
+            let (at, to) = self.room(u64::from(bytes), 16);
+            to.copy_from_nonoverlapping(row.as_ptr(), bytes as usize / 4);
+            let draw = sorted::Draw::new(Arc::as_ptr(twin), signature.as_raw() as usize, self.stencil, (rows.row, at), pixel, groups);
             if let Some(rule) = rule {
                 if self.held.is_done(rule) {
                     self.let_go();
@@ -2302,7 +2332,7 @@ impl Recorder {
             let twin = &*d.twin;
             let whose = d.twin as usize;
             let (Some(state), Some(param)) = (twin.state(), twin.plan.stages[0].run) else { return };
-            if !self.stretch_open.get() || self.at_run.full() && !(self.run_open.get() && self.at_run.fits(whose)) {
+            if !self.stretch_open.get() || self.at_run.full() && !(self.run_open.get() && self.at_run.fits(whose, d.pixel.1)) {
                 let (at, to) = self.room(runs::LIST, 16);
                 self.at_run.begins(to);
                 let room = self.at_run.room.as_ref().map_or(0, |room| room.va);
@@ -2319,11 +2349,14 @@ impl Recorder {
                 self.end_run(8);
                 twin.set(list);
             }
-            if !(self.run_open.get() && self.at_run.fits(whose)) {
+            if !(self.run_open.get() && self.at_run.fits(whose, d.pixel.1)) {
                 let head = self.room(runs::HEAD, 16);
-                let at = self.at_run.run(whose, d.row, head);
+                let at = self.at_run.run((whose, d.pixel.1), (d.row, d.pixel.0), head);
                 let Some(room) = self.at_run.room.as_ref() else { return };
                 list.SetGraphicsRootShaderResourceView(param, room.va + at + runs::SUMS);
+                if let Some(param) = twin.plan.stages.get(1).and_then(|s| s.run) {
+                    list.SetGraphicsRootShaderResourceView(param, room.va + at + runs::ROWS + u64::from(d.row) * runs::DRAWS as u64);
+                }
                 list.ExecuteIndirect(&r.signatures[3], 1, &room.buffer, at, None, 0);
                 r.joined.counts.runs.fetch_add(1, Relaxed);
                 r.joined.counts.ends[usize::from(self.ended.replace(2))].fetch_add(1, Relaxed);

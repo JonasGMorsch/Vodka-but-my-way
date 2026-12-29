@@ -843,10 +843,23 @@ impl Shared {
         if let Pixel::None | Pixel::Of(_) = &recipe.programs.pixel {
             rows.seen = file.seen(if let Pixel::Of(p) = &recipe.programs.pixel { Some(p.hash) } else { None });
         }
-        let mine = Arc::new(Bindings::of_a_run(first.bindings.system, first.bindings.static_samplers.clone()));
+        let mine = Arc::new(Bindings::of_a_run(Stage::Mesh, first.bindings.system, first.bindings.static_samplers.clone(), Vec::new()));
+        // (The pixel program in the form for that, if both have one: then its values are no reason to end a run.)
+        let theirs = match &recipe.programs.pixel {
+            Pixel::Of(p) if form == first.hash => usual.stages.get(1).and_then(|plan| file.pixel(form, p.hash, &p.bindings, plan)).map(|(code, rows)| {
+                let b = &p.bindings;
+                (code, rows, Arc::new(Bindings::of_a_run(Stage::Pixel, b.system, b.static_samplers.clone(), b.samplers.clone())))
+            }),
+            _ => None,
+        };
         let mut stages = vec![(Stage::Mesh, &*mine)];
         let pixel = match &recipe.programs.pixel {
             Pixel::None => Pixel::None,
+            Pixel::Of(p) if let Some((code, row, bindings)) = &theirs => {
+                stages.push((p.stage, &**bindings));
+                rows.pixel = Some(Box::new(row.clone()));
+                Pixel::Of(Shader { stage: p.stage, hash: !p.hash, code: code.clone(), bindings: bindings.clone() })
+            }
             Pixel::Of(p) => {
                 stages.push((p.stage, &p.bindings));
                 let code = if let Some(Taken::Of(code)) = taken { code } else { p.code.clone() };
@@ -2513,7 +2526,7 @@ pub(crate) mod tests {
                             Err(why) => format!("no usual one: {why}"),
                             Ok((plan, recipe)) => match of.recipe_of_twin(&recipe, &plan) {
                                 None => "no form".into(),
-                                Some((_, twin, _)) => twin.make(&of.device, &pack, None).err().map_or("made".into(), |why| why.split_once(": ").map_or(why.clone(), |w| w.1.to_owned())),
+                                Some((_, twin, rows)) => twin.make(&of.device, &pack, None).err().map_or(if rows.pixel.is_some() { "made, the pixel program by rows too" } else { "made" }.into(), |why| why.split_once(": ").map_or(why.clone(), |w| w.1.to_owned())),
                             },
                         };
                         let why: String = why.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).take(160).collect();
