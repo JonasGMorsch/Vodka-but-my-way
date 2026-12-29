@@ -34,7 +34,7 @@ use super::clock;
 use super::crash;
 use super::created;
 use super::live::Live;
-use super::layouts::{self, Bound, Range, Tracker};
+use super::layouts::{self, Bound, Layout, Range, Tracker};
 use super::listing;
 use super::order::{self, Mark, Part};
 use super::sorted;
@@ -721,14 +721,18 @@ pub(crate) struct Recorder {
     /// What is recorded now is for the queue beside the engine's ([`Open::beside`]).
     other: bool,
     /// What the open list is of a frame ([`order`]); whether what is recorded now is lighting for the queue beside; whether it may stand between shadow
-    /// maps and lighting; whether the next list is for the particles' shadows, and the targets of those.
+    /// maps and lighting; whether it is of the pass for the shadows of what light goes through, and the targets of that (in the segment that finishes the
+    /// surfaces).
     part: Part,
     light: bool,
     harmless: bool,
-    particles: bool,
+    translucent: bool,
     pass: Option<[usize; 2]>,
-    /// The engine's list that finishes the surfaces, and its frame; and what the last rays were written into.
-    surfaces: (usize, u64),
+    /// Nothing is in the open list but shadow maps ([`Self::shadows_alone`]) and culling; and whether anything was drawn there.
+    alone: bool,
+    drew: bool,
+    /// The engine's segment is the one that finishes the surfaces (its lists may be several); and what the last rays were written into.
+    surfaces: bool,
     traced: u64,
     /// The engine's list `open` was begun for is closed, but its segment goes on: so does ours, which runs in front of the next one.
     loose: bool,
@@ -853,9 +857,11 @@ impl Recorder {
             part: Part::Other,
             light: false,
             harmless: false,
-            particles: false,
+            translucent: false,
             pass: None,
-            surfaces: (0, 0),
+            alone: false,
+            drew: false,
+            surfaces: false,
             traced: 0,
             loose: false,
             open: None,
@@ -995,7 +1001,7 @@ impl Recorder {
     pub(crate) unsafe fn begin(&mut self) -> bool {
         let r = self.shared();
         let list = self.block + block::LIST;
-        if self.open.as_ref().is_some_and(|o| o.beside != self.other || (self.part == Part::Light) != self.light) {
+        if self.open.as_ref().is_some_and(|o| o.beside != self.other || (self.part == Part::Light) != self.light || self.surfaces && (self.part == Part::Held) != self.translucent) {
             self.end();
         }
         let harmless = std::mem::take(&mut self.harmless);
@@ -1061,16 +1067,13 @@ impl Recorder {
             (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
             self.copies.clear();
         }
+        (self.alone, self.drew) = (!self.compute_queue && order::on(), false);
         self.part = match () {
             () if self.light => Part::Light,
-            () if std::mem::take(&mut self.particles) => Part::Held,
-            () if self.surfaces == (self.token, frame) => Part::Surfaces,
+            () if self.surfaces => if self.translucent { Part::Held } else { Part::Surfaces },
             () if harmless => Part::Between,
             () => Part::Other,
         };
-        if self.part != Part::Held {
-            self.pass = None;
-        }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went {
             self.copies.clear();
         }
@@ -1102,7 +1105,7 @@ impl Recorder {
         let r = self.shared();
         self.end_queries(&open.list);
         let read = self.tracker.leave();
-        open.part = self.part;
+        open.part = if self.part == Part::Other && self.alone && self.drew { Part::Shadows } else { self.part };
         r.views.settle();
         if self.worked {
             if let Some(clock) = clock::running() {
@@ -1242,6 +1245,7 @@ impl Recorder {
 
     /// The engine's segment ended: what it said of textures is said anew.
     pub(crate) fn segment(&mut self) {
+        (self.surfaces, self.translucent, self.pass) = (false, false, None);
         self.old = None;
         self.end();
         self.tracker.segment();
@@ -1389,8 +1393,8 @@ impl Recorder {
     pub(crate) unsafe fn draw(&mut self, work: Work) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if self.pass.is_some_and(|p| p != [ctx!(self, at::TARGETS), ctx!(self, at::DEPTH)]) && self.open.is_some() {
-                self.end();
+            if let Some(pass) = self.pass {
+                self.translucent = pass == [ctx!(self, at::TARGETS), ctx!(self, at::DEPTH)];
             }
             if !self.begin() {
                 return;
@@ -1419,6 +1423,9 @@ impl Recorder {
                 return;
             }
             let (made, quad) = made;
+            if self.alone {
+                self.shadows_alone();
+            }
             self.mark_draw();
             let Some(work) = self.fixed_state(&list, made, work) else {
                 r.counts.left_out.fetch_add(1, Relaxed);
@@ -1560,6 +1567,14 @@ impl Recorder {
         }
     }
 
+    /// What is bound now is a shadow map and no more: a depth without a stencil, of sides that are powers of two. (The screen's has a stencil.) A lamp's has no
+    /// culling of its own that tells it.
+    pub(super) fn shadows_alone(&mut self) {
+        let one = |b: &Bound| b.layout == Layout::Depth && b.tex.planes <= 1 && b.tex.title.width.is_power_of_two() && b.tex.title.height.is_power_of_two();
+        self.alone &= matches!(&self.bound[..], [b] if one(b));
+        self.drew = true;
+    }
+
     /// What the program of the dispatch to come says of its list ([`order`]), and its hash.
     ///
     /// # Safety
@@ -1605,7 +1620,10 @@ impl Recorder {
         // SAFETY: the caller's, all the way down.
         unsafe {
             if self.compute_queue || !order::on() {
-                return self.dispatched(groups, indirect);
+                self.alone = false;
+                self.dispatched(groups, indirect);
+                self.alone = false;
+                return;
             }
             let (mark, program) = self.marked();
             if mark == Mark::Traces {
@@ -1618,19 +1636,19 @@ impl Recorder {
                 Mark::Traces => self.traced != 0 && self.traced == order::TRACED.load(Relaxed),
                 _ => self.open.is_some() && self.part == Part::Light && order::goes_on(program),
             };
-            if self.open.is_some() && self.pass.is_some() {
-                self.end();
-            }
+            // (The pass for what light goes through culls between its clear and its draws.)
+            self.translucent &= mark == Mark::Culls;
             (self.light, self.other, self.harmless) = (light, light, matches!(mark, Mark::Decals | Mark::Surfaces));
             self.dispatched(groups, indirect);
             (self.light, self.other) = (false, false);
+            self.alone &= matches!(mark, Mark::Culls | Mark::Shadows);
             if self.open.is_none() {
                 return;
             }
             match mark {
                 Mark::Shadows if matches!(self.part, Part::Other | Part::Between) => self.part = Part::Shadows,
                 Mark::Puddles if self.part == Part::Other => self.part = Part::Held,
-                Mark::Surfaces if self.part == Part::Between => (self.part, self.surfaces) = (Part::Surfaces, (self.token, self.frame)),
+                Mark::Surfaces if self.part == Part::Between => (self.part, self.surfaces) = (Part::Surfaces, true),
                 _ => {}
             }
         }

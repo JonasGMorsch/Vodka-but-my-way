@@ -12,7 +12,6 @@ use super::super::decode::{compressed, family, pc_format, unit};
 use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
-use super::super::order::{self, Part};
 use super::super::resources::{self, What};
 use super::super::textures::{Rows, Shape, Tex};
 use super::*;
@@ -274,17 +273,12 @@ impl Recorder {
             if targets.is_empty() && !depth && !stencil {
                 return;
             }
-            // (The particles' shadows, two pictures and a depth cleared at once in the list that finishes the surfaces, are drawn in a list of their own: they
-            // stay behind the shadow maps, [`super::super::order`].)
-            if self.open.is_some() {
-                let particles = self.part == Part::Surfaces && depth && targets.len() == 2 && order::on();
-                if particles || self.pass.is_some() {
-                    self.end();
-                }
-                if particles {
-                    (self.particles, self.pass) = (true, Some([ctx!(self, at::TARGETS), of_depth]));
-                }
+            // (The shadows of what light goes through, two pictures and a depth cleared at once in the segment that finishes the surfaces, are drawn in a list of
+            // their own, from this clear on: they stay behind the shadow maps, [`super::super::order`].)
+            if self.surfaces && depth && targets.len() == 2 {
+                self.pass = Some([ctx!(self, at::TARGETS), of_depth]);
             }
+            self.translucent = self.pass.is_some_and(|p| p == [ctx!(self, at::TARGETS), of_depth]);
             if !self.begin() {
                 return;
             }
@@ -294,6 +288,9 @@ impl Recorder {
             if let Err(why) = self.bind_targets(&list) {
                 r.why(&format!("a clear: {why}"));
                 return;
+            }
+            if self.alone {
+                self.shadows_alone();
             }
             self.mark(clock::CLEARS, || "clears".into());
             self.tracker.emit(&list);
@@ -343,10 +340,12 @@ impl Recorder {
         unsafe {
             let of_processor = get::<i32>(from) == 1;
             // (No more than was looked at when the parts were seen to have nothing in common.)
+            self.translucent = false;
             self.harmless = of_processor && !is_texture(get(to + end::OBJECT)) && get::<u64>(from + end::FROM) <= 1 << 16;
             if !self.begin() {
                 return;
             }
+            self.alone = false;
             self.barriers();
             self.mark(clock::COPIES, || "copies".into());
             let r = self.shared();
@@ -466,6 +465,7 @@ impl Recorder {
         if written.is_empty() || !unsafe { self.begin() } {
             return;
         }
+        self.alone = false;
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
@@ -536,6 +536,7 @@ impl Recorder {
             if to == 0 || !self.begin() {
                 return;
             }
+            self.alone = false;
             self.barriers();
             self.mark(clock::COPIES, || "copies".into());
             let object = get::<usize>(item + 0x30);

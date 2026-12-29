@@ -19,8 +19,8 @@ pub(crate) enum Part {
     Other,
     /// Shadow maps, with the culling for them.
     Shadows,
-    /// What stays behind them where they are held back: the puddles' map, which is culled into the same memory, and the particles' shadows, which are
-    /// tested against the shadow maps.
+    /// What stays behind them where they are held back: the puddles' map, which is culled into the same memory, and the shadows of what light goes through
+    /// (glass, particles), which are tested against the shadow maps: all of that pass, from its clear on.
     Held,
     /// A few words of the processor's, and the counts of the decals.
     Between,
@@ -37,6 +37,8 @@ pub(crate) enum Mark {
     Decals,
     Shadows,
     Puddles,
+    /// The usual culling: of many lists.
+    Culls,
     /// The first of the list that finishes the surfaces.
     Surfaces,
     /// The first of the lighting.
@@ -107,6 +109,8 @@ impl Mark {
             0xebf6_22dc_aeae_13db | 0xe81f_d015_12ba_1002 => Mark::Decals,
             // CS_BatchCullMeshlets_ParaboloidShadows, CS_BatchCullPreSkinnedMeshlets_ParaboloidShadows
             0x764c_a63d_aec9_c616 | 0x87bf_9e3f_2bf2_f052 => Mark::Shadows,
+            // CS_BatchCullInitArgs, CS_BatchCullMeshlets, CS_BatchCullPreSkinnedMeshlets
+            0x9146_291b_38ea_9ce1 | 0x3b47_1c12_2be7_9b3e | 0x9f01_7d90_1137_7efa => Mark::Culls,
             // PuddleDetectCS
             0x7933_a53d_52c6_862f => Mark::Puddles,
             // CS_ClearScreenTilesArgs
