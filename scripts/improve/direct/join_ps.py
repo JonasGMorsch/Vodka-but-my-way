@@ -155,9 +155,13 @@ def signed(o):
     import dxasm
     try: return dxasm.sign(dxasm.assemble(o))
     except SystemExit as e:
-        q=re.search(r'Flags declared=(\d+), actual=(\d+)',str(e))      # (the validator says which flags the program needs)
-        if not q or o.count('i64 '+q[1])!=1: raise
-        return dxasm.sign(dxasm.assemble(o.replace('i64 '+q[1],'i64 '+q[2])))
+        # (The validator says which flags the program needs. What it is told to do beside that, as testing the depth early, is not in its numbers: only what differs is turned.)
+        q=re.search(r'Flags declared=(\d+), actual=(\d+)',str(e))
+        if not q: raise
+        ep=re.search(r'^!dx\.entryPoints = !\{(!\d+)\}',o,re.M)[1]; m=re.search(r'^%s = !\{.*, (!\d+)\}$'%ep,o,re.M)[1]
+        o,n=re.subn(r'^(%s = !\{.*?i32 0, i64 )(\d+)'%m,lambda x:x[1]+str(int(x[2])^int(q[1])^int(q[2])),o,flags=re.M)
+        if n!=1: raise
+        return dxasm.sign(dxasm.assemble(o))
 def one(a):
     stage,h,code,O=a; import ctypes,dxasm; ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x40)
     p='%s/%d-%s'%(O,stage,h); open(p,'wb').write(code); t=dxasm.text(p); os.remove(p); why=''
