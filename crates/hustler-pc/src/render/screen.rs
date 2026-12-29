@@ -101,6 +101,8 @@ pub(crate) struct Screen(Mutex<State>);
 
 struct State {
     device: ID3D12Device,
+    /// The engine's graphics queue; and the one the frame at hand is shown behind.
+    main: ID3D12CommandQueue,
     queue: ID3D12CommandQueue,
     textures: Arc<Textures>,
     shots: Box<dyn Shots>,
@@ -139,6 +141,7 @@ impl Screen {
     ) -> Result<Screen, String> {
         Ok(Screen(Mutex::new(State {
             device: device.clone(),
+            main: queue.clone(),
             queue,
             textures,
             shots,
@@ -165,13 +168,22 @@ impl Screen {
     /// # Safety
     /// So many of them are at `first`, as the engine describes them. What draws them was given to the queue.
     pub(crate) unsafe fn show(&self, count: u32, first: *const Plane) {
+        // SAFETY: the caller's.
+        unsafe { self.show_on(count, first, None) }
+    }
+
+    /// The same for a frame whose end is not on the engine's graphics queue but on this one, and what has the first wait for it.
+    ///
+    /// # Safety
+    /// As for [`Self::show`].
+    pub(crate) unsafe fn show_on(&self, count: u32, first: *const Plane, end: Option<(ID3D12CommandQueue, &dyn Fn())>) {
         let mut s = lock(&self.0);
         if s.lost || count == 0 || first.is_null() {
             return;
         }
         let began = Instant::now();
         // SAFETY: the caller's.
-        let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) });
+        let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) }, end);
         s.microseconds += began.elapsed().as_micros() as u64;
         slow::spent(On::Screen, began.elapsed());
         slow::span(began, "hands over the picture", String::new);
@@ -234,7 +246,8 @@ impl State {
         settle(&mut self.air, &self.queue, self.evenly.as_mut().and_then(|e| e.beside.as_mut()))
     }
 
-    fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
+    fn show(&mut self, planes: &[Plane], end: Option<(ID3D12CommandQueue, &dyn Fn())>) -> Result<(), String> {
+        self.queue = self.main.clone();
         // (`n` is the last picture's number: this one is the next.)
         if let Some(n) = in_step().and_then(|ahead| (self.air.n + 1).checked_sub(ahead)) {
             self.air.wait(n)?;
@@ -269,6 +282,12 @@ impl State {
             _ => None,
         };
         let evenly = maker == Some(between::Maker::Amd) || kind.is_some();
+        // (A window without generated pictures shows what the engine's own queue made.)
+        match end {
+            Some((queue, _)) if evenly => self.queue = queue,
+            Some((_, join)) => join(),
+            None => {}
+        }
         let window = match (&self.chain, &self.evenly) {
             (Some(chain), _) if !evenly => chain.window,
             (_, Some(e)) if evenly && e.kind == kind => e.window,

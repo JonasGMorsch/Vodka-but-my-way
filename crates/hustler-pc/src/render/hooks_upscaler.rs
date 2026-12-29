@@ -237,20 +237,56 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
         if !generates {
             between::rest(&*s.r.lists);
         }
-        with(ctx, false, "an upscaling", |r| {
-            // SAFETY: the engine's call: this thread has the context. The textures outlive the list, as all do that lists use.
-            unsafe {
-                r.aside(&all, |list| {
-                    answer = Some(upscaler.record(&wants, list, &resources, f32::from_bits(SHARPNESS.load(Relaxed))));
-                    if let (true, Some(ffx::DONE), [_, Some(depth), Some(motion), ..]) = (generates, answer, &resources) {
-                        let camera = between::Camera::now(fsr.base);
-                        if let Err(why) = between::note(&fsr.device, &*s.r.lists, list, [depth, motion], &wants, k.made_with, camera) {
-                            s.r.why(&format!("frame generation: {why}"));
+        // Beside the next frame's first draws: those write the depth and the motion again, so the library reads the copies that are made for generated pictures.
+        if generates && s.r.lists.upscales() {
+            let mut own = resources.clone();
+            with(ctx, false, "an upscaling beside", |r| {
+                let lent: Vec<_> = [0, ffx::WRITTEN].into_iter().filter_map(|i| resources[i].clone()).collect();
+                let [_, Some(depth), Some(motion), ..] = &resources else { return };
+                let (said, given) = (std::cell::Cell::new(None), std::cell::RefCell::new(&mut own));
+                // SAFETY: the engine's call: this thread has the context. The textures outlive the list, as all do that lists use; the copies are the ring's.
+                unsafe {
+                    r.aside_twice(
+                        &lent,
+                        |list| {
+                            let camera = between::Camera::now(fsr.base);
+                            match between::note(&fsr.device, &*s.r.lists, list, [depth, motion], &wants, k.made_with, camera) {
+                                Ok([depth, motion]) => {
+                                    let mut own = given.borrow_mut();
+                                    (own[1], own[2]) = (Some(depth), Some(motion));
+                                    said.set(Some(()));
+                                }
+                                Err(why) => s.r.why(&format!("frame generation: {why}")),
+                            }
+                        },
+                        |list| answer = Some(upscaler.record(&wants, list, &given.borrow(), f32::from_bits(SHARPNESS.load(Relaxed)))),
+                    );
+                }
+                // (The frame's last programs look at the depth, too: the picture's colours by how far everything is.)
+                if said.get().is_some()
+                    && answer.is_some()
+                    && let (Some(tex), Some(copy)) = (&textures[1], &own[1])
+                {
+                    r.sees_instead(tex.clone(), copy.clone());
+                }
+            });
+        }
+        if answer.is_none() {
+            with(ctx, false, "an upscaling", |r| {
+                // SAFETY: the engine's call: this thread has the context. The textures outlive the list, as all do that lists use.
+                unsafe {
+                    r.aside(&all, |list| {
+                        answer = Some(upscaler.record(&wants, list, &resources, f32::from_bits(SHARPNESS.load(Relaxed))));
+                        if let (true, Some(ffx::DONE), [_, Some(depth), Some(motion), ..]) = (generates, answer, &resources) {
+                            let camera = between::Camera::now(fsr.base);
+                            if let Err(why) = between::note(&fsr.device, &*s.r.lists, list, [depth, motion], &wants, k.made_with, camera) {
+                                s.r.why(&format!("frame generation: {why}"));
+                            }
                         }
-                    }
-                })
-            };
-        });
+                    })
+                };
+            });
+        }
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
             let of = |t: &Option<Arc<Tex>>| t.as_ref().map_or("-".into(), |t| format!("{}x{} f{}", t.title.width, t.title.height, t.format));

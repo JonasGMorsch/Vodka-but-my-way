@@ -1540,6 +1540,30 @@ impl Views {
         true
     }
 
+    /// If the record at `record` is of `tex` for programs to read: the same view in slot `slot`, of `copy` (another texture of the shape and format).
+    ///
+    /// # Safety
+    /// As [`Self::record`].
+    pub(crate) unsafe fn of_copy(&self, slot: impl FnOnce() -> u32, record: u64, tex: &Tex, copy: &ID3D12Resource) -> Option<u32> {
+        // SAFETY: the caller's.
+        let (object, words) = match unsafe { self.read(record) }? {
+            Says::Shader { resource, desc } if desc.is_none_or(|d| d[1] != decode::BUFFER) => (resource.object, desc),
+            Says::Placed { unordered: false, resource, desc } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                let address = self.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                (self.textures.target_at(address)?, desc[..10].try_into().ok())
+            }
+            _ => return None,
+        };
+        if self.textures.get(object)?.id != tex.id {
+            return None;
+        }
+        let (words, _) = tex.view(words.as_ref(), false)?;
+        let slot = slot();
+        self.turn(slot, None);
+        self.texture(slot, copy, Some(&words), false);
+        Some(slot)
+    }
+
     /// Whether the slot is one of the ring's.
     #[inline]
     fn of_ring(slot: u32) -> bool {

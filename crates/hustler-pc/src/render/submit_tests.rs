@@ -198,6 +198,74 @@ fn what_needs_nothing_of_the_graphics_queue_does_not_wait_for_it() {
     b.quiet();
 }
 
+/// A frame's upscaling on its own queue: the next frame's lists go on beside it until the first with rays, a second batch, a word that is written or the next
+/// upscaling; the frame's end comes behind it, and nobody is told that the frame is through before that is.
+#[test]
+fn the_next_frame_begins_beside_an_upscaling_and_waits_for_the_end_of_the_one_before() {
+    let Some(b) = Bench::new() else { return };
+    let of = |order: Order, upscales: bool, rays: bool| match order {
+        Order::Run(o) => Order::Run(Open { upscales, rays, ..o }),
+        _ => unreachable!(),
+    };
+    let value = |which: usize| unsafe { b.s.cards[which].done.GetCompletedValue() };
+    // SAFETY: a fence of the test's, which the queue for upscalings waits for in front of each.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let word = Box::leak(Box::new(0u64));
+    for how in 0..4u64 {
+        for turn in 1..=5u64 {
+            let round = how * 5 + turn;
+            let (first, second) = (Arc::new(Word::default()), Arc::new(Word::default()));
+            let n = round as u32;
+            b.put(&[n, 0, 0, 0, 0, 0, n + 100, 0]);
+            // SAFETY: as above.
+            unsafe { b.s.cards[SCALE].queue.Wait(&gate, round) }.unwrap();
+            // 0 -> 1, upscaled 1 -> 2, and the frame's end 2 -> 3 in two calls of the engine's.
+            b.s.go(0, vec![b.copy(false, 0, 1), of(b.copy(true, 1, 2), true, false), b.copy(false, 2, 3)]);
+            b.s.sent(0);
+            b.s.go(0, vec![b.copy(false, 3, 4)]);
+            b.s.signal(0, &first, 1);
+            let queue = b.s.shows_on(0).expect("the queue for ends");
+            assert!(queue == b.s.cards[END].queue);
+            b.s.shown();
+            assert!(b.s.shows_on(0).is_none(), "the next frame's");
+            // (The engine ends the frame's last batch behind its present.)
+            b.s.signal(0, &Arc::default(), 1);
+            // The next frame: 6 -> 7 beside it; then what waits, 4 -> 5.
+            b.s.go(0, vec![b.copy(false, 6, 7)]);
+            let behind = b.copy(false, 4, 5);
+            match how {
+                0 => b.s.go(0, vec![of(behind, false, true)]),
+                1 => {
+                    b.s.signal(0, &Arc::default(), 1);
+                    b.s.go(0, vec![behind]);
+                }
+                2 => b.s.go(0, vec![Order::Write { address: std::ptr::from_ref(word) as u64, value: round }, behind]),
+                _ => {
+                    b.s.join();
+                    b.s.go(0, vec![behind]);
+                }
+            }
+            b.s.signal(0, &second, 1);
+            // (Read by a queue of the test's own: the graphics queue waits.)
+            let apart = Gpu { device: b.gpu.device.clone(), queue: unsafe { b.gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap() };
+            let has = || -> Vec<u32> { apart.read_buffer(&b.places, 0, 32).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect() };
+            b.until("the next frame begins", || has()[7] == n + 100);
+            std::thread::sleep(Duration::from_millis(3));
+            b.s.land();
+            assert_eq!((has()[1..6].to_vec(), first.now(), second.now()), (vec![n, 0, 0, 0, 0], 0, 0), "way {how}: nothing behind the upscaling");
+            // SAFETY: as above.
+            unsafe { gate.Signal(round) }.unwrap();
+            b.until("both frames", || (first.now(), second.now()) == (1, 1));
+            assert_eq!(has(), [n, n, n, n, n, n, n + 100, n + 100], "way {how}");
+        }
+    }
+    assert_eq!(value(SCALE), 20);
+    b.until("all pairs back", || lock(&b.s.pairs).iter().all(|p| !p.begun));
+    // (The debug layer finds that queues share the buffer: they do, each its own numbers.)
+    let said: Vec<_> = b.gpu.complaints().into_iter().filter(|c| !c.contains("on another Command Queue")).collect();
+    assert_eq!(said, Vec::<String>::new());
+}
+
 /// It does wait for what the processor has not written yet, by the words the graphics queue waits for.
 #[test]
 fn what_needs_nothing_of_the_graphics_queue_waits_for_the_processor() {
@@ -378,7 +446,7 @@ fn lists_are_used_again_when_their_batch_is_through() {
     let c = &b.s.counts;
     assert_eq!([&c.wrong, &c.stale, &c.nowhere].map(|c| c.load(Relaxed)), [1, 1, 1]);
     assert_eq!(b.s.free.each_ref().map(|f| lock(f).len()), [3, 1]);
-    assert!(b.s.line().contains("12+0+0+0+0+0 run in 4+0+0+0+0+0 calls"), "{}", b.s.line());
+    assert!(b.s.line().contains("12+0+0+0+0+0+0+0 run in 4+0+0+0+0+0+0+0 calls"), "{}", b.s.line());
     b.quiet();
 }
 

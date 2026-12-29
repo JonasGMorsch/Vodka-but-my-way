@@ -462,6 +462,13 @@ pub(crate) fn fill_at_home(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Re
     put(list, Wait::Nothing, &[barrier(of, Layout::Filled, Layout::Home, None)]);
 }
 
+/// Textures at home are lent to a library, whole, in a list that is none of the engine's; or they come `back`.
+pub(crate) fn lent(list: &ID3D12GraphicsCommandList7, textures: &[ID3D12Resource], back: bool) {
+    let (from, to) = if back { (Layout::Lent, Layout::Home) } else { (Layout::Home, Layout::Lent) };
+    let all: Vec<_> = textures.iter().map(|t| barrier(windows::core::Interface::as_raw(t) as usize, from, to, None)).collect();
+    put(list, if back { Wait::Everything } else { Wait::Nothing }, &all);
+}
+
 /// Copies the parts of a texture whose twins take over, or give back.
 fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
     let [mips, slices] = c.of;

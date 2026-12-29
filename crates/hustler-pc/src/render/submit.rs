@@ -38,8 +38,14 @@ use crate::d3d::err;
 /// The engine's queues: the one for graphics, four for dispatches alone.
 pub(crate) const ENGINES: usize = 5;
 /// With the one beside them ([`Submission::aside`]), which the engine knows nothing of: a queue of its that waits holds up nothing of ours.
-const QUEUES: usize = ENGINES + 1;
+const QUEUES: usize = ENGINES + 3;
 const BESIDE: usize = ENGINES;
+/// With `LARP_PC_UPSCALE_BESIDE=1` a frame's upscaling runs on a queue for dispatches of its own, what is behind it in the frame (and the present) on a second
+/// queue that draws, and the engine's graphics queue goes on with the next frame meanwhile, as far as its first rays: the upscaling keeps the card's units
+/// busy and hardly anything else, the first draws of a frame everything but those. (Off the game 2 ms of draws beside it cost nothing, the way from queue to
+/// queue 0.5 ms: `what_an_upscaling_takes_beside_drawing`.)
+const SCALE: usize = ENGINES + 1;
+const END: usize = ENGINES + 2;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
 
@@ -176,6 +182,13 @@ struct Going {
     words: Vec<(u64, u64)>,
     /// How many batches ended since the last list beside it was given, none of them with rays.
     ended: u32,
+    /// What comes is the end of a frame whose upscaling runs on its own queue: it goes to [`END`].
+    ending: bool,
+    /// Of the graphics queue: the last signal there, and the last it waited for; and that of the last upscaling.
+    end: [u64; 2],
+    scaled: u64,
+    /// The frame is shown: how many batches of the next ended since.
+    next: Option<u32>,
 }
 
 /// So many batches may end while structures are still built beside them, at the most. (A frame has nine; there are rays in the third or fourth. In a frame without any,
@@ -190,8 +203,8 @@ struct Landing {
     notes: Vec<(u64, u32)>,
     word: Arc<Word>,
     value: u64,
-    /// What ran beside it has to be through as well: how far that queue is then (0: nothing did).
-    beside: u64,
+    /// What ran beside it has to be through as well: how far those queues are then (0: nothing did).
+    others: [(usize, u64); 3],
 }
 
 /// One of the card's queues.
@@ -261,7 +274,11 @@ impl Submission {
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
         Ok(Submission {
-            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, compute()?],
+            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, compute()?, compute()?, {
+                let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+                // SAFETY: a plain creation.
+                card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for frames' ends"))?, 0)?
+            }],
             // SAFETY: a plain creation.
             given: (unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for lists beside"))?, AtomicU64::new(0)),
             nobody: Arc::default(),
@@ -287,10 +304,15 @@ impl Submission {
         let mut g = lock(&card.going);
         for order in orders {
             match order {
+                Order::Run(open) if open.upscales && which == 0 => self.upscale(&mut g, open),
+                Order::Run(open) if g.ending && !open.rays && !open.beside => self.at_the_end(&mut g, open),
                 Order::Run(open) if open.beside && card.kind == 0 => self.aside(which, &mut g, open),
                 Order::Run(open) => {
                     if open.rays {
+                        self.joined(&mut g, 0);
                         self.caught_up(which, &mut g);
+                    } else if g.next.is_some_and(|n| n != 0) {
+                        self.joined(&mut g, 1);
                     }
                     let kind = {
                         let pair = &mut lock(&self.pairs)[open.number];
@@ -316,12 +338,18 @@ impl Submission {
                         clock.waits(address, value);
                     }
                     self.signals.wait(&card.queue, address, value);
+                    if g.ending {
+                        self.send_the_end(&mut g);
+                        self.signals.wait(&self.cards[END].queue, address, value);
+                    }
                     match g.words.iter_mut().find(|w| w.0 == address) {
                         Some(w) => w.1 = value,
                         None => g.words.push((address, value)),
                     }
                 }
                 Order::Write { address, value } => {
+                    // (Its value only rises: one queue writes it.)
+                    self.joined(&mut g, 2);
                     self.flush(which, &mut g);
                     // (A queue of the engine's that waits for this may send rays.)
                     if (1..ENGINES).any(|q| self.counts.ran[q].load(Relaxed) != 0) {
@@ -337,6 +365,106 @@ impl Submission {
             }
         }
         self.let_go(&mut g);
+    }
+
+    /// A frame's upscaling: behind all the graphics queue was given so far, on its own queue. What comes is the frame's end.
+    fn upscale(&self, g: &mut Going, open: Open) {
+        self.joined(g, 3);
+        self.flush(0, g);
+        let kind = {
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = true;
+            pair.kind
+        };
+        let card = &self.cards[SCALE];
+        let list = match open.list.cast::<ID3D12CommandList>() {
+            Ok(list) if kind == card.kind => list,
+            _ => return self.lost(open, &self.counts.wrong),
+        };
+        labels::went("run", SCALE, open.name, 0);
+        let n = self.given.1.fetch_add(1, Relaxed) + 1;
+        let mut other = lock(&card.going);
+        // SAFETY: fences that live as long as `self`. (If one of these fails the device is gone, and the next call says it.)
+        unsafe {
+            let _ = self.cards[0].queue.Signal(&self.given.0, n);
+            let _ = card.queue.Wait(&self.given.0, n);
+        }
+        other.group.push(Some(list));
+        other.ran.push((open.number, open.marks));
+        self.counts.ran[SCALE].fetch_add(1, Relaxed);
+        g.scaled = self.behind(SCALE, &mut other, &self.nobody, 0);
+        // SAFETY: as above.
+        let _ = unsafe { self.cards[END].queue.Wait(&card.done, g.scaled) };
+        (g.ending, g.next) = (true, None);
+        OVERLAPS[0].fetch_add(1, Relaxed);
+    }
+
+    /// A list behind the upscaling.
+    fn at_the_end(&self, g: &mut Going, open: Open) {
+        self.flush(0, g);
+        let kind = {
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = true;
+            pair.kind
+        };
+        match open.list.cast::<ID3D12CommandList>() {
+            Ok(list) if kind == self.cards[END].kind => {
+                super::between::sent(&open.list);
+                super::listing::ran(open.name, END);
+                labels::went("run", END, open.name, 0);
+                let mut other = lock(&self.cards[END].going);
+                other.group.push(Some(list));
+                other.ran.push((open.number, open.marks));
+                self.counts.ran[END].fetch_add(1, Relaxed);
+            }
+            _ => self.lost(open, &self.counts.wrong),
+        }
+    }
+
+    /// What the queue for frames' ends was given goes out, with a signal behind it.
+    fn send_the_end(&self, g: &mut Going) {
+        g.end[0] = self.behind(END, &mut lock(&self.cards[END].going), &self.nobody, 0);
+    }
+
+    /// The graphics queue goes on when the frame's end is done; all that comes is its again. `why`: for the log.
+    fn joined(&self, g: &mut Going, why: usize) {
+        if g.ending {
+            self.send_the_end(g);
+            g.ending = false;
+        }
+        g.next = None;
+        let [last, seen] = g.end;
+        if last > seen {
+            self.flush(0, g);
+            g.end[1] = last;
+            OVERLAPS[1 + why].fetch_add(1, Relaxed);
+            // SAFETY: as in `aside`.
+            let _ = unsafe { self.cards[0].queue.Wait(&self.cards[END].done, last) };
+        }
+    }
+
+    /// The engine shows a frame: the queue its picture is made on, if that is not the graphics queue. [`Self::shown`] has to follow.
+    pub(crate) fn shows_on(&self, which: usize) -> Option<ID3D12CommandQueue> {
+        let mut g = lock(&self.cards[0].going);
+        (which == 0 && g.ending).then(|| {
+            self.send_the_end(&mut g);
+            self.cards[END].queue.clone()
+        })
+    }
+
+    /// The present needs the graphics queue after all: it waits for the frame's end.
+    pub(crate) fn join(&self) {
+        self.joined(&mut lock(&self.cards[0].going), 4);
+    }
+
+    /// The present is with the queues: what comes is the next frame.
+    pub(crate) fn shown(&self) {
+        let mut g = lock(&self.cards[0].going);
+        if g.ending {
+            // (With what the present had it do.)
+            self.send_the_end(&mut g);
+            (g.ending, g.next) = (false, Some(0));
+        }
     }
 
     /// The list runs on the queue beside the engine's, as soon as queue `which` is through with all it was given so far. (An [`Open::early`] one: as soon as
@@ -408,7 +536,11 @@ impl Submission {
 
     /// That was all of a call of the engine's: it goes out.
     pub(crate) fn sent(&self, which: usize) {
-        self.flush(which, &mut lock(&self.cards[which].going));
+        let mut g = lock(&self.cards[which].going);
+        self.flush(which, &mut g);
+        if g.ending {
+            self.send_the_end(&mut g);
+        }
     }
 
     fn flush(&self, which: usize, g: &mut Going) {
@@ -454,6 +586,13 @@ impl Submission {
         // itself goes on. It stood still here until 12/27/2026, 1.3 ms of every frame, with shadow maps and more to draw before the first ray.)
         self.let_go(&mut g);
         g.ended += 1;
+        if g.ending {
+            self.send_the_end(&mut g);
+        }
+        // (The frame that was shown says that it ends behind its present: with nothing of the next in it.)
+        if !g.ran.is_empty() {
+            g.next = g.next.map(|n| n + 1);
+        }
         if AHEAD.get() == Some(0) || g.ended > BATCHES {
             self.caught_up(which, &mut g);
         }
@@ -471,7 +610,7 @@ impl Submission {
             clock.batch_ends(word.address(), value, which);
         }
         let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value, beside: g.beside[0] });
+        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value, others: [(BESIDE, g.beside[0]), (SCALE, g.scaled), (END, g.end[0])] });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
@@ -498,7 +637,7 @@ impl Submission {
             loop {
                 let l = {
                     let mut landing = lock(&card.landing);
-                    if landing.front().is_none_or(|l| l.n > done || l.beside > through[BESIDE]) {
+                    if landing.front().is_none_or(|l| l.n > done || l.others.iter().any(|&(queue, n)| n > through[queue])) {
                         break;
                     }
                     landing.pop_front().expect("just seen")
@@ -636,7 +775,7 @@ impl Submission {
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
         format!(
-            "lists: {} run in {} calls, on the graphics queue, the four compute queues and the one beside them; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
+            "lists: {} run in {} calls, on the graphics queue, the four compute queues, the one beside them, that for upscalings and that for the ends of frames; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind; {}; the engine's threads waited for a queue {} times \
@@ -656,7 +795,7 @@ impl Submission {
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
-            if *slow::SPANS {
+            if n(&OVERLAPS[0]) != 0 { format!("; upscalings beside the next frame, and what ended that: {}, views of the depth's copy {}", all(&OVERLAPS), n(&super::recorder::COPIES_READ)) } else { String::new() } + &if *slow::SPANS {
                 let dry = |q: &[AtomicU64; 2]| format!("{} ms in {} times", n(&q[0]) / 1000, n(&q[1]));
                 format!("; the queues had nothing to do: {}", IDLE.iter().map(dry).collect::<Vec<_>>().join(" + "))
             } else {
@@ -666,6 +805,10 @@ impl Submission {
     }
 }
 
+/// Frames whose upscaling ran on its own queue; and what the graphics queue waited for their ends for: rays, a second batch, a word it writes, the next
+/// upscaling, a present of its own.
+static OVERLAPS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// `LARP_PC_RAYS_BESIDE=0`: structures for rays are built on the graphics queue, as they were.
 static RAYS_BESIDE: Live = Live::new("LARP_PC_RAYS_BESIDE");
 /// `LARP_PC_RAYS_AHEAD=0`: the graphics queue waits for them at the end of the batch already, not only in front of its first rays.
@@ -674,6 +817,11 @@ static AHEAD: Live = Live::new("LARP_PC_RAYS_AHEAD");
 impl Lists for Submission {
     fn beside(&self) -> bool {
         RAYS_BESIDE.get() != Some(0)
+    }
+
+    fn upscales(&self) -> bool {
+        static SET: Live = Live::new("LARP_PC_UPSCALE_BESIDE");
+        SET.get() == Some(1)
     }
 
     fn through(&self, when: Instant) -> bool {
@@ -699,7 +847,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false, upscales: false });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -710,7 +858,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false, upscales: false })
     }
 
     fn send(&self, open: Open, token: usize) {

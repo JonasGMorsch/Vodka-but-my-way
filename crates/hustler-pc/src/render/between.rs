@@ -176,7 +176,7 @@ pub(super) unsafe fn note(
     of: &Dispatch,
     (flags, largest): (u32, [u32; 2]),
     camera: Option<Camera>,
-) -> Result<(), String> {
+) -> Result<[ID3D12Resource; 2], String> {
     let mut notes = lock(&NOTES);
     notes.gone.retain(|(when, _)| !lists.through(*when));
     let copies = notes.copies(device, depth, motion)?;
@@ -196,6 +196,7 @@ pub(super) unsafe fn note(
             of.render, of.jitter, of.motion_scale, of.frame_ms, of.near_far, of.angle, eye.is_some()
         );
     });
+    let ours = [copies.depth.clone(), copies.motion.clone()];
     let inputs = Inputs {
         copies,
         flags,
@@ -215,7 +216,7 @@ pub(super) unsafe fn note(
     }
     notes.recorded.push((list.as_raw() as usize, inputs));
     UNSENT_YET.store(true, Relaxed);
-    Ok(())
+    Ok(ours)
 }
 
 /// Nothing is generated: the copies of before go once the card is through with them.

@@ -61,6 +61,17 @@ const NOTHING: u64 = 1 << 20;
 const NONE: u32 = u32::MAX;
 /// Bytes that are written down of what a program that is looked at reads.
 const LOOKED: u64 = 4096;
+/// Views of a texture that show its copy ([`Recorder::sees_instead`]), since the start.
+pub(super) static COPIES_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`Recorder::sees_instead`].
+struct Old {
+    tex: Arc<Tex>,
+    copy: ID3D12Resource,
+    /// By the words of a view's record: the slot with the copy's; none: it is of something else.
+    slots: Map<[u64; 4], Option<u32>>,
+}
+
 /// Entries of a table whose layout does not say how many it has.
 const UNSAID: u32 = 64;
 
@@ -81,6 +92,8 @@ pub(crate) struct Open {
     pub(crate) early: bool,
     /// Something in it wants what was built there: it waits for that.
     pub(crate) rays: bool,
+    /// It is a frame's upscaling, for a queue of its own ([`Lists::upscales`]).
+    pub(crate) upscales: bool,
 }
 
 /// Whether something may be done to a texture before or behind a barrier of the engine's that none of our own changes of layout waits for. What is
@@ -166,6 +179,10 @@ pub(crate) trait Lists: Send + Sync {
     fn open(&self, compute: bool) -> Result<Open, String>;
     /// Whether lists of a graphics context's that only build structures go to a queue of their own ([`Open::beside`]). `open(true)` makes one.
     fn beside(&self) -> bool {
+        false
+    }
+    /// Whether a frame's upscaling may go to a queue of its own, beside the next frame's first draws.
+    fn upscales(&self) -> bool {
         false
     }
     /// The list is closed and runs in front of the engine's list `token`.
@@ -766,6 +783,8 @@ pub(crate) struct Recorder {
     frame: u64,
     /// Constants copied for this list, by the title's address and size: their places in the tables' buffer.
     beside: Map<(u64, u32), (u64, u64)>,
+    /// A texture that another is read in place of ([`Self::sees_instead`]).
+    old: Option<Old>,
     /// Queries that have begun in this list.
     asking: Vec<Asking>,
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
@@ -857,6 +876,7 @@ impl Recorder {
             went: 0,
             frame: 0,
             beside: Map::default(),
+            old: None,
             asking: Vec::new(),
             piece: (0, PIECE),
             ring: (0, BLOCK),
@@ -1108,8 +1128,86 @@ impl Recorder {
         true
     }
 
+    /// The same in two lists: `f` in one of the engine's queue, and `g` in one for a queue of its own behind it, with `textures` lent to it. What is recorded
+    /// after that runs behind both. `false`: there is no such list to be had, and only `f` is recorded.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(crate) unsafe fn aside_twice(&mut self, textures: &[ID3D12Resource], f: impl FnOnce(&ID3D12GraphicsCommandList7), g: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        self.end();
+        // SAFETY: the caller's.
+        if !unsafe { self.begin() } {
+            return false;
+        }
+        self.mark(clock::ASIDE, || "lists of our own".into());
+        let list = self.list();
+        self.tracker.emit(&list);
+        f(&list);
+        self.tracker.memory();
+        self.worked = true;
+        self.end();
+        let r = self.shared();
+        let mut open = match r.lists.open(true) {
+            Ok(open) => open,
+            Err(why) => {
+                r.why(&why);
+                return false;
+            }
+        };
+        open.upscales = true;
+        if let Some(clock) = clock::running() {
+            clock.mark(&mut open, clock::ASIDE, || "lists of our own".into());
+        }
+        super::layouts::lent(&open.list, textures, false);
+        g(&open.list);
+        super::layouts::lent(&open.list, textures, true);
+        if let Some(clock) = clock::running() {
+            clock.close(&mut open);
+        }
+        // SAFETY: a list of ours, recorded on this thread.
+        if let Err(e) = unsafe { open.list.Close() } {
+            r.why(&format!("an upscaling's list that does not close: {e}"));
+            r.lists.waste(open);
+            return false;
+        }
+        self.tally.lists += 1;
+        crash::sent(&mut open);
+        r.lists.send(open, self.token);
+        true
+    }
+
+    /// What is recorded in this segment from here on reads `copy` where the engine has it read `tex`: the next frame draws into that one meanwhile.
+    pub(crate) fn sees_instead(&mut self, tex: Arc<Tex>, copy: ID3D12Resource) {
+        self.old = Some(Old { tex, copy, slots: Map::default() });
+    }
+
+    /// The slot of an entry whose texture has such a copy.
+    unsafe fn slot_of_old(&mut self, n: usize, i: usize, entry: u32) -> Option<u32> {
+        // SAFETY: the caller's: a record of the engine's.
+        unsafe {
+            let record = self.cell(n, i, entry).record;
+            let mut old = self.old.take()?;
+            let slot = (record != 0).then(|| {
+                let words = get::<[u64; 4]>(record as usize);
+                if let Some(&known) = old.slots.get(&words) {
+                    return known;
+                }
+                let r = self.shared();
+                let slot = r.views.of_copy(|| self.ring_slots(1), record, &old.tex, &old.copy);
+                if slot.is_some() {
+                    COPIES_READ.fetch_add(1, Relaxed);
+                }
+                old.slots.insert(words, slot);
+                slot
+            });
+            self.old = Some(old);
+            slot.flatten()
+        }
+    }
+
     /// The engine's segment ended: what it said of textures is said anew.
     pub(crate) fn segment(&mut self) {
+        self.old = None;
         self.end();
         self.tracker.segment();
         // (Between two segments a recorder keeps no texture alive.)
@@ -2690,6 +2788,10 @@ impl Recorder {
 
     /// The slot with the view of an entry, made now if it is a draw's own.
     unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+        // SAFETY: the caller's.
+        if self.old.is_some() && let Some(slot) = unsafe { self.slot_of_old(n, i, entry) } {
+            return slot;
+        }
         let mut decoded = None;
         // SAFETY: the caller's.
         let c = unsafe { self.cell_for_slot(n, i, entry, |v| decoded = Some(v)) };
@@ -2703,7 +2805,7 @@ impl Recorder {
     unsafe fn slot_after_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell, decoded: Option<DrawBuffer>) -> u32 {
         // SAFETY: the caller just looked up this entry and its optional view.
         unsafe {
-            if self.tables[n][i].run != NONE { self.slot_of(n, i, entry) } else { self.slot_of_cell(n, i, entry, c, decoded) }
+            if self.tables[n][i].run != NONE || self.old.is_some() { self.slot_of(n, i, entry) } else { self.slot_of_cell(n, i, entry, c, decoded) }
         }
     }
 
