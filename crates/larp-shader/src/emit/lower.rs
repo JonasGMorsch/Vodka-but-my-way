@@ -8389,9 +8389,10 @@ impl<'a> Lower<'a> {
         // beyond the thread count are already culled by emit_indices.
         // Preserve the original limits for exact-count plans and reporting.
         static BOUNDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // (`LARP_MESH_ONCE` wants the same: a cull at another lane's index keeps the outputs from being written once.)
         let tight = self.mesh_mode == MeshExact::Off && threads != 0
             && self.s.threads == Some([threads, 1, 1])
-            && *BOUNDS.get_or_init(|| env_switch_on("LARP_MESH_THREAD_BOUNDS"));
+            && (super::mesh_once() || *BOUNDS.get_or_init(|| env_switch_on("LARP_MESH_THREAD_BOUNDS")));
         if tight || !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);

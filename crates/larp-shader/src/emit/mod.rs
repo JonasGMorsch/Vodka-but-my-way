@@ -296,6 +296,22 @@ pub fn shader_opt() -> u32 {
     if EXACT_PRODUCTS.get() { mask & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL) } else { mask }
 }
 
+/// `LARP_MESH_ONCE=1`: mesh programs write each output in one place (`bitcode/mesh_once.rs`). Off: not measured in the game yet.
+pub(crate) fn mesh_once() -> bool {
+    #[cfg(test)]
+    if TEST_MESH_ONCE.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_ONCE").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`mesh_once`] for the tests of this thread.
+    pub(crate) static TEST_MESH_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 thread_local! {
     static EXACT_PRODUCTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

@@ -1028,6 +1028,13 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // (Ahead of the clean-up, which then sees the ways the writes leave empty.)
+        if self.mesh.is_some()
+            && super::mesh_once()
+            && let Some([threads, ..]) = self.threads
+        {
+            self.m.write_mesh_outputs_once(threads);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

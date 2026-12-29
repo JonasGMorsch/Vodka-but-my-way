@@ -968,7 +968,9 @@ impl Shared {
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
         made.finish(result);
         if there && recipe.programs.first.stage == Stage::Compute {
-            made.forms.make(recipe.programs.first.hash, |code| recipe.make_of(&self.device, code, None, None));
+            let device = self.device.clone();
+            let make = move |made: &Made, code: &[u8]| made.recipe.as_ref().ok_or("no recipe")?.make_of(&device, code, None, None);
+            super::forms::make(made, recipe.programs.first.hash, |made| &made.forms, make);
         }
         if there {
             lock(&self.there).push(made.clone());
