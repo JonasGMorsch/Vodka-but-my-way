@@ -846,7 +846,8 @@ impl Shared {
         let mine = Arc::new(Bindings::of_a_run(Stage::Mesh, first.bindings.system, first.bindings.static_samplers.clone(), Vec::new()));
         // (The pixel program in the form for that, if both have one: then its values are no reason to end a run.)
         let theirs = match &recipe.programs.pixel {
-            Pixel::Of(p) if form == first.hash => usual.stages.get(1).and_then(|plan| file.pixel(form, p.hash, &p.bindings, plan)).map(|(code, rows)| {
+            // (Not where only the depth is drawn: those programs are a few instructions, and the loop costs more than the calls. 12/29: +0.27 ms of 1.3.)
+            Pixel::Of(p) if form == first.hash && recipe.graphics.as_ref().is_some_and(|g| g.targets.NumRenderTargets > 0) => usual.stages.get(1).and_then(|plan| file.pixel(form, p.hash, &p.bindings, plan)).map(|(code, rows)| {
                 let b = &p.bindings;
                 (code, rows, Arc::new(Bindings::of_a_run(Stage::Pixel, b.system, b.static_samplers.clone(), b.samplers.clone())))
             }),
