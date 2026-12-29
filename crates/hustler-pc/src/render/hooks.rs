@@ -1122,7 +1122,7 @@ impl State {
     fn say(&self) {
         let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
         let r = &self.r;
-        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), super::census::line(), r.rays.line(), super::parts::line(), r.joined.line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()].into_iter().filter(|l| !l.is_empty()) {
+        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), super::census::line(), r.rays.line(), super::parts::line(), r.joined.line(), r.past.line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()].into_iter().filter(|l| !l.is_empty()) {
             tracing::info!("PC renderer: {line}");
         }
         // SAFETY: the engine's image.

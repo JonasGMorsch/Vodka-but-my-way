@@ -17,6 +17,7 @@
 //! * [`own`]: the programs of the pack one maker's cards are lost to, made anew ([`translated`]) out of the game's.
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
+mod asleep;
 mod ahead;
 pub(crate) mod between;
 mod xess;
@@ -120,6 +121,8 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 #[cfg(test)]
 mod draws_cost;
+#[cfg(test)]
+mod dispatch_cost;
 #[cfg(test)]
 mod queues_side;
 #[cfg(test)]

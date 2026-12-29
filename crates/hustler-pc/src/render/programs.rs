@@ -93,6 +93,11 @@ impl Program {
         self.of.compute.is_some_and(|p| WEIGH.contains(&p))
     }
 
+    /// The hash of its compute program.
+    pub(super) fn compute(&self) -> Option<u64> {
+        self.of.compute
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;

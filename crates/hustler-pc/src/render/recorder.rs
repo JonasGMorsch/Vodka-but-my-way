@@ -28,6 +28,7 @@ use windows::core::Interface;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, TableLayout, at, block};
 use super::fast::Map;
+use super::asleep;
 use super::kept::Kept;
 use super::clock;
 use super::crash;
@@ -197,6 +198,8 @@ pub(crate) struct Renderer {
     parts: Parts,
     /// Neighbouring mesh draws in one call.
     pub(crate) joined: Runs,
+    /// Which programs of reflections had nothing to do for long.
+    pub(super) past: asleep::Past,
     windows: runs::Windows,
     nothing: Mapped,
     pub(crate) kept: Kept,
@@ -330,6 +333,7 @@ impl Renderer {
             ],
             parts: Parts::new(device)?,
             joined: Runs::new(device)?,
+            past: asleep::Past::new(device)?,
             windows: runs::Windows::default(),
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
@@ -730,6 +734,8 @@ pub(crate) struct Recorder {
     stretch_open: Flag<bool>,
     /// Joined draws the list is not told of yet.
     held: sorted::Held,
+    /// The programs of a reflection that are recorded now.
+    asleep: asleep::Stretch,
     /// The buffers whose raw views it knows ([`runs::Windows`]).
     windows: Vec<[u64; 3]>,
     /// What was made of a view for one draw, by the 32 bytes of its record: right as long as the list is recorded.
@@ -832,6 +838,7 @@ impl Recorder {
             told: [None; 4],
             stretch_open: Flag::new(false),
             held: sorted::Held::default(),
+            asleep: asleep::Stretch::default(),
             windows: Vec::new(),
             known: Map::default(),
             tables: Default::default(),
@@ -1036,6 +1043,7 @@ impl Recorder {
     pub(crate) fn end(&mut self) {
         self.loose = false;
         self.let_go();
+        self.asleep_over();
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
@@ -1160,11 +1168,12 @@ impl Recorder {
     ///
     /// # Safety
     /// See [`Self::begin`].
-    pub(crate) unsafe fn barriers(&mut self) {
+    pub(crate) unsafe fn barriers(&mut self) -> bool {
         // (What was written down came before any barrier that waits now.)
         let mut said = self.inbox.take();
         // SAFETY: the caller's.
         said.extend(unsafe { waiting(self.block) });
+        let any = !said.is_empty();
         for s in said {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
@@ -1181,6 +1190,7 @@ impl Recorder {
                 Said::Everything => if self.exact() { self.tracker.memory() } else { self.tracker.programs() },
             }
         }
+        any
     }
 
     /// Whether the engine's waits are given on as it says them ([`super::waits`]). (Not on a compute queue, which knows no word for what is drawn.)
@@ -1434,7 +1444,7 @@ impl Recorder {
             }
             self.note_tables(1, bits);
             self.put(at::WORKED, 1u8);
-            self.barriers();
+            let waits = self.barriers();
             // What was drawn into is over, and may be read by this: the engine does not always say so. It paints the pages of its ground into three
             // pictures and packs them with a program right behind, with no barrier of its own for them. A console's card reads what is there; an RX
             // 6800 found pictures half written, and coloured blocks stood on the floor of the sea (12/27/2026). `LARP_PC_TARGETS_BACK=0`: as it was.
@@ -1454,6 +1464,9 @@ impl Recorder {
             };
             if !skipped().is_empty() && self.program.as_ref().is_some_and(|(_, p)| skips(skipped(), &p.names())) {
                 r.why("a dispatch LARP_PC_RENDER_SKIP names");
+                return;
+            }
+            if pipe == Pipe::Compute && asleep::on() && self.sleeps(indirect, waits) {
                 return;
             }
             let list = self.list();
@@ -1520,6 +1533,39 @@ impl Recorder {
             self.worked = true;
             self.tally.dispatches += 1;
         }
+    }
+
+    /// Whether the dispatch at hand is left out, for its program has had nothing to do for long ([`asleep`]).
+    /// `waits`: the engine had something waited for just in front of it.
+    fn sleeps(&mut self, indirect: Option<u64>, waits: bool) -> bool {
+        let program = self.program.as_ref().and_then(|(_, p)| p.compute()).unwrap_or(0);
+        let r = self.shared();
+        if self.asleep.is_open() {
+            let place = indirect.filter(|_| !waits || !self.asleep.began()).and_then(|a| r.space.place(r.space.title_address(a))).map(|(buffer, at)| (buffer.as_raw() as usize, at));
+            if let Some(left_out) = self.asleep.takes(program, place) {
+                return left_out;
+            }
+            self.asleep_over();
+        }
+        self.asleep.passes(program, &r.past, r.ends.all());
+        false
+    }
+
+    /// The programs of a reflection are all recorded: their numbers are written down.
+    fn asleep_over(&mut self) {
+        if !self.asleep.is_open() {
+            return;
+        }
+        if self.open.is_none() {
+            self.asleep = Default::default();
+            return;
+        }
+        let list = self.list();
+        // (If all of them were left out, nobody has waited for the numbers yet.)
+        self.tracker.emit(&list);
+        let r = self.shared();
+        // SAFETY: the list is open; the buffer is one of the space's, which stay.
+        unsafe { r.past.keep(&list, &mut self.asleep, r.ends.all()) };
     }
 
     /// The textures a dispatch has bound for writing are laid out for that, whatever the engine said of them here. It says so once, and not always in the
