@@ -7,10 +7,14 @@
 --base-maker  make-pack of Hustler AMD (GPL-3.0-or-later). Our translator refuses some 50 programs, most of them trace rays; theirs makes them. docs/improvement-loop/RADEON-NATIVE.md says how to build it
 --maker       ours: cargo build --release -p hustler-pack
 Steps: 1. theirs makes all programs. 2. Ours makes all it can anew, over them. 3. The 14 readers of the lighting's tile list get its writer's layout (without this: striped shadows).
-4. The forms for joined draws (optional: about 0.3 to 0.5 fps on an RX 6800). About 10 minutes on 32 threads, 2 GB of disk. Each step is left out if its result is there.
+4. RX 6000 only: the seven programs in groups of 1,024 and 512 threads that kept registers in the card's memory, in forms that do not (fewer_threads.py, or another profile of the translator).
+5. The forms for joined draws (optional: about 0.3 to 0.5 fps on an RX 6800). About 10 minutes on 32 threads, 2 GB of disk. Each step is left out if its result is there.
 Then it prints the switches to play with. SPDX-License-Identifier: GPL-3.0-or-later"""
-import argparse, os, subprocess, sys, time
-HERE = os.path.dirname(os.path.abspath(__file__))
+import argparse, os, shutil, subprocess, sys, time
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
+# Programs that spill registers on RX 6000, and what cures them: another profile of our translator, fewer threads that do more each (script, how many), or both, in this order.
+THREADS = {'b33d65393cc79e79': ('fewer_threads.py', '4'), 'eeed82b877b44b5f': ('fewer_threads.py', '4'), '6832a9da15c2e584': ('fewer_threads_row.py', '2')}
+PROFILES = {'AggressiveRemat': ['6b82bc7d22016cb5', '6832a9da15c2e584'], 'NoFixedRemat': ['bc1eb8310f9259e8', 'ce9bffef35f184db'], 'AggressiveSinkRemat': ['1d434307d981352a']}
 # Programs whose hand-written form was slower than the translated one in this renderer (RX 6800).
 PLAIN = 'f22a76fcb967ee59,36f04a4ed0ad1d9b,940c2635dc1312f4,a25ed0e3d4d521ba,3592426e3e9142d8,b1317a69b11072be'
 
@@ -23,10 +27,10 @@ def main():
     if not os.path.isfile(shaders) or os.path.getsize(shaders) < 150e6: sys.exit('%s is missing or not complete (about 197 MB): drive a lap with the usual renderer first' % shaders)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('LARP_')}; env.update(LARP_AMD_FAST_FP='1', LARP_KILLS_GO_ON='all', RUST_LOG='warn', MAKE_PACK_NOT_WRITTEN=PLAIN, N=str(o.threads))
 
-    def step(n, what, result, *command):
-        if os.path.exists(result): print('[%d of 4] %s: there already' % (n, what)); return
-        print('[%d of 4] %s ...' % (n, what), flush=True); t = time.time(); log = p('step-%d.log' % n)
-        with open(log, 'w', encoding='utf-8') as f: code = subprocess.run(command, env=env, stdout=f, stderr=subprocess.STDOUT, creationflags=0x40).returncode
+    def step(n, what, result, *command, **more):
+        if os.path.exists(result): print('[%d of 5] %s: there already' % (n, what)); return
+        print('[%d of 5] %s ...' % (n, what), flush=True); t = time.time(); log = p('step-%d.log' % n)
+        with open(log, 'w', encoding='utf-8') as f: code = subprocess.run(command, env={**env, **more}, stdout=f, stderr=subprocess.STDOUT, creationflags=0x40).returncode
         if code or not os.path.exists(result): sys.exit('failed (%s): %s' % (code, log))
         print('         %.1f minutes' % ((time.time() - t) / 60))
     py = [sys.executable, '-I']; t = str(o.threads)
@@ -36,9 +40,28 @@ def main():
         for n in ('base.pack', 'base.pipelines'):
             if os.path.exists(p(n)): os.remove(p(n))
     step(3, 'one layout of the tile list for all', p(os.path.join('wide-tiles', 'ffd9788ba9fec033.compute.bindings')), *py, os.path.join(HERE, 'widen_tiles.py'), p('render.pack'), p('wide-tiles'))
+    if o.card == 'rdna2':
+        cured = p('cured'); os.makedirs(cured, exist_ok=True)
+        # (Both kinds are made beside, and go into the folder of step 3 only when all seven are there.)
+        import regs; f, R = regs.rows(p('render.pack'))
+        made = {}
+        for profile, hashes in PROFILES.items():
+            folder = os.path.join(cured, profile); choice = os.path.join(cured, profile + '.txt'); open(choice, 'w').write(''.join(h + ' 3\n' for h in hashes))
+            step(4, 'without registers in memory: ' + ' '.join(hashes), os.path.join(folder, hashes[-1] + '.compute.dxil'), o.maker, '--card', o.card, '--threads', '2', '--wave', '64', '--over', p('render.pack'), '--choice', choice,
+                 '--without', 'depth_of_field,vignette', '--apart', folder, shaders, os.path.join(cured, 'none.pack'), LARP_SHADER_PROFILES='*=' + profile, MAKE_PACK_NOT_WRITTEN='')
+            made.update((h, os.path.join(folder, h + '.compute')) for h in hashes)
+            for h in set(hashes) - set(THREADS):
+                for kind in ('dxil', 'bindings'): shutil.copyfile(os.path.join(folder, '%s.compute.%s' % (h, kind)), os.path.join(cured, '%s.compute.%s' % (h, kind)))
+        for h, (script, each) in THREADS.items():
+            row = R[(int(h, 16), 3, 0)]; name = os.path.join(cured, h + '.compute'); f.seek(row[0]); data = f.read(row[2])
+            if h in made: shutil.copyfile(made[h] + '.dxil', name + '.was'); shutil.copyfile(made[h] + '.bindings', name + '.bindings')
+            else: open(name + '.was', 'wb').write(regs.code(f, row)); open(name + '.bindings', 'wb').write(data)
+            step(4, 'without registers in memory: ' + h, name + '.dxil', *py, os.path.join(HERE, script), name + '.was', name + '.dxil', each)
+        for h in {*THREADS, *sum(PROFILES.values(), [])}:
+            for kind in ('bindings', 'dxil'): shutil.copyfile(os.path.join(cured, '%s.compute.%s' % (h, kind)), p(os.path.join('wide-tiles', '%s.compute.%s' % (h, kind))))
     if not o.no_joined:
-        step(4, 'the forms for joined draws', p('render.runs'), *py, os.path.join(HERE, 'join_ms.py'), p('render.pack'), p('render.runs'))
-        step(4, 'what their pixel programs read', p('render.reads'), *py, os.path.join(HERE, 'ps_reads.py'), p('render.pack'), p('render.reads'))
+        step(5, 'the forms for joined draws', p('render.runs'), *py, os.path.join(HERE, 'join_ms.py'), p('render.pack'), p('render.runs'))
+        step(5, 'what their pixel programs read', p('render.reads'), *py, os.path.join(HERE, 'ps_reads.py'), p('render.pack'), p('render.reads'))
     print('\nTo play and to measure with it:\n  LARP_DIRECT=1 LARP_PC_RENDER_PACK=%s LARP_PC_RENDER_SWAP=%s%s LARP_PC_SORT=64' % (p('render.pack'), p('wide-tiles'), '' if o.no_joined else ' LARP_PC_RUNS_FILE=' + p('render.runs')))
     print('The first start compiles for the card: 10 to 60 minutes.')
 

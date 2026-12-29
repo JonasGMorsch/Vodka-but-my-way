@@ -9,7 +9,8 @@ from one part into the next but through the group's memory; else it writes nothi
 
     python fewer_threads.py <program.compute.dxil> <new.dxil> [4]
 SPDX-License-Identifier: GPL-3.0-or-later"""
-import re, sys
+import os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dxasm
 src, to = sys.argv[1:3]; K = int(sys.argv[3]) if len(sys.argv) > 3 else 4
 S = dxasm.text(src); S = S[S.index('target datalayout'):]                                  # (what dxc prints in front of the module is only for people)

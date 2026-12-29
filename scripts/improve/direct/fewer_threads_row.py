@@ -5,7 +5,8 @@ made of the thread's number alone; else nothing is written. Wave operations see 
 
     python fewer_threads_row.py <program.compute.dxil> <new.dxil> [2]
 SPDX-License-Identifier: GPL-3.0-or-later"""
-import re, sys
+import os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dxasm
 src, to = sys.argv[1:3]; K = int(sys.argv[3]) if len(sys.argv) > 3 else 2; sys.setrecursionlimit(100000)
 def bad(why): sys.exit('not of this shape: ' + why)
