@@ -86,6 +86,13 @@ impl Program {
         self.of.pixel == Some(0xa09d_cf11_2c93_45a7)
     }
 
+    /// It adds up how many pixels are how bright, for the exposure, or reads the sums. The engine says no wait between the two that covers it: a card that
+    /// runs both at once finds nothing in the counts, and the picture is white. (From Xiaohu 4.0.3, GPL-3.0-or-later.)
+    pub(crate) fn weighs_the_picture(&self) -> bool {
+        const WEIGH: [u64; 4] = [0x214c_ae4f_6e1e_f745, 0xe622_b718_b6d9_b057, 0xbf7d_40e7_0aec_fd3f, 0x647d_1f74_5d5a_8a3a];
+        self.of.compute.is_some_and(|p| WEIGH.contains(&p))
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;

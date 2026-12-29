@@ -878,14 +878,14 @@ extern "system" fn unlocked(lock: usize) -> u64 {
 /// - a list of entries of 164 bytes, counted at its +0x18, from none on in every frame.
 ///
 /// So the call of each goes through here with the bytes, for [`Buffers::unlocked`]. (All other registers that count belong to the caller.)
-mod counted {
+pub(super) mod counted {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use crate::render::buffers;
     use crate::title::get;
 
     /// Where the engine calls its unlock, and the call.
-    const CALLS: [(usize, [u8; 5]); 3] =
+    pub(in crate::render) const CALLS: [(usize, [u8; 5]); 3] =
         [(0x7_58E3, [0xE8, 0xE8, 0x52, 0xE1, 0x04]), (0xA0_5D80, [0xE8, 0x5B, 0x4E, 0x48, 0x04]), (0x3_84CE, [0xE8, 0xFD, 0x26, 0xE5, 0x04])];
     /// The engine's unlock.
     static UNLOCK: AtomicUsize = AtomicUsize::new(0);

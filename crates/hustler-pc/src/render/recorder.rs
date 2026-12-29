@@ -82,15 +82,26 @@ pub(crate) struct Open {
     pub(crate) rays: bool,
 }
 
+/// Whether something may be done to a texture before or behind a barrier of the engine's that none of our own changes of layout waits for. What is
+/// copied into is at home as what is read is, and what shaders write stays in its layout from one dispatch to the next; targets and depth have barriers
+/// of their own on both sides ([`Tracker::bind`]). (From Xiaohu 4.0.3, GPL-3.0-or-later.)
+fn at_the_same_place(layouts: [u32; 2], access: [u32; 2]) -> bool {
+    use super::waits::{COPY_DEST, NO_ACCESS, RESOLVE_DEST};
+    // (`COMMON`, `UNORDERED_ACCESS`, `COPY_DEST`, `RESOLVE_DEST`, and the console's own for a picture that is shown.)
+    matches!(layouts[0], 0 | 3 | 8 | 10 | 31) || matches!(layouts[1], 0 | 8 | 10 | 31) || access[1] & NO_ACCESS == 0 && access[1] & (COPY_DEST | RESOLVE_DEST) != 0
+}
+
 /// What the engine says of textures' states and of memory.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Said {
     /// It wants a texture in a state for the first time in its segment (`written`: shaders write it).
     First { object: usize, range: [u16; 3], written: bool },
-    /// A barrier: the layouts before and after, the texture, the part.
-    Texture { layouts: [u32; 2], object: usize, sub: [u32; 6] },
+    /// A barrier: what waits for what (stages and accesses), the layouts before and after, the texture, the part.
+    Texture { sync: [u32; 2], access: [u32; 2], layouts: [u32; 2], object: usize, sub: [u32; 6] },
     /// Buffers, or all memory: what was written must be seen.
-    Memory,
+    Memory { sync: [u32; 2], access: [u32; 2] },
+    /// What nobody here can read.
+    Everything,
 }
 
 /// What the engine says outside a draw or dispatch of ours, from inside functions of its own that a recorder calls or that call one: it is
@@ -123,13 +134,23 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
         for g in 0..groups as usize {
             let group = b + block::GROUPS + 16 * g;
             let (kind, count, records) = (get::<u32>(group), get::<u32>(group + 4), get::<usize>(group + 8));
-            if kind != 1 {
-                said.push(Said::Memory);
-                continue;
-            }
+            // (`D3D12_GLOBAL_BARRIER`, `D3D12_TEXTURE_BARRIER`, `D3D12_BUFFER_BARRIER`: all begin with the stages and accesses.)
+            let len = match kind {
+                0 if records != 0 => 16,
+                1 => 64,
+                2 if records != 0 => 40,
+                _ => {
+                    said.push(Said::Everything);
+                    continue;
+                }
+            };
             said.extend((0..count as usize).map(|i| {
-                let record = records + 64 * i;
-                Said::Texture { layouts: get(record + 16), object: get(record + 24), sub: get(record + 32) }
+                let record = records + len * i;
+                let (sync, access) = (get(record), get(record + 8));
+                if kind != 1 {
+                    return Said::Memory { sync, access };
+                }
+                Said::Texture { sync, access, layouts: get(record + 16), object: get(record + 24), sub: get(record + 32) }
             }));
         }
         ((b + block::GROUP_COUNT) as *mut [u64; 2]).write([0; 2]);
@@ -1005,6 +1026,10 @@ impl Recorder {
     /// segment run one after the other, with nothing of others between.)
     pub(super) fn goes_on(&mut self, closes: bool) {
         self.loose |= closes && self.open.is_some();
+        // (Behind the end of a list everything is over and seen, and the engine leans on that.)
+        if closes && self.open.is_some() && self.exact() {
+            self.tracker.memory();
+        }
     }
 
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
@@ -1143,9 +1168,30 @@ impl Recorder {
         for s in said {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
-                Said::Texture { layouts, object, sub } => self.texture_barrier(layouts, object, sub),
-                Said::Memory => self.tracker.programs(),
+                Said::Texture { sync, access, layouts, object, sub } if self.exact() => {
+                    let known = self.texture_state(layouts, object, sub);
+                    if !known || at_the_same_place(layouts, access) {
+                        self.waits_as_said(sync, access);
+                    }
+                }
+                Said::Texture { layouts, object, sub, .. } => self.texture_barrier(layouts, object, sub),
+                Said::Memory { sync, access } if self.exact() => self.waits_as_said(sync, access),
+                Said::Memory { .. } => self.tracker.programs(),
+                // (As it was, unless the wider wait is all there is.)
+                Said::Everything => if self.exact() { self.tracker.memory() } else { self.tracker.programs() },
             }
+        }
+    }
+
+    /// Whether the engine's waits are given on as it says them ([`super::waits`]). (Not on a compute queue, which knows no word for what is drawn.)
+    fn exact(&self) -> bool {
+        static SET: Live = Live::new("LARP_PC_EXACT_WAITS");
+        !self.compute_queue && SET.get() == Some(1)
+    }
+
+    fn waits_as_said(&mut self, sync: [u32; 2], access: [u32; 2]) {
+        if let Some(wait) = super::waits::Wait::said(sync, access) {
+            self.tracker.as_said(wait);
         }
     }
 
@@ -1159,12 +1205,19 @@ impl Recorder {
             8 | 10 => self.tracker.flushed(),
             _ => {}
         }
-        if let Some(tex) = self.r.texture(object, after == WRITTEN) {
-            self.say_barrier("barrier", &tex, layouts);
-            // (Targets become ones when they are bound.)
-            let target = matches!(after, 2 | 4);
-            self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
-        }
+        _ = self.texture_state([before, after], object, sub);
+    }
+
+    /// The layout alone. Whether the texture is one of ours.
+    fn texture_state(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) -> bool {
+        const WRITTEN: u32 = 3;
+        let after = layouts[1];
+        let Some(tex) = self.r.texture(object, after == WRITTEN) else { return false };
+        self.say_barrier("barrier", &tex, layouts);
+        // (Targets become ones when they are bound.)
+        let target = matches!(after, 2 | 4);
+        self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
+        true
     }
 
     /// Tests: what the engine says of the pictures its ground is made of.
@@ -1248,7 +1301,7 @@ impl Recorder {
                 self.tracker.memory();
                 r.counts.windows.fetch_add(1, Relaxed);
             }
-            if self.tracker.emit(&list) {
+            if self.tracker.emit_said(&list) {
                 self.stretch_open.set(false);
             }
             if let Work::Groups { .. } | Work::Indirect { kind: 3, .. } = work
@@ -1428,7 +1481,10 @@ impl Recorder {
                 parts = 1;
             }
             self.lay_out_what_it_writes(usize::from(pipe != Pipe::Graphics), made);
-            self.tracker.emit(&list);
+            if self.exact() && self.program.as_ref().is_some_and(|(_, p)| p.weighs_the_picture()) {
+                self.tracker.memory();
+            }
+            self.tracker.emit_said(&list);
             let began = slow::begins();
             for part in 0..parts {
                 if part != 0 || cut.is_some() {
@@ -2096,7 +2152,7 @@ impl Recorder {
             // (What both programs read is known now, and so what has to be waited for: by this draw, not by those held back before it.)
             if self.tracker.waits() {
                 self.let_go();
-                self.tracker.emit(list);
+                self.tracker.emit_said(list);
                 self.end_run(6);
                 self.stretch_open.set(false);
             }

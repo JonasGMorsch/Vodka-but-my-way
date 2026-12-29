@@ -257,10 +257,10 @@ impl Buffers {
     ///
     /// # Safety
     /// `from` is readable for `len` bytes.
-    unsafe fn put(&self, address: u64, from: usize, len: u64) {
+    unsafe fn put(&self, how: &'static str, kind: [u16; 2], address: u64, from: usize, len: u64) {
         if super::census::on() {
             // SAFETY: the caller's.
-            unsafe { super::census::sent("", address, from, len) };
+            unsafe { super::census::sent(how, kind, address, from, len, len) };
         }
         // SAFETY: the caller's.
         match unsafe { self.space.write(address, from as *const u8, len) } {
@@ -274,8 +274,15 @@ impl Buffers {
     ///
     /// # Safety
     /// As [`Self::put`].
-    unsafe fn put_new(&self, marks: super::cached::Marks, address: u64, from: usize, len: u64) {
-        let sent = self.again().entry(address).or_default().clone();
+    unsafe fn put_new(&self, kind: [u16; 2], marks: super::cached::Marks, address: u64, from: usize, len: u64) {
+        let sent = {
+            let mut again = self.again();
+            // (Rows of texels have no end that takes them out of here.)
+            if again.len() >= 8192 && !again.contains_key(&address) {
+                again.clear();
+            }
+            again.entry(address).or_default().clone()
+        };
         let mut sent = sent.lock().unwrap_or_else(|e| e.into_inner());
         if checked() {
             let (looked, other) = self.space.not_as_sent(marks, &mut sent, 16);
@@ -288,6 +295,10 @@ impl Buffers {
         // SAFETY: the caller's.
         match unsafe { self.space.write_new(marks, address, from as *const u8, len, if PAGES.get() == Some(0) { GRANULE } else { PAGE }, &mut sent) } {
             Ok(went) => {
+                if super::census::on() {
+                    // SAFETY: the caller's.
+                    unsafe { super::census::sent("again", kind, address, from, len, went) };
+                }
                 self.counts.bytes.fetch_add(went, Relaxed);
                 self.counts.spared.fetch_add(len - went, Relaxed);
             }
@@ -385,7 +396,7 @@ impl Buffers {
                     self.books().insert(object, s.address, s.len);
                     if readable(s.address, s.len) {
                         // SAFETY: just looked.
-                        unsafe { self.put(s.address, s.address as usize, s.len) };
+                        unsafe { self.put("made", [s.bind, s.flags], s.address, s.address as usize, s.len) };
                         self.counts.at_making.fetch_add(s.len, Relaxed);
                     } else {
                         self.why("memory the processor cannot read");
@@ -430,8 +441,13 @@ impl Buffers {
             // SAFETY: the caller's: the lock says how many bytes it handed out.
             let len = u64::from(unsafe { get::<u32>(lock + 0x18) });
             if len != 0 && self.space.backed(from as u64, len) {
-                // SAFETY: the memory of the lock.
-                unsafe { self.put(from as u64, from, len) };
+                // (Three of them bring the same 150 KiB every frame.)
+                match super::MARKS.get().filter(|_| len >= SMALL && KNOWN.get() != Some(0)) {
+                    // SAFETY: the memory of the lock.
+                    Some(&marks) => unsafe { self.put_new([s.bind, s.flags], marks, from as u64, from, len) },
+                    // SAFETY: the same.
+                    None => unsafe { self.put("texels", [s.bind, s.flags], from as u64, from, len) },
+                }
             }
             return;
         }
@@ -464,11 +480,11 @@ impl Buffers {
         let marks = super::MARKS.get().filter(|_| len >= SMALL && s.bind & TO_WRITE_BY_CARD == 0 && KNOWN.get() != Some(0));
         match marks {
             // SAFETY: the memory of the lock, or the part of it that was written.
-            Some(&marks) => unsafe { self.put_new(marks, address + at, from + at as usize, len) },
+            Some(&marks) => unsafe { self.put_new([s.bind, s.flags], marks, address + at, from + at as usize, len) },
             None => {
                 self.counts.as_they_are[usize::from(s.bind & TO_WRITE_BY_CARD != 0)].fetch_add(len, Relaxed);
                 // SAFETY: as above.
-                unsafe { self.put(address + at, from + at as usize, len) }
+                unsafe { self.put(if s.bind & TO_WRITE_BY_CARD != 0 { "card-writes" } else { "small" }, [s.bind, s.flags], address + at, from + at as usize, len) }
             }
         }
         self.took(began);
@@ -483,7 +499,7 @@ impl Buffers {
         if let Some((address, len)) = held {
             self.counts.filled.fetch_add(1, Relaxed);
             // SAFETY: the memory of a live buffer of the engine's.
-            unsafe { self.put(address, address as usize, len) };
+            unsafe { self.put("filled", [0; 2], address, address as usize, len) };
         }
     }
 

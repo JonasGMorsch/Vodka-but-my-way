@@ -460,14 +460,30 @@ struct Part {
     renewed: Box<[AtomicU32]>,
     /// How often each [`PAGE`] was written. (2 MiB, of which Windows gives what is used.)
     pages: OnceLock<Box<[AtomicU32]>>,
-    /// Whether the card was ever told that it may write into a granule: through a view, which is used again without a word, or by a copy, which may run
-    /// long after it was recorded.
-    by_card: Box<[AtomicBool]>,
+    /// Into which of the 16 [`PAGE`]s of a granule the card was ever told that it may write (a bit each): through a view, which is used again without a
+    /// word, or by a copy, which may run long after it was recorded.
+    by_card: Box<[AtomicU16]>,
     /// The second address of each granule for itself, as [`Second::of`] has it (its number and one; 0: none).
     second: Box<[AtomicU32]>,
 }
 
+/// The [`PAGE`]s of one granule that hold some of these bytes, a bit each.
+fn pages_of(from: u64, to: u64) -> u16 {
+    let (first, last) = (from % GRANULE / PAGE, (to - 1) % GRANULE / PAGE);
+    (u16::MAX << first) & (u16::MAX >> (15 - last))
+}
+
+/// `LARP_PC_KNOWN_CARD_PAGES=0` (live): where the card may write into one page of a granule, nothing is known of its other pages either.
+static CARD_PAGES: super::live::Live = super::live::Live::new("LARP_PC_KNOWN_CARD_PAGES");
+
 impl Part {
+    /// Whether the card may write into the pages of these bytes, which lie in one granule; with a `unit` of a whole one: into any of its pages.
+    fn card_writes(&self, from: u64, to: u64, unit: u64) -> bool {
+        let written = self.by_card[(from % STEP / GRANULE) as usize].load(SeqCst);
+        let all = unit != PAGE || CARD_PAGES.get() == Some(0);
+        written & if all { u16::MAX } else { pages_of(from, to) } != 0
+    }
+
     /// The counter of the page of its own that holds this address.
     fn page(&self, address: u64) -> &AtomicU32 {
         let pages = self.pages.get_or_init(|| {
@@ -779,7 +795,7 @@ impl Space {
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
                 renewed: (0..PER).map(|_| AtomicU32::new(0)).collect(),
                 pages: OnceLock::new(),
-                by_card: (0..PER).map(|_| AtomicBool::new(false)).collect(),
+                by_card: (0..PER).map(|_| AtomicU16::new(0)).collect(),
                 second: (0..PER).map(|_| AtomicU32::new(0)).collect(),
             })
         })
@@ -976,10 +992,12 @@ impl Space {
     #[track_caller]
     pub(crate) fn card_writes(&self, address: u64, len: u64) {
         if len != 0 && Self::holds(address, len) && !self.in_arena(address) {
-            for g in address / GRANULE..=(address + len - 1) / GRANULE {
+            let end = address + len;
+            for g in address / GRANULE..=(end - 1) / GRANULE {
                 let by_card = &self.part_of(g / PER).by_card[(g % PER) as usize];
-                if !by_card.load(Relaxed) {
-                    by_card.store(true, SeqCst);
+                let pages = pages_of(address.max(g * GRANULE), end.min((g + 1) * GRANULE));
+                if by_card.load(Relaxed) & pages != pages {
+                    by_card.fetch_or(pages, SeqCst);
                 }
             }
             return;
@@ -2336,7 +2354,7 @@ impl Space {
                 continue;
             }
             let count = if unit == PAGE { part.page(at) } else { &part.written[i] };
-            let (written, by_card) = (count.load(SeqCst), part.by_card[i].load(SeqCst));
+            let (written, by_card) = (count.load(SeqCst), part.card_writes(at, end, unit));
             let stands = &mut sent.stands[(at / unit - address / unit) as usize];
             let any = by_card || *stands != Some((renewed, written));
             let pieces = ((whole.0 - first) / PIECE) as usize..((whole.1 - first) / PIECE) as usize;
@@ -2381,7 +2399,7 @@ impl Space {
             let at = first + i as u64 * PIECE;
             let (Some(p), g) = (self.part(at / STEP), (at % STEP / GRANULE) as usize) else { continue };
             let count = if sent.unit == PAGE { p.page(at) } else { &p.written[g] };
-            let now = Some((p.renewed[g].load(SeqCst), count.load(SeqCst))).filter(|_| !p.by_card[g].load(SeqCst));
+            let now = Some((p.renewed[g].load(SeqCst), count.load(SeqCst))).filter(|_| !p.card_writes(at, at + PIECE, sent.unit));
             let (Some(there), mut mark) = (self.pointer(at), [0]) else { continue };
             if now.is_none() || sent.marks[i] == 0 || sent.stands[(at / sent.unit - sent.address / sent.unit) as usize] != now {
                 continue;
@@ -3255,10 +3273,22 @@ mod tests {
                 // SAFETY: as above.
                 let went = |sent: &mut Sent| unsafe { space.write_new(marks, address, own.as_ptr(), len as u64, unit, sent) }.expect("written");
                 let first = went(&mut sent);
-                assert!(same(own) && first >= (len as u64).min(GRANULE - begins % GRANULE));
+                // (Of the unit the card may write to all goes, and by the page no more than that one.)
+                let end = ((address + 1024) / unit + 1) * unit;
+                assert!(same(own) && first >= end.min(address + len as u64) - (address + 1024), "{first}");
+                assert!(unit != PAGE || first <= PAGE + 512, "{first} bytes go for one page the card writes to");
                 assert_eq!(went(&mut sent), first);
             }
         }
+    }
+
+    #[test]
+    fn the_pages_of_a_granule_have_a_bit_each() {
+        assert_eq!(pages_of(0, 1), 1);
+        assert_eq!(pages_of(PAGE - 1, PAGE + 1), 3);
+        assert_eq!(pages_of(5 * GRANULE, 6 * GRANULE), u16::MAX);
+        assert_eq!(pages_of(GRANULE - 1, GRANULE), 1 << 15);
+        assert_eq!(pages_of(3 * PAGE, 5 * PAGE), 0b11000);
     }
 
     #[test]

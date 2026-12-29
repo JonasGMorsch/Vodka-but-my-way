@@ -17,12 +17,20 @@ struct Row {
     /// Bytes up to the last that is new, summed; and the longest stretch.
     reach: u64,
     longest: u64,
+    /// Bytes that went; and those that are new in pieces of 64 bytes.
+    went: u64,
+    fine: u64,
+    /// Bytes that are nought, in pieces of 64; and of contents that went before to some other place.
+    nought: u64,
+    again: u64,
 }
 
 #[derive(Default)]
 struct All {
-    rows: HashMap<(&'static str, [usize; 2]), Row>,
-    /// Marks of each 256 bytes, by address.
+    rows: HashMap<(&'static str, [usize; 5], [u16; 2]), Row>,
+    /// Whole contents that went before, wherever.
+    seen: std::collections::HashSet<u64>,
+    /// Marks of each 64 bytes, by address.
     had: HashMap<u64, Vec<u64>>,
 }
 
@@ -38,34 +46,42 @@ pub(super) fn begins(base: usize) {
     _ = BASE.set(base);
 }
 
-/// `from` holds `len` bytes that go to the title's `address`.
+/// `from` holds `len` bytes for the title's `address`, of which `went` go there.
 ///
 /// # Safety
 /// They are readable.
-pub(super) unsafe fn sent(how: &'static str, address: u64, from: usize, len: u64) {
+pub(super) unsafe fn sent(how: &'static str, kind: [u16; 2], address: u64, from: usize, len: u64, went: u64) {
     let Some(&base) = BASE.get() else { return };
     let up = engine::callers(base);
     // SAFETY: the caller's.
     let bytes = unsafe { std::slice::from_raw_parts(from as *const u8, len as usize) };
     let marks: Vec<u64> = bytes
-        .chunks(256)
+        .chunks(64)
         .map(|c| {
             let mut h = std::hash::DefaultHasher::new();
             h.write(c);
             h.finish()
         })
         .collect();
+    let nought = bytes.chunks(64).filter(|c| c.iter().all(|b| *b == 0)).map(|c| c.len() as u64).sum::<u64>();
+    let whole = marks.iter().fold(len, |h, m| (h ^ m).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23));
     let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
     let all = all.get_or_insert_default();
-    let row = all.rows.entry((how, [up.first().copied().unwrap_or(0), up.get(1).copied().unwrap_or(0)])).or_default();
+    let row = all.rows.entry((how, std::array::from_fn(|i| up.get(i).copied().unwrap_or(0)), kind)).or_default();
+    row.nought += nought;
+    if !all.seen.insert(whole) {
+        row.again += len;
+    }
     row.times += 1;
     row.bytes += len;
     row.longest = row.longest.max(len);
+    row.went += went;
     match all.had.get(&address).filter(|h| h.len() == marks.len()) {
         Some(had) => {
-            let new = had.iter().zip(&marks).filter(|(a, b)| a != b).count() as u64;
-            row.new += (new * 256).min(len);
-            row.reach += (had.iter().zip(&marks).rposition(|(a, b)| a != b).map_or(0, |i| i as u64 + 1) * 256).min(len);
+            let other = |of: usize| (had.chunks(of).zip(marks.chunks(of)).filter(|(a, b)| a != b).count() * of * 64) as u64;
+            row.new += other(4).min(len);
+            row.fine += other(1).min(len);
+            row.reach += (had.iter().zip(&marks).rposition(|(a, b)| a != b).map_or(0, |i| i as u64 + 1) * 64).min(len);
         }
         None => row.first += len,
     }
@@ -111,10 +127,10 @@ pub(super) fn line() -> String {
     let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(all) = all.as_mut() else { return String::new() };
     let mut rows: Vec<_> = std::mem::take(&mut all.rows).into_iter().collect();
-    rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.bytes));
+    rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.went));
     let kib = |n: u64| n >> 10;
-    let lines = rows.iter().take(48).map(|((how, up), r)| {
-        format!("CENSUS {how} {:x} {:x} times {} KiB {} new {} first {} reach {} longest {}", up[0], up[1], r.times, kib(r.bytes), kib(r.new), kib(r.first), kib(r.reach), kib(r.longest))
+    let lines = rows.iter().take(48).map(|((how, up, kind), r)| {
+        format!("CENSUS {how} {:x} {:x} {:x} {:x} {:x} bind {:#x} flags {:#x} times {} KiB {} went {} new {} fine {} first {} reach {} longest {} nought {} again {}", up[0], up[1], up[2], up[3], up[4], kind[0], kind[1], r.times, kib(r.bytes), kib(r.went), kib(r.new), kib(r.fine), kib(r.first), kib(r.reach), kib(r.longest), kib(r.nought), kib(r.again))
     });
     format!("sent for buffers since the last line:\n{}\n{}", lines.collect::<Vec<_>>().join("\n"), others())
 }

@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::decode::Part;
 use super::fast::Map;
 use super::live::Live;
+use super::waits::Waits;
 use super::textures::Tex;
 
 /// A layout a texture of ours can have.
@@ -363,13 +364,26 @@ impl Wait {
 
 /// One call's barriers: what was written so far is seen (`wait`), and these layouts change.
 fn put(list: &ID3D12GraphicsCommandList7, wait: Wait, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
-    let all = wait.api();
+    put_as_said(list, wait, &Waits::default(), textures)
+}
+
+/// The same, and what comes waits for what the engine said, too (`said`).
+fn put_as_said(list: &ID3D12GraphicsCommandList7, wait: Wait, said: &Waits, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
+    let wait = if said.whole() { Wait::Everything } else { wait };
+    let mut all = [D3D12_GLOBAL_BARRIER::default(); super::waits::MOST + 1];
+    let mut n = 0;
+    // (Behind a wait for everything nothing is left to say.)
+    let said = said.api().filter(|_| wait != Wait::Everything);
+    for (to, b) in all.iter_mut().zip((wait != Wait::Nothing).then(|| wait.api()).into_iter().chain(said)) {
+        *to = b;
+        n += 1;
+    }
     let mut groups = Vec::with_capacity(2);
-    if wait != Wait::Nothing {
+    if n != 0 {
         groups.push(D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
+            NumBarriers: n,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
         });
     }
     if !textures.is_empty() {
@@ -505,6 +519,8 @@ pub(crate) struct Tracker {
     /// What was put in front of the call that comes, for the list of a frame.
     pub(crate) last: String,
     pub(crate) counts: Counts,
+    /// What the engine said that its next command waits for ([`super::waits`]).
+    said: Waits,
 }
 
 impl Tracker {
@@ -577,6 +593,11 @@ impl Tracker {
         if Wait::of_the_engine() == Wait::Everything {
             self.memory();
         }
+    }
+
+    /// The engine's next command waits for this, and for no more.
+    pub(crate) fn as_said(&mut self, wait: super::waits::Wait) {
+        self.said.add(wait);
     }
 
     /// What copies wrote before is seen by what comes.
@@ -713,6 +734,7 @@ impl Tracker {
         // is waited for by its own barrier. `LARP_PC_WAIT_ENDS=1`: as it was.)
         static ENDS: Live = Live::new("LARP_PC_WAIT_ENDS");
         self.wait = if ENDS.get() == Some(1) { Wait::Everything } else { Wait::Nothing };
+        self.said.clear();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
             Self::turn(&mut self.pending, &mut self.wait, state, whole, |_| Layout::Home);
@@ -723,6 +745,7 @@ impl Tracker {
     /// Nothing recorded in the list is worth running: it is as if it had not begun (nothing was sent, everything is at home).
     pub(crate) fn forget(&mut self) {
         self.pending = Pending::default();
+        self.said.clear();
         self.wait = Wait::Nothing;
     }
 
@@ -761,12 +784,20 @@ impl Tracker {
     /// Whether barriers wait for the next call.
     #[inline]
     pub(crate) fn waits(&self) -> bool {
-        !self.pending.changes.is_empty() || self.wait != Wait::Nothing
+        !self.pending.changes.is_empty() || self.wait != Wait::Nothing || !self.said.none()
     }
 
-    /// Puts the barriers that wait into the list.
+    /// Puts the barriers that wait into the list, in front of a command of our own: what the engine says waits for what does not speak of that.
     /// (Whether there were any.)
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) -> bool {
+        if !self.said.none() {
+            self.wait = Wait::Everything;
+        }
+        self.emit_said(list)
+    }
+
+    /// The same in front of a draw or a dispatch of the engine's: what waits is what it said.
+    pub(crate) fn emit_said(&mut self, list: &ID3D12GraphicsCommandList7) -> bool {
         if !self.waits() {
             return false;
         }
@@ -806,7 +837,9 @@ impl Tracker {
                 let layouts: Vec<String> = of.iter().map(|c| format!("{:?}>{:?}", c.from, c.to)).collect();
                 self.last.push_str(&format!(" WAIT {wait:?} [{}]", layouts.join(" ")));
             }
-            self.counts.emitted += u64::from(put(list, wait, &before));
+            // (Before the first of them all that was said is waited for, and nothing runs between them.)
+            let said = if n == 0 { std::mem::take(&mut self.said) } else { Waits::default() };
+            self.counts.emitted += u64::from(put_as_said(list, wait, &said, &before));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
