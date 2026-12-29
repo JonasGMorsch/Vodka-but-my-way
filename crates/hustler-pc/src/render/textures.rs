@@ -182,6 +182,9 @@ pub(crate) struct Tex {
     pub(crate) laid: u32,
     /// Somebody wants to see it in a format it was not made for: the next who draws or computes has it made anew.
     short: AtomicBool,
+    /// It has been drawn into; shaders have written it. (Told by [`Textures::both_ways`] only.)
+    pub(crate) drawn: AtomicBool,
+    pub(crate) stored: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -712,7 +715,7 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, short: AtomicBool::new(false) })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, short: AtomicBool::new(false), drawn: AtomicBool::new(false), stored: AtomicBool::new(false) })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -848,6 +851,24 @@ impl Textures {
                 all.push(t);
             }
         }
+    }
+
+    /// For a test (`LARP_PC_BOTH_CENSUS=1`): the textures that may be drawn into and written by shaders, by their kind: how many, their memory, and how many
+    /// of them have been drawn into, written, both.
+    pub(crate) fn both_ways(&self) -> Vec<String> {
+        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_PC_BOTH_CENSUS").is_ok_and(|v| v.trim() == "1"));
+        if !*ON {
+            return Vec::new();
+        }
+        let mut kinds: std::collections::BTreeMap<(u64, u32, u32, u32, u32), [u64; 5]> = Default::default();
+        for t in self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().filter(|t| t.flags & (TARGET | UNORDERED) == TARGET | UNORDERED) {
+            let (drawn, stored) = (t.drawn.load(Relaxed), t.stored.load(Relaxed));
+            let of = kinds.entry((t.title.width, t.title.height, t.title.depth, t.title.mips, t.format)).or_default();
+            for (n, by) in of.iter_mut().zip([1, t.bytes, u64::from(drawn && !stored), u64::from(stored && !drawn), u64::from(drawn && stored)]) {
+                *n += by;
+            }
+        }
+        kinds.iter().map(|((w, h, d, m, f), [n, bytes, drawn, stored, both])| format!("both ways: {w}x{h}x{d} mips {m} format {f}: {n}, {} KiB, only drawn {drawn}, only written {stored}, both {both}", bytes >> 10)).collect()
     }
 
     /// All of those since the last time it was asked that the title's processor will look at.

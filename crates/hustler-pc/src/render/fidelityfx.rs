@@ -14,6 +14,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
 use windows::core::{HSTRING, Interface, PCSTR};
 
+use super::fidelityfx_faster as faster;
+
 /// What the functions answer.
 pub(super) const DONE: u32 = 0;
 pub(super) const FAILED: u32 = 1;
@@ -283,8 +285,11 @@ impl Library {
             }
         };
         let (ids, versions): (Vec<u64>, Vec<String>) = library.versions(device, CREATE).into_iter().unzip();
+        let card = super::rays::ids(device);
+        let amds = card[0] == 0x1002;
+        faster::install(device, folder, amds, amds && larp_shader::emit::rdna2_device(card[1]))?;
         // (On RX 6000 cards 3.1 takes 0.94 ms where 4.1 takes 2.24, by V7's measurement on an RX 6800.)
-        if let Some(i) = super::FSR_VERSION.get().and_then(|pick| pick(&versions, { let ids = super::rays::ids(device); ids[0] == 0x1002 && larp_shader::emit::rdna2_device(ids[1]) })) {
+        if let Some(i) = super::FSR_VERSION.get().and_then(|pick| pick(&versions, amds && larp_shader::emit::rdna2_device(card[1]))) {
             library.pick = ids[i];
             tracing::info!("FSR: {} is made, not the library's own pick (LARP_FSR_VERSION)", versions[i]);
         }
@@ -382,7 +387,7 @@ impl Upscaler {
         create.message = Some(says);
         let mut handle = std::ptr::null_mut();
         // SAFETY: a chain of ours that is there for the call.
-        match unsafe { (library.create)(&raw mut handle, &raw mut create.header, std::ptr::null()) } {
+        match faster::within(|| unsafe { (library.create)(&raw mut handle, &raw mut create.header, std::ptr::null()) }) {
             DONE if !handle.is_null() => {}
             DONE => return Err(FAILED),
             failed => return Err(failed),
@@ -435,8 +440,14 @@ impl Upscaler {
             ..*engines
         };
         // SAFETY: the library's context, a list that is open and the caller's textures.
-        let answer = unsafe { (self.library.dispatch)(&raw mut self.handle, &raw const own.header) };
+        // (Its programs are made with the first.)
+        let answer = faster::within(|| unsafe { (self.library.dispatch)(&raw mut self.handle, &raw const own.header) });
         self.missed = answer != DONE;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            let [textures, programs, faster] = faster::done();
+            tracing::info!("FSR: {textures} of its textures are made without the mark for drawing, {faster} of its {programs} programs in a faster form (LARP_FSR_PLAIN, LARP_FSR_FASTER)");
+        });
         answer
     }
 }

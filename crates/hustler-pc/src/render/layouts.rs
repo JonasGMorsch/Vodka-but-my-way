@@ -568,6 +568,9 @@ impl Tracker {
     /// being recorded, and it is no target the part becomes, which binding it sees to).
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
         let to = if written && tex.written() { Layout::Written } else { Layout::Home };
+        if to == Layout::Written && !tex.stored.load(std::sync::atomic::Ordering::Relaxed) {
+            tex.stored.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if to == Layout::Home && !self.states.contains_key(&tex.id) {
             return;
         }

@@ -161,6 +161,7 @@ impl Targets {
                 if depth {
                     self.device.CreateDepthStencilView(&tex.resource, Some(&as_desc::<D3D12_DEPTH_STENCIL_VIEW_DESC, 6>(&words)), at);
                 } else {
+                    tex.drawn.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.device.CreateRenderTargetView(&tex.resource, Some(&as_desc::<D3D12_RENDER_TARGET_VIEW_DESC, 6>(&words)), at);
                 }
             }

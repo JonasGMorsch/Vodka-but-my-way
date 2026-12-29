@@ -1140,6 +1140,9 @@ impl State {
         if let Some(clock) = clock::running() {
             tracing::info!("PC renderer: {}", clock.line());
         }
+        for line in self.r.textures.both_ways() {
+            tracing::info!("PC renderer: {line}");
+        }
         if let Some(line) = super::forms::turn() {
             tracing::info!("PC renderer: {line}");
         }

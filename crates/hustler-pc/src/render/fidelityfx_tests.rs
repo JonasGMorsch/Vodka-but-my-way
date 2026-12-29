@@ -509,3 +509,6 @@ fn thin_wires_by_the_rows_they_are_drawn_with() {
         }
     }
 }
+
+#[path = "fidelityfx_passes.rs"]
+mod passes;
