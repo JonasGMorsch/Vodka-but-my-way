@@ -31,6 +31,7 @@ use super::labels;
 use super::live::Live;
 use super::mapper::Mapper;
 use super::objects;
+use super::order::Part;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use crate::d3d::err;
@@ -51,6 +52,9 @@ const LOOK: u32 = 1;
 
 /// How long [`Submission::still`] waits for the card, and for lists that are not sent yet: another thread may be about to.
 const THROUGH: Duration = Duration::from_millis(500);
+/// How long shadow maps are held back for the lighting that may run beside them ([`super::order`]). The engine gives it 1.5 ms after them, and both 20 ms before
+/// the card comes to them.
+const HOLD: Duration = Duration::from_millis(4);
 const UNSENT: Duration = Duration::from_millis(20);
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -167,9 +171,23 @@ struct Pair {
     since: Instant,
 }
 
+/// Something of the graphics queue that is held back.
+enum Kept {
+    List(Open),
+    /// The end of a batch behind it: this word says so much then.
+    End(Arc<Word>, u64),
+}
+
 /// What goes out with the next call, and what is told of with the next signal.
 #[derive(Default)]
 struct Going {
+    /// Of the graphics queue: shadow maps and what stays behind them, in their order, until lighting comes that runs beside them ([`super::order`]); since when;
+    /// and whether something overtook them.
+    kept: Vec<Kept>,
+    since: Option<Instant>,
+    overtaken: bool,
+    /// Lighting runs beside the queue, and nothing but what was held back was given since.
+    lit: bool,
     group: Vec<Option<ID3D12CommandList>>,
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
@@ -254,6 +272,8 @@ pub(crate) struct Submission {
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
     signals: Signals,
+    /// Something is held back ([`Going::kept`]): the thread that follows the queues looks after it.
+    holds: AtomicBool,
     /// How far the graphics queue is that lists beside it may go on, with the last number; and a word nobody looks at.
     given: (ID3D12Fence, AtomicU64),
     nobody: Arc<Word>,
@@ -289,6 +309,7 @@ impl Submission {
             ready: Default::default(),
             more: Default::default(),
             signals: Signals::new(device)?,
+            holds: AtomicBool::new(false),
             counts: Counts::default(),
         })
     }
@@ -304,34 +325,10 @@ impl Submission {
         let mut g = lock(&card.going);
         for order in orders {
             match order {
-                Order::Run(open) if open.upscales && which == 0 => self.upscale(&mut g, open),
-                Order::Run(open) if g.ending && !open.rays && !open.beside => self.at_the_end(&mut g, open),
-                Order::Run(open) if open.beside && card.kind == 0 => self.aside(which, &mut g, open),
-                Order::Run(open) => {
-                    if open.rays {
-                        self.joined(&mut g, 0);
-                        self.caught_up(which, &mut g);
-                    } else if g.next.is_some_and(|n| n != 0) {
-                        self.joined(&mut g, 1);
-                    }
-                    let kind = {
-                        let pair = &mut lock(&self.pairs)[open.number];
-                        pair.sent = true;
-                        pair.kind
-                    };
-                    match open.list.cast::<ID3D12CommandList>() {
-                        Ok(list) if kind == card.kind => {
-                            super::between::sent(&open.list);
-                            super::listing::ran(open.name, which);
-                            labels::went("run", which, open.name, 0);
-                            g.group.push(Some(list));
-                            g.ran.push((open.number, open.marks));
-                            self.counts.ran[which].fetch_add(1, Relaxed);
-                        }
-                        _ => self.lost(open, &self.counts.wrong),
-                    }
-                }
+                Order::Run(open) if which == 0 => self.in_order(&mut g, open),
+                Order::Run(open) => self.run(which, &mut g, open),
                 Order::Wait { address, value } => {
+                    self.released(which, &mut g);
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
                     if let Some(clock) = clock::running().filter(|_| card.kind == 0) {
@@ -349,6 +346,7 @@ impl Submission {
                 }
                 Order::Write { address, value } => {
                     // (Its value only rises: one queue writes it.)
+                    self.released(which, &mut g);
                     self.joined(&mut g, 2);
                     self.flush(which, &mut g);
                     // (A queue of the engine's that waits for this may send rays.)
@@ -365,6 +363,153 @@ impl Submission {
             }
         }
         self.let_go(&mut g);
+    }
+
+    /// A list goes to queue `which`, behind all that was given it.
+    fn run(&self, which: usize, g: &mut Going, open: Open) {
+        let card = &self.cards[which];
+        if open.upscales && which == 0 {
+            return self.upscale(g, open);
+        }
+        if g.ending && !open.rays && !open.beside {
+            return self.at_the_end(g, open);
+        }
+        if open.beside && card.kind == 0 {
+            return self.aside(which, g, open);
+        }
+        if open.rays {
+            self.joined(g, 0);
+            self.caught_up(which, g);
+        } else if g.next.is_some_and(|n| n != 0) {
+            self.joined(g, 1);
+        }
+        let kind = {
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = true;
+            pair.kind
+        };
+        match open.list.cast::<ID3D12CommandList>() {
+            Ok(list) if kind == card.kind => {
+                super::between::sent(&open.list);
+                super::listing::ran(open.name, which);
+                labels::went("run", which, open.name, 0);
+                g.group.push(Some(list));
+                g.ran.push((open.number, open.marks));
+                self.counts.ran[which].fetch_add(1, Relaxed);
+            }
+            _ => self.lost(open, &self.counts.wrong),
+        }
+    }
+
+    /// The graphics queue's next list: shadow maps are held back until lighting comes that needs nothing of them, and what finishes the surfaces for that goes
+    /// in front of them ([`super::order`]).
+    fn in_order(&self, g: &mut Going, open: Open) {
+        match open.part {
+            Part::Light => self.lights(g, open),
+            Part::Shadows => {
+                // (A second lot of them stays behind whatever went before it.)
+                if g.lit || g.overtaken {
+                    self.released(0, g);
+                }
+                self.hold(g, Kept::List(open));
+            }
+            Part::Held if !g.kept.is_empty() => self.hold(g, Kept::List(open)),
+            Part::Between | Part::Surfaces if !g.kept.is_empty() => {
+                g.overtaken = true;
+                self.run(0, g, open);
+            }
+            _ => {
+                self.released(0, g);
+                self.run(0, g, open);
+            }
+        }
+    }
+
+    fn hold(&self, g: &mut Going, what: Kept) {
+        g.kept.push(what);
+        if g.since.is_none() {
+            g.since = Some(Instant::now());
+            self.holds.store(true, Release);
+            // SAFETY: an event that lives as long as `self`: its thread is to look at the time.
+            let _ = unsafe { SetEvent(self.signals.wake.0) };
+        }
+    }
+
+    /// What was held back goes to the graphics queue.
+    fn let_fall(&self, g: &mut Going) {
+        (g.since, g.overtaken) = (None, false);
+        self.holds.store(false, Release);
+        for kept in std::mem::take(&mut g.kept) {
+            match kept {
+                Kept::List(open) => self.run(0, g, open),
+                Kept::End(word, value) => self.ends(0, g, &word, value),
+            }
+        }
+    }
+
+    /// What comes now has to be behind all that was given before it, in the engine's order.
+    fn released(&self, which: usize, g: &mut Going) {
+        if which != 0 {
+            return;
+        }
+        if !g.kept.is_empty() {
+            SHADES[2].fetch_add(1, Relaxed);
+            self.let_fall(g);
+        }
+        if std::mem::take(&mut g.lit) {
+            self.caught_up(0, g);
+        }
+    }
+
+    /// Lighting that needs no shadow map: beside the graphics queue, as soon as that is through with all it was given so far, but for the shadow maps held back.
+    /// Those go behind that, and run beside this.
+    fn lights(&self, g: &mut Going, open: Open) {
+        let kind = {
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = true;
+            pair.kind
+        };
+        let card = &self.cards[BESIDE];
+        let list = match open.list.cast::<ID3D12CommandList>() {
+            Ok(list) if kind == card.kind => list,
+            _ => return self.lost(open, &self.counts.wrong),
+        };
+        if !g.lit {
+            // (It may trace rays, and reads what the frame before left behind.)
+            self.joined(g, 0);
+            self.let_go(g);
+            self.flush(0, g);
+            let n = self.given.1.fetch_add(1, Relaxed) + 1;
+            // SAFETY: a fence that lives as long as `self`. (If one of these fails the device is gone, and the next call says it.)
+            unsafe {
+                let _ = self.cards[0].queue.Signal(&self.given.0, n);
+                let _ = card.queue.Wait(&self.given.0, n);
+            }
+            SHADES[0].fetch_add(1, Relaxed);
+        }
+        super::between::sent(&open.list);
+        super::listing::ran(open.name, BESIDE);
+        labels::went("run", BESIDE, open.name, 0);
+        self.runs_beside(g, open, list);
+        g.lit = true;
+        if !g.kept.is_empty() {
+            SHADES[1].fetch_add(1, Relaxed);
+            self.let_fall(g);
+            // (Now, and not with the call's end: they are what runs beside it.)
+            self.flush(0, g);
+        }
+    }
+
+    /// Shadow maps are not held back for ever, should no lighting come. (The thread that follows the queues.)
+    fn overdue(&self) {
+        if self.holds.load(Acquire) {
+            let mut g = lock(&self.cards[0].going);
+            if g.since.is_some_and(|s| s.elapsed() >= HOLD) {
+                SHADES[3].fetch_add(1, Relaxed);
+                self.let_fall(&mut g);
+                self.flush(0, &mut g);
+            }
+        }
     }
 
     /// A frame's upscaling: behind all the graphics queue was given so far, on its own queue. What comes is the frame's end.
@@ -446,6 +591,7 @@ impl Submission {
     /// The engine shows a frame: the queue its picture is made on, if that is not the graphics queue. [`Self::shown`] has to follow.
     pub(crate) fn shows_on(&self, which: usize) -> Option<ID3D12CommandQueue> {
         let mut g = lock(&self.cards[0].going);
+        self.released(which, &mut g);
         (which == 0 && g.ending).then(|| {
             self.send_the_end(&mut g);
             self.cards[END].queue.clone()
@@ -454,7 +600,9 @@ impl Submission {
 
     /// The present needs the graphics queue after all: it waits for the frame's end.
     pub(crate) fn join(&self) {
-        self.joined(&mut lock(&self.cards[0].going), 4);
+        let mut g = lock(&self.cards[0].going);
+        self.released(0, &mut g);
+        self.joined(&mut g, 4);
     }
 
     /// The present is with the queues: what comes is the next frame.
@@ -582,21 +730,30 @@ impl Submission {
     /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
     pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
         let mut g = lock(&self.cards[which].going);
+        if which == 0 && !g.kept.is_empty() {
+            // (Its lists that overtook them are told of with it: a little later than they are through.)
+            return self.hold(&mut g, Kept::End(word.clone(), value));
+        }
+        self.ends(which, &mut g, word, value);
+    }
+
+    /// See [`Self::signal`].
+    fn ends(&self, which: usize, g: &mut Going, word: &Arc<Word>, value: u64) {
         // (What a frame used is given back some frames after its end: nothing of it runs on beside that. The engine is told only when both are through; the queue
         // itself goes on. It stood still here until 12/27/2026, 1.3 ms of every frame, with shadow maps and more to draw before the first ray.)
-        self.let_go(&mut g);
+        self.let_go(g);
         g.ended += 1;
         if g.ending {
-            self.send_the_end(&mut g);
+            self.send_the_end(g);
         }
         // (The frame that was shown says that it ends behind its present: with nothing of the next in it.)
         if !g.ran.is_empty() {
             g.next = g.next.map(|n| n + 1);
         }
         if AHEAD.get() == Some(0) || g.ended > BATCHES {
-            self.caught_up(which, &mut g);
+            self.caught_up(which, g);
         }
-        self.behind(which, &mut g, word, value);
+        self.behind(which, g, word, value);
     }
 
     /// Sends out what queue `which` was given, and a signal behind it: its number. `word` says `value` then.
@@ -672,6 +829,7 @@ impl Submission {
         let mut gone = false;
         loop {
             let done = self.land();
+            self.overdue();
             if done.contains(&u64::MAX) {
                 if !std::mem::replace(&mut gone, true) {
                     tracing::error!("PC renderer: the card's device is gone: nothing that was sent to it comes back{}", super::parts::most());
@@ -690,7 +848,7 @@ impl Submission {
                     self.signals.wake.0,
                 )
             };
-            let limit = if asked.is_err() || self.signals.any_late() { LOOK } else { INFINITE };
+            let limit = if asked.is_err() || self.signals.any_late() || self.holds.load(Acquire) { LOOK } else { INFINITE };
             // SAFETY: as above.
             unsafe { WaitForSingleObject(self.signals.wake.0, limit) };
         }
@@ -795,7 +953,7 @@ impl Submission {
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
-            if n(&OVERLAPS[0]) != 0 { format!("; upscalings beside the next frame, and what ended that: {}, views of the depth's copy {}", all(&OVERLAPS), n(&super::recorder::COPIES_READ)) } else { String::new() } + &if *slow::SPANS {
+            if n(&OVERLAPS[0]) != 0 { format!("; upscalings beside the next frame, and what ended that: {}, views of the depth's copy {}", all(&OVERLAPS), n(&super::recorder::COPIES_READ)) } else { String::new() } + &if SHADES.iter().any(|v| n(v) != 0) { format!("; lighting beside, with shadow maps held back for it, those let go for something else, for nothing came: {}", all(&SHADES)) } else { String::new() } + &if *slow::SPANS {
                 let dry = |q: &[AtomicU64; 2]| format!("{} ms in {} times", n(&q[0]) / 1000, n(&q[1]));
                 format!("; the queues had nothing to do: {}", IDLE.iter().map(dry).collect::<Vec<_>>().join(" + "))
             } else {
@@ -808,6 +966,10 @@ impl Submission {
 /// Frames whose upscaling ran on its own queue; and what the graphics queue waited for their ends for: rays, a second batch, a word it writes, the next
 /// upscaling, a present of its own.
 static OVERLAPS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Lighting that ran beside the graphics queue, and with shadow maps held back for it; shadow maps that went in the engine's order after all, for something
+/// came that is not known to need nothing of them, and for nothing came ([`HOLD`]).
+static SHADES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `LARP_PC_RAYS_BESIDE=0`: structures for rays are built on the graphics queue, as they were.
 static RAYS_BESIDE: Live = Live::new("LARP_PC_RAYS_BESIDE");
@@ -847,7 +1009,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false, upscales: false });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false, upscales: false, part: Default::default() });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -858,7 +1020,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false, upscales: false })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), beside: false, early: false, rays: false, upscales: false, part: Default::default() })
     }
 
     fn send(&self, open: Open, token: usize) {

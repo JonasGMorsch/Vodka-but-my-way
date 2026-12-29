@@ -12,6 +12,7 @@ use super::super::decode::{compressed, family, pc_format, unit};
 use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
+use super::super::order::{self, Part};
 use super::super::resources::{self, What};
 use super::super::textures::{Rows, Shape, Tex};
 use super::*;
@@ -270,7 +271,21 @@ impl Recorder {
             let count = ctx!(self, at::TARGET_COUNT, u32).min(8);
             let targets: Vec<usize> =
                 (0..count).filter(|i| targets_of >> i & 1 != 0).map(|i| ctx!(self, at::TARGETS + 8 * i as usize)).filter(|&v| v != 0).collect();
-            if targets.is_empty() && !depth && !stencil || !self.begin() {
+            if targets.is_empty() && !depth && !stencil {
+                return;
+            }
+            // (The particles' shadows, two pictures and a depth cleared at once in the list that finishes the surfaces, are drawn in a list of their own: they
+            // stay behind the shadow maps, [`super::super::order`].)
+            if self.open.is_some() {
+                let particles = self.part == Part::Surfaces && depth && targets.len() == 2 && order::on();
+                if particles || self.pass.is_some() {
+                    self.end();
+                }
+                if particles {
+                    (self.particles, self.pass) = (true, Some([ctx!(self, at::TARGETS), of_depth]));
+                }
+            }
+            if !self.begin() {
                 return;
             }
             self.put(at::WORKED, 1u8);
@@ -326,13 +341,15 @@ impl Recorder {
     pub(crate) unsafe fn copy(&mut self, to: usize, from: usize) {
         // SAFETY: the caller's, all the way down.
         unsafe {
+            let of_processor = get::<i32>(from) == 1;
+            // (No more than was looked at when the parts were seen to have nothing in common.)
+            self.harmless = of_processor && !is_texture(get(to + end::OBJECT)) && get::<u64>(from + end::FROM) <= 1 << 16;
             if !self.begin() {
                 return;
             }
             self.barriers();
             self.mark(clock::COPIES, || "copies".into());
             let r = self.shared();
-            let of_processor = get::<i32>(from) == 1;
             let done = if of_processor && is_texture(get(to + end::OBJECT)) {
                 self.rows_in(to, from)
             } else if of_processor {

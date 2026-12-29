@@ -36,6 +36,7 @@ use super::created;
 use super::live::Live;
 use super::layouts::{self, Bound, Range, Tracker};
 use super::listing;
+use super::order::{self, Mark, Part};
 use super::sorted;
 use super::parts::{self, Parts};
 use super::pipelines::{Made, Rectangles};
@@ -94,6 +95,8 @@ pub(crate) struct Open {
     pub(crate) rays: bool,
     /// It is a frame's upscaling, for a queue of its own ([`Lists::upscales`]).
     pub(crate) upscales: bool,
+    /// What it is of a frame, for the order it runs in ([`order`]).
+    pub(crate) part: Part,
 }
 
 /// Whether something may be done to a texture before or behind a barrier of the engine's that none of our own changes of layout waits for. What is
@@ -717,6 +720,16 @@ pub(crate) struct Recorder {
     compute_queue: bool,
     /// What is recorded now is for the queue beside the engine's ([`Open::beside`]).
     other: bool,
+    /// What the open list is of a frame ([`order`]); whether what is recorded now is lighting for the queue beside; whether it may stand between shadow
+    /// maps and lighting; whether the next list is for the particles' shadows, and the targets of those.
+    part: Part,
+    light: bool,
+    harmless: bool,
+    particles: bool,
+    pass: Option<[usize; 2]>,
+    /// The engine's list that finishes the surfaces, and its frame; and what the last rays were written into.
+    surfaces: (usize, u64),
+    traced: u64,
     /// The engine's list `open` was begun for is closed, but its segment goes on: so does ours, which runs in front of the next one.
     loose: bool,
     open: Option<Open>,
@@ -837,6 +850,13 @@ impl Recorder {
             block: ctx + if compute_queue { engine::COMPUTE_BLOCK } else { engine::GRAPHICS_BLOCK },
             compute_queue,
             other: false,
+            part: Part::Other,
+            light: false,
+            harmless: false,
+            particles: false,
+            pass: None,
+            surfaces: (0, 0),
+            traced: 0,
             loose: false,
             open: None,
             token: 0,
@@ -975,9 +995,10 @@ impl Recorder {
     pub(crate) unsafe fn begin(&mut self) -> bool {
         let r = self.shared();
         let list = self.block + block::LIST;
-        if self.open.as_ref().is_some_and(|o| o.beside != self.other) {
+        if self.open.as_ref().is_some_and(|o| o.beside != self.other || (self.part == Part::Light) != self.light) {
             self.end();
         }
+        let harmless = std::mem::take(&mut self.harmless);
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
         // SAFETY: the caller's; the engine's own functions for a block of a context of its.
         unsafe {
@@ -987,6 +1008,9 @@ impl Recorder {
                     (self.loose, self.token) = (false, token);
                 }
                 if token == self.token || self.loose {
+                    if self.part == Part::Between && !harmless {
+                        self.part = Part::Other;
+                    }
                     return true;
                 }
                 // (The engine closed its list without telling us: a way out we do not know.)
@@ -1037,6 +1061,16 @@ impl Recorder {
             (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
             self.copies.clear();
         }
+        self.part = match () {
+            () if self.light => Part::Light,
+            () if std::mem::take(&mut self.particles) => Part::Held,
+            () if self.surfaces == (self.token, frame) => Part::Surfaces,
+            () if harmless => Part::Between,
+            () => Part::Other,
+        };
+        if self.part != Part::Held {
+            self.pass = None;
+        }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went {
             self.copies.clear();
         }
@@ -1068,6 +1102,7 @@ impl Recorder {
         let r = self.shared();
         self.end_queries(&open.list);
         let read = self.tracker.leave();
+        open.part = self.part;
         r.views.settle();
         if self.worked {
             if let Some(clock) = clock::running() {
@@ -1294,7 +1329,7 @@ impl Recorder {
     /// Whether the engine's waits are given on as it says them ([`super::waits`]). (Not on a compute queue, which knows no word for what is drawn.)
     fn exact(&self) -> bool {
         static SET: Live = Live::new("LARP_PC_EXACT_WAITS");
-        !self.compute_queue && SET.get() == Some(1)
+        !self.compute_queue && !self.light && SET.get() == Some(1)
     }
 
     fn waits_as_said(&mut self, sync: [u32; 2], access: [u32; 2]) {
@@ -1354,6 +1389,9 @@ impl Recorder {
     pub(crate) unsafe fn draw(&mut self, work: Work) {
         // SAFETY: the caller's, all the way down.
         unsafe {
+            if self.pass.is_some_and(|p| p != [ctx!(self, at::TARGETS), ctx!(self, at::DEPTH)]) && self.open.is_some() {
+                self.end();
+            }
             if !self.begin() {
                 return;
             }
@@ -1522,11 +1560,87 @@ impl Recorder {
         }
     }
 
+    /// What the program of the dispatch to come says of its list ([`order`]), and its hash.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn marked(&mut self) -> (Mark, u64) {
+        // SAFETY: the caller's: the engine's program, as `dispatch` reads it.
+        let object = unsafe {
+            let program: usize = ctx!(self, at::PROGRAM);
+            if program == 0 || get::<u64>(program + 0x50) & 0x300_0000_0000_0000 == 0x200_0000_0000_0000 { 0 } else { get::<usize>(program + 0x120) }
+        };
+        let program = if object == 0 { None } else { self.program_of(object).and_then(|p| p.compute()) };
+        program.map_or((Mark::Nothing, 0), |p| (Mark::of(p), p))
+    }
+
+    /// What the rays of the dispatch to come are written into, in a number (the view at entry 14 of table 1). 0: nobody knows.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn traces_into(&self) -> u64 {
+        // SAFETY: the caller's: a layout of the engine's, and a record it wrote.
+        unsafe {
+            let Some(roots) = Pipe::Compute.roots(self.ctx) else { return 0 };
+            let Some(layout) = roots.table_at(1).and_then(|i| roots.layout(i)) else { return 0 };
+            let (counts, mut lines) = layout.lines();
+            for (kind, count) in counts.into_iter().enumerate() {
+                for line in lines.by_ref().take(count) {
+                    // (Those shaders write: asking for the others may bring bytes to the card.)
+                    if kind == 1 && line.entry == 14 {
+                        let record = self.r.engine.record(self.ctx, Pipe::Compute, kind, line);
+                        return if record == 0 { 0 } else { get::<[u64; 4]>(record as usize).iter().fold(0xcbf2_9ce4_8422_2325, |h, w| (h ^ w).wrapping_mul(0x100_0000_01b3)) };
+                    }
+                }
+            }
+        }
+        0
+    }
+
     /// Records a dispatch with the state in the context; `indirect`: the card reads the numbers of groups at a title address.
     ///
     /// # Safety
     /// See [`Self::begin`].
     pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3], indirect: Option<u64>) {
+        // SAFETY: the caller's, all the way down.
+        unsafe {
+            if self.compute_queue || !order::on() {
+                return self.dispatched(groups, indirect);
+            }
+            let (mark, program) = self.marked();
+            if mark == Mark::Traces {
+                self.traced = self.traces_into();
+            } else if mark == Mark::Gathers {
+                order::TRACED.store(self.traced, Relaxed);
+            }
+            let light = match mark {
+                Mark::Light => true,
+                Mark::Traces => self.traced != 0 && self.traced == order::TRACED.load(Relaxed),
+                _ => self.open.is_some() && self.part == Part::Light && order::goes_on(program),
+            };
+            if self.open.is_some() && self.pass.is_some() {
+                self.end();
+            }
+            (self.light, self.other, self.harmless) = (light, light, matches!(mark, Mark::Decals | Mark::Surfaces));
+            self.dispatched(groups, indirect);
+            (self.light, self.other) = (false, false);
+            if self.open.is_none() {
+                return;
+            }
+            match mark {
+                Mark::Shadows if matches!(self.part, Part::Other | Part::Between) => self.part = Part::Shadows,
+                Mark::Puddles if self.part == Part::Other => self.part = Part::Held,
+                Mark::Surfaces if self.part == Part::Between => (self.part, self.surfaces) = (Part::Surfaces, (self.token, self.frame)),
+                _ => {}
+            }
+        }
+    }
+
+    /// See [`Self::dispatch`].
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn dispatched(&mut self, groups: [u32; 3], indirect: Option<u64>) {
         // SAFETY: the caller's, all the way down.
         unsafe {
             if self.first_rays() {

@@ -588,3 +588,94 @@ fn a_thread_follows_the_queues() {
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
     b.quiet();
 }
+
+/// Shadow maps are held back until the lighting comes: the list that finishes the surfaces overtakes them, they run while the lighting still does, and what is
+/// behind both waits for both. The word of the batch they were in is told when they are through.
+#[test]
+fn shadow_maps_run_beside_the_lighting_that_needs_none() {
+    let Some(b) = Bench::new() else { return };
+    let of = |order: Order, part: Part| match order {
+        Order::Run(o) => Order::Run(Open { part, beside: part == Part::Light, ..o }),
+        _ => unreachable!(),
+    };
+    // SAFETY: a fence of the test's, which the queue beside waits for in front of the lighting.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let apart = Gpu { device: b.gpu.device.clone(), queue: unsafe { b.gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap() };
+    let has = || -> Vec<u32> { apart.read_buffer(&b.places, 0, 32).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect() };
+    for round in 1..=8u32 {
+        let (first, second) = (Arc::new(Word::default()), Arc::new(Word::default()));
+        b.put(&[round, 0, 0, 0, 0, 0, 0, 0]);
+        // SAFETY: as above.
+        unsafe { b.s.cards[BESIDE].queue.Wait(&gate, u64::from(round)) }.unwrap();
+        // The shadow maps copy what the surfaces' list brings, so they find it only if that went first: 1 -> 2, held 2 -> 3, surfaces 0 -> 1.
+        b.s.go(0, vec![of(b.copy(false, 1, 2), Part::Shadows)]);
+        b.s.go(0, vec![of(b.copy(false, 2, 3), Part::Held), of(b.copy(false, 0, 1), Part::Surfaces)]);
+        b.s.sent(0);
+        b.s.signal(0, &first, 1);
+        assert_eq!(first.now(), 0);
+        // The lighting in two lists, 1 -> 4 -> 5; and what is behind all of it, 5 -> 6 and 3 -> 7.
+        b.s.go(0, vec![of(b.copy(true, 1, 4), Part::Light)]);
+        b.s.go(0, vec![of(b.copy(true, 4, 5), Part::Light), b.copy(false, 5, 6), b.copy(false, 3, 7)]);
+        b.s.sent(0);
+        b.s.signal(0, &second, 1);
+        b.until("the shadow maps", || has()[3] == round);
+        std::thread::sleep(Duration::from_millis(3));
+        b.s.land();
+        assert_eq!((has(), second.now()), (vec![round, round, round, round, 0, 0, 0, 0], 0), "nothing of the lighting or behind it");
+        // SAFETY: as above.
+        unsafe { gate.Signal(u64::from(round)) }.unwrap();
+        b.until("all of it", || (first.now(), second.now()) == (1, 1));
+        assert_eq!(has(), [round; 8]);
+    }
+    b.until("all pairs back", || lock(&b.s.pairs).iter().all(|p| !p.begun));
+    // (See above: each queue has numbers of its own.)
+    let said: Vec<_> = b.gpu.complaints().into_iter().filter(|c| !c.contains("on another Command Queue")).collect();
+    assert_eq!(said, Vec::<String>::new());
+}
+
+/// Shadow maps nothing known comes behind go in the engine's order: in front of a list nobody knows, of a word that is written, of a present; and by themselves
+/// when nothing comes at all.
+#[test]
+fn shadow_maps_are_not_held_back_for_what_is_not_known() {
+    let Some(b) = Bench::new() else { return };
+    let shadows = |order: Order| match order {
+        Order::Run(o) => Order::Run(Open { part: Part::Shadows, ..o }),
+        _ => unreachable!(),
+    };
+    let word = Box::leak(Box::new(0u64));
+    for how in 0..5u32 {
+        let done = Arc::new(Word::default());
+        let n = how + 1;
+        b.put(&[n, 0, 0]);
+        // 0 -> 1, and behind it 1 -> 2.
+        b.s.go(0, vec![shadows(b.copy(false, 0, 1))]);
+        b.s.sent(0);
+        assert_eq!(lock(&b.s.cards[0].going).kept.len(), 1);
+        match how {
+            0 => b.s.go(0, vec![b.copy(false, 1, 2)]),
+            1 => b.s.go(0, vec![Order::Write { address: std::ptr::from_ref(word) as u64, value: 1 }, b.copy(false, 1, 2)]),
+            2 => {
+                assert!(b.s.shows_on(0).is_none());
+                b.s.go(0, vec![b.copy(false, 1, 2)]);
+            }
+            3 => {
+                b.s.join();
+                b.s.go(0, vec![b.copy(false, 1, 2)]);
+            }
+            _ => {
+                b.s.signal(0, &done, 1);
+                b.s.overdue();
+                assert_eq!(lock(&b.s.cards[0].going).kept.len(), 2, "not yet");
+                std::thread::sleep(HOLD);
+                b.s.overdue();
+            }
+        }
+        assert!(lock(&b.s.cards[0].going).kept.is_empty() && !b.s.holds.load(Acquire), "way {how}");
+        if how != 4 {
+            b.s.signal(0, &done, 1);
+        }
+        b.until("all of it", || done.now() == 1);
+        assert_eq!(b.has(3), if how == 4 { [n, n, 0] } else { [n; 3] }, "way {how}");
+    }
+    b.quiet();
+}
