@@ -104,6 +104,8 @@ pub struct Made {
     last: AtomicU32,
     /// The same for many draws in one call ([`super::runs`]), if somebody asked and there can be one.
     twin: OnceLock<Option<super::runs::Twin>>,
+    /// For tests: the same program in other forms.
+    forms: super::forms::Forms,
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -169,6 +171,11 @@ impl Made {
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
         let Some(State { state, used, sets, .. }) = self.there() else { return false };
+        if let Some(form) = self.forms.now() {
+            // SAFETY: a live list; the form stays as long as this pipeline.
+            unsafe { list.SetPipelineState(form) };
+            return true;
+        }
         let began = slow::begins();
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
         let set = || unsafe { list.SetPipelineState(state) };
@@ -277,6 +284,7 @@ impl Made {
             name,
             last: AtomicU32::new(0),
             twin: OnceLock::new(),
+            forms: super::forms::Forms::default(),
         }
     }
 }
@@ -959,6 +967,9 @@ impl Shared {
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
         made.finish(result);
+        if there && recipe.programs.first.stage == Stage::Compute {
+            made.forms.make(recipe.programs.first.hash, |code| recipe.make_of(&self.device, code, None, None));
+        }
         if there {
             lock(&self.there).push(made.clone());
         }

@@ -1140,6 +1140,9 @@ impl State {
         if let Some(clock) = clock::running() {
             tracing::info!("PC renderer: {}", clock.line());
         }
+        if let Some(line) = super::forms::turn() {
+            tracing::info!("PC renderer: {line}");
+        }
         if let Some(c) = self.r.space.cached().filter(|c| c.watched()) {
             let last = std::mem::take(&mut *self.unsaid.lock().unwrap_or_else(|e| e.into_inner()));
             tracing::info!("PC renderer: when the frame heaps last turned, the engine had not said it is done with {last}");
