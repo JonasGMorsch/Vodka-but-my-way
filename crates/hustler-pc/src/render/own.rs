@@ -18,12 +18,29 @@ use super::{pack, rays, translated};
 /// The programs AMD's cards are lost to.
 const AMDS: [(u64, Stage); 1] = [(0xbad0_1f53_f532_48e5, Stage::Compute)];
 
+/// The card the translator makes programs for ([`translated::Card`]).
+fn card([maker, device]: [u32; 2]) -> translated::Card {
+    if maker != 0x1002 {
+        // (NVIDIA's own forms; another maker keeps the AMD ones it had.)
+        return if maker == 0x10de { translated::Card::Nvidia } else { translated::Card::Amd };
+    }
+    if larp_shader::emit::rdna2_device(device) {
+        translated::Card::Rdna2
+    } else if super::created::is_rdna3(maker, device) {
+        translated::Card::Rdna3
+    } else if super::created::is_rdna4(maker, device) {
+        translated::Card::Rdna4
+    } else {
+        translated::Card::Amd
+    }
+}
+
 /// The name the start of the add-on for AMD looks for.
 fn family([maker, device]: [u32; 2]) -> &'static str {
-    match maker == 0x1002 {
-        true if larp_shader::emit::rdna2_device(device) => "rdna2",
-        true if super::created::is_rdna3(maker, device) => "rdna3",
-        true if super::created::is_rdna4(maker, device) => "rdna4",
+    match card([maker, device]) {
+        translated::Card::Rdna2 => "rdna2",
+        translated::Card::Rdna3 => "rdna3",
+        translated::Card::Rdna4 => "rdna4",
         _ => "other",
     }
 }
@@ -39,8 +56,8 @@ fn the_start_is_told_the_family() {
 #[derive(Default)]
 pub(super) struct Own {
     folder: Option<PathBuf>,
-    /// The card is an RX 6000.
-    rdna2: bool,
+    /// The card the translator is told ([`translated::for_card`]).
+    card: translated::Card,
 }
 
 impl Own {
@@ -49,11 +66,10 @@ impl Own {
         let ids = rays::ids(device);
         super::created::for_card(ids);
         // (The start of the add-on for AMD reads this line, to have the pack made for the card.)
-        let rdna2 = ids[0] == 0x1002 && larp_shader::emit::rdna2_device(ids[1]);
         tracing::info!(maker = format_args!("{:#06x}", ids[0]), device = format_args!("{:#06x}", ids[1]), "PC renderer: card family {}", family(ids));
         let wanted = wanted_for(ids[0], std::env::var("LARP_PC_RENDER_OWN").ok().as_deref());
         // (Without a place for them they are left out all the same: a card that is lost is worse than what they draw.)
-        Self { folder: wanted.then(|| folder.map_or_else(std::env::temp_dir, Path::to_owned).join("own")), rdna2 }
+        Self { folder: wanted.then(|| folder.map_or_else(std::env::temp_dir, Path::to_owned).join("own")), card: card(ids) }
     }
 
     /// The file of ours that is to run in the place of the pack's `hash`, whether it is there or not.
@@ -68,7 +84,7 @@ impl Own {
         // (The translator goes deep.)
         let code = std::thread::scope(|s| {
             let work = || {
-                translated::for_card(true, self.rdna2);
+                translated::for_card(self.card);
                 let shader = translated::translate(container)?;
                 let ours = Bindings::read(&translated::write(&shader)?)?;
                 if ours == *theirs { Ok(shader.dxil) } else { Err("it reads other things than the pack's".to_owned()) }
@@ -100,7 +116,35 @@ mod tests {
 
     fn at(name: &str) -> (PathBuf, Own) {
         let folder = std::env::temp_dir().join(format!("hustler_pc_own_{name}_{}", std::process::id()));
-        (folder.clone(), Own { folder: Some(folder), rdna2: false })
+        (folder.clone(), Own { folder: Some(folder), card: translated::Card::Rdna3 })
+    }
+
+    #[test]
+    fn the_translator_is_told_the_card() {
+        // RX 6800, RX 7900 XTX, RX 9070 XT, the RX 7600M XT, an APU, an unknown AMD id, an RTX and an Intel card.
+        let all = [
+            [0x1002, 0x73bf],
+            [0x1002, 0x744c],
+            [0x1002, 0x7550],
+            [0x1002, 0x73f0],
+            [0x1002, 0x164e],
+            [0x1002, 0xffff],
+            [0x10de, 0x2684],
+            [0x8086, 0x56a0],
+        ];
+        assert_eq!(
+            all.map(card),
+            [
+                translated::Card::Rdna2,
+                translated::Card::Rdna3,
+                translated::Card::Rdna4,
+                translated::Card::Rdna3,
+                translated::Card::Amd,
+                translated::Card::Amd,
+                translated::Card::Nvidia,
+                translated::Card::Amd,
+            ]
+        );
     }
 
     #[test]
