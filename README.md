@@ -88,6 +88,14 @@ Whatever you use: the rules are the same, and the person at the PC has the last 
 - The newest change (shadow maps beside the lighting) is a few hours old. By day and by night the order was checked command by command, but rain and indoors were not.
 - Linux and HDR are untested with these changes.
 
+## Take it: every project may port this
+
+**Everything here is available to every other repository:** other forks, other renderers, the projects this comes from. Take one switch, one fix or all of it. You do not have to ask.
+
+**All we want is the credit.** Name this project with a link, in the commit or in your credits, and say which piece you took. That is not about fame: it is the best way for us to see what really works on other PCs, and it directs what we work on next. If you can, [tell us](docs/my-way/CONTRIBUTE-BACK.md) how it did for you, also when it did nothing.
+
+For code the licence counts, GPL-3.0-or-later: keep the notices, and pass the source on. Methods, numbers and ideas are free for anybody. Much of this is other people's work: when you take such a piece, credit them as well ([MAP.md](docs/improvement-loop/MAP.md#not-ours) says whose it is).
+
 ## Whose work this is
 
 Most of the program is **not ours**. It is VODKA by skuzadev and contributors, larp which it comes from, Vodka Continued by ClemEsBot1 and contributors, and for the Radeon native renderer Hustler by CoinTosser and contributors in its AMD version by Macko. Open pull requests of others are in here as well. All names are in [MAP.md](docs/improvement-loop/MAP.md#not-ours) and in [the README of Vodka Continued](docs/VODKA-CONTINUED.md#credits). If yours is missing or wrong, open an issue and it is corrected.

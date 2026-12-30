@@ -12,6 +12,7 @@ This project lives from other PCs. A result of "no change on my card" is worth a
 | **a fault** | an issue with the form **Something is broken**, with the build, the renderer, the switches and the last 100 lines of the log |
 | **a change that helps or cures something** | a pull request to this repository, branch `main` |
 | **a finding without code, or a dead end** | a pull request that adds it to the page of its topic in `docs/my-way`, or an issue |
+| **a project of your own that took something from here** | please credit it with a link, and tell us in an issue (form **Finding or dead end**) which piece, on which PCs, and what it brought. That is how we learn what works |
 | **a change that has nothing to do with our work** | offer it to [Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) first: it reaches more people there, and comes to us with the next merge |
 
 ## Before you post
