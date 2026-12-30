@@ -345,7 +345,8 @@ function Read-Passes([string]$D) {
     foreach ($p in @((Read-Json "$D\run.json").passes)) {
         if (-not $p.document -or -not $p.capture_start_qpc_ns -or -not $p.capture_end_qpc_ns -or $p.status -eq 'failed') { continue }
         $f = [IO.Path]::ChangeExtension((Join-Path $D $p.document), 'csv'); if (-not (Test-Path -LiteralPath $f)) { continue }
-        $v = [double[]]@([IO.File]::ReadAllLines($f) | Select-Object -Skip 1 | Where-Object { $_ } | ForEach-Object { [double]$_.Split(',')[2] })
+        $rows = @([IO.File]::ReadAllLines($f) | Where-Object { $_ -and $_[0] -ne '#' }); $at = [array]::IndexOf($rows[0].Split(','), 'dt_ms'); if ($at -lt 0) { continue }     # (remarks, then the names of the columns)
+        $v = [double[]]@($rows | Select-Object -Skip 1 | ForEach-Object { [double]$_.Split(',')[$at] })
         @{ from = [long]([double]$p.capture_start_qpc_ns / 1e9 * $hz); to = [long]([double]$p.capture_end_qpc_ns / 1e9 * $hz); hz = $hz; frames = $v }
     }
 }
