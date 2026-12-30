@@ -838,6 +838,15 @@ fn waits_for_windows() -> bool {
     *WAITS.get_or_init(|| !std::env::var("LARP_PC_WINDOW_WAIT").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Whether what paints a film's bars is left out for a picture and a depth of these sizes. The engine draws it behind the upscaler, in texels of the
+/// larger picture, but onto the depth the scene was drawn with: of 1080 rows below a picture of 2160 the 104 of the bar at the top are the bar and 44
+/// more, which get the depth of a corner at twice its size. What reads the depth afterwards shows them as a strip below the bar, black or of an old
+/// picture. The interface draws the bars once more, over everything. `LARP_PC_BARS_DEPTH=1`: as the engine wants it.
+fn bars_miss([picture, depth]: [[u64; 2]; 2]) -> bool {
+    static AS_IT_WAS: super::live::Live = super::live::Live::new("LARP_PC_BARS_DEPTH");
+    (picture[0] > depth[0] || picture[1] > depth[1]) && AS_IT_WAS.get() != Some(1)
+}
+
 #[path = "transfer.rs"]
 mod transfer;
 use transfer::{Asking, Queries, Uploads};
@@ -1420,6 +1429,12 @@ impl Recorder {
                 r.why(&why);
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (targets)", None, None, None);
+                return;
+            }
+            // (The colours are bound first and the depth last.)
+            let size = |b: Option<&Bound>| b.map_or([0; 2], |b| [b.tex.title.width, b.tex.title.height.into()]);
+            if self.program.as_ref().is_some_and(|(_, p)| p.paints_the_bars()) && bars_miss([size(self.bound.first()), size(self.bound.last())]) {
+                self.write_down(Pipe::Graphics, "LEFT OUT (a film's bars)", None, None, None);
                 return;
             }
             let (made, quad) = made;

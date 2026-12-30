@@ -101,8 +101,12 @@ pub(super) fn watch(file: &Path) {
 mod tests {
     use super::*;
 
+    /// There is one file for all switches: these tests write it one at a time.
+    static FILE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_switch_asked_for_late_is_as_the_file_said_before() {
+        let _one = FILE.lock().unwrap_or_else(PoisonError::into_inner);
         static LATE: Live = Live::new("LARP_PC_TEST_LIVE_LATE");
         set("LARP_PC_TEST_LIVE_LATE=0");
         assert_eq!(LATE.get(), Some(0));
@@ -112,6 +116,7 @@ mod tests {
 
     #[test]
     fn a_switch_follows_the_file_and_falls_back() {
+        let _one = FILE.lock().unwrap_or_else(PoisonError::into_inner);
         static ONE: Live = Live::new("LARP_PC_TEST_LIVE_ONE");
         static TWO: Live = Live::new("LARP_PC_TEST_LIVE_TWO");
         assert_eq!((ONE.get(), TWO.get()), (None, None));
