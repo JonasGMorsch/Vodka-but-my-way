@@ -447,8 +447,12 @@ pub fn run(
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
-    // SAFETY: the hash is of this mapped image and the title has not started.
-    unsafe { crate::record_room::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
+    if !direct {
+        // SAFETY: the hash is of this mapped image and the title has not started.
+        // (The direct renderer patches the title's record and pool functions itself, so the usual renderer's hooks
+        // cannot match their original bytes there; the old layer skipped them in that mode too.)
+        unsafe { crate::record_room::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
+    }
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     if !direct {
