@@ -19,6 +19,8 @@ It holds all the code, the tools, the test results, the dead ends and the instru
 
 ![Real fps, 1% low and 0.1% low of the official 1.1.3 and both renderers here](docs/my-way/charts/whole.svg)
 
+*(Chart and table are from 28 December. The builds of the 29th are faster and need less RAM; both are renewed after the next full round of runs.)*
+
 The same drive through the city on the same PC, real frames only (generated ones left out), processor held at 2.3 GHz on purpose, 1920x1088 to 3840x2160, 28 December:
 
 | | official 1.1.3 | here, usual renderer | here, Radeon native renderer |
@@ -28,6 +30,9 @@ The same drive through the city on the same PC, real frames only (generated ones
 | 0.1% low | 10.9 | 21.2 | **26.1** |
 | frames over 50 ms in three laps | 326 | 1 | **0** |
 | processor time a frame | 591 ms | 468 ms | **365 ms** |
+| RAM the start takes from the PC | 17.2 GB | 20.7 GB | 19.6 GB; **14.3 GB** on 29 December |
+
+**RAM is counted for the whole PC,** before and after the start, because Task Manager's list of programs leaves large pages out. The Radeon native renderer now takes about 3 GB less than the official release; the usual renderer still takes more, which is a weak spot of ours. **16 GB PCs: close, not there yet.** 14.3 GB and Windows itself do not fit into 16 without the page file, and nobody has tried it. [If you have such a PC, please do](docs/my-way/CONTRIBUTE-BACK.md).
 
 After that came FSR 4.1 (a better picture that costs more), and then, each measured against the build before it with six laps:
 

@@ -6,6 +6,8 @@ All on **one PC**: Radeon RX 6800 16 GB, Xeon E5-2696 v3 (18 cores, 36 threads),
 
 ![Real fps, 1% low and 0.1% low of the official 1.1.3 and both renderers here](charts/whole.svg)
 
+*(From 28 December. Later builds are faster; this is renewed after the next full round of runs.)*
+
 VIrage 0.7.3.post1, the `fast-drive` route by day, 1920x1088 to 3840x2160, XeSS 2x, warm caches, three starts each, 28 December.
 
 | | official 1.1.3 | here, usual renderer | here, Radeon native renderer | native against official |
@@ -21,6 +23,22 @@ VIrage 0.7.3.post1, the `fast-drive` route by day, 1920x1088 to 3840x2160, XeSS 
 | RAM the start adds on the PC | 17.2 GB | 20.7 GB | 19.6 GB, or **15.0** | see below |
 
 The official release uses its usual renderer here too, because it keeps its own native one closed on RX 6000. So the first two columns compare like with like. **The usual renderer here takes 3 to 4 GB more RAM than the release: a weak spot of ours.** The 15.0 GB are the Radeon native renderer with `LARP_LARGE_HEAP_MB=1024`, measured later, at 34.5 fps. The middle column was flown ten hours after the others.
+
+### RAM, by itself
+
+What the start of the game takes from the whole PC, large pages included. 64 GB PC, to 3840x2160.
+
+| | RAM | |
+|---|---|---|
+| official 1.1.3 | 17.2 GB | 28 December |
+| here, usual renderer | 20.7 GB | 28 December, with 6 GB in large pages |
+| here, Radeon native renderer | 19.6 GB | 28 December, with 6 GB in large pages |
+| the same, `LARP_LARGE_HEAP_MB=1024` | 15.0 GB | 28 December: as fast |
+| builds of 29 December | 13.8 to **14.3 GB** | three laps each; the last with a quick build |
+
+The card's own memory: 12.8 of 16 GB on 29 December.
+
+**For a PC with 16 GB this is close and not enough yet.** Windows needs some GB as well, so part of it goes to the page file. How that plays is **not measured**: our PC has 64 GB, and some stores are larger there than they would be on yours. What to try: [MEMORY.md](MEMORY.md).
 
 ## The processor side: for every card
 
