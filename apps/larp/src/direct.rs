@@ -32,6 +32,7 @@ fn wishes() -> Wishes {
     let rate = *RATE.get_or_init(|| SETTINGS.iter().find(|s| s.key == "frame_rate").map(|s| s.target));
     Wishes {
         drawn_part: stands_at(Target::UpscalerScale).map(|v| v as f32),
+        own_upscaler: stands_at(Target::Upscaler) == Some(0.0),
         sharpening: stands_at(Target::Sharpening).filter(|&v| v > 0.0).map(|v| v as f32),
         between: stands_at(Target::FrameGeneration).is_some_and(|v| v >= 1.0),
         by_intel: stands_at(Target::FrameGenerator) == Some(3.0),
