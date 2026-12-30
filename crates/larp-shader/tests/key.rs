@@ -776,6 +776,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/meshexact.rs", "module", "MISMATCHED", Diagnostics),
     ("emit/mod.rs", "loop_limit", "LIMIT", EnvCache("LARP_SHADER_LOOP_LIMIT")),
     ("emit/mod.rs", "loop_report", "ON", EnvCache("LARP_LOOP_REPORT")),
+    ("emit/mod.rs", "mesh_once", "ON", EnvCache("LARP_MESH_ONCE")),
     ("emit/mod.rs", "module", "RX_9000", Setting("rx9000")),
     ("emit/mod.rs", "shader_opt", "PASSES", EnvCache("LARP_SHADER_OPT")),
     ("emit/mod.rs", "kills_go_on_read", "ASKED", EnvCache("LARP_KILLS_GO_ON")),

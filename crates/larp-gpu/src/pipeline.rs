@@ -2848,6 +2848,7 @@ mod blobs;
 pub(crate) mod evidence;
 pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;
+pub(crate) mod entry;
 pub(crate) mod host;
 pub(crate) mod samplers;
 pub(crate) mod headroom;
