@@ -19,6 +19,8 @@ pub(crate) enum On {
     Textures,
     /// A texture of the files gets its memory on the card.
     Making,
+    /// It has to wait for a new heap: none had room, and none was made ahead. (Part of [`On::Making`].)
+    Room,
     /// A texture the engine draws into is made at its first use.
     Targets,
     /// Memory is shown to the card.
@@ -41,10 +43,11 @@ pub(crate) enum On {
     Driver,
 }
 
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 14] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
+    "making memory for textures",
     "making what is drawn into",
     "mapping memory",
     "making memory for that",
@@ -165,7 +168,9 @@ fn stopped(long: &Long) {
     static TOLD: AtomicU64 = AtomicU64::new(0);
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     if TOLD.fetch_add(1, Relaxed) < STOPS {
-        tracing::warn!("PC renderer: the picture stood still: {long}");
+        // (Whether the card was full is the first question. What is read here is from after the frame.)
+        let memory = super::card::memory().map_or_else(String::new, |m| format!("; {}", super::card::memory_line(m)));
+        tracing::warn!("PC renderer: the picture stood still: {long}{memory}");
     }
     let Some(file) = &*MARK else { return };
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);

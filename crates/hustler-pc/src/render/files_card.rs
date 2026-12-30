@@ -50,6 +50,17 @@ fn spare_count(kind: usize) -> usize {
     });
     SET[kind]
 }
+/// So many of either while the card is short of memory, with `LARP_PC_SPARES_WHEN_SHORT=1` (40 MiB in all). Without it there are none then, and every texture
+/// that finds no room makes a heap itself: on a full card Windows has to put something away first, and whoever waits for the texture waits for that.
+const SPARES_SHORT: [usize; 2] = [2, 1];
+fn spares_wanted(kind: usize, short: bool) -> usize {
+    static KEEPS: super::live::Live = super::live::Live::new("LARP_PC_SPARES_WHEN_SHORT");
+    match short {
+        false => spare_count(kind),
+        true if KEEPS.get() == Some(1) => SPARES_SHORT[kind].min(spare_count(kind)),
+        true => 0,
+    }
+}
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
 /// Textures that move at a time, and their bytes; the same when the card is short of memory.
@@ -628,7 +639,10 @@ impl Card {
                 Some(heap) => heap,
                 None => {
                     self.counts.at_once.fetch_add(1, Relaxed);
-                    self.heap(size)?
+                    let began = Instant::now();
+                    let heap = self.heap(size);
+                    slow::spent(On::Room, began.elapsed());
+                    heap?
                 }
             };
             let new = Some(Heap { heap, bytes: size, used: 0, stretches: Stretches::of(size), of: BTreeMap::new(), empty: Some(Instant::now()), closing: None, rests: None });
@@ -662,11 +676,12 @@ impl Card {
             let wanting = {
                 let mut spares = lock(&self.spares);
                 loop {
-                    let wanting = if self.short.load(Relaxed) { None } else { (0..2).rev().find(|&k| spares[k].len() < spare_count(k)) };
+                    let short = self.short.load(Relaxed);
+                    let wanting = (0..2).rev().find(|&k| spares[k].len() < spares_wanted(k, short));
                     if wanting.is_some() {
                         break wanting;
                     }
-                    if self.short.load(Relaxed) {
+                    if short && (0..2).any(|k| spares[k].len() > spares_wanted(k, short)) || short && spares_wanted(0, short) == 0 {
                         break None;
                     }
                     spares = self.wants_spares.wait(spares).unwrap_or_else(|e| e.into_inner());
@@ -680,7 +695,17 @@ impl Card {
                 }
                 // (Short of memory, or the card would not: later.)
                 _ => {
-                    let gone = std::mem::take(&mut *lock(&self.spares));
+                    let gone: Vec<_> = {
+                        let mut spares = lock(&self.spares);
+                        let short = self.short.load(Relaxed);
+                        let refused = wanting.is_some();
+                        let mut gone = Vec::new();
+                        for k in 0..2 {
+                            let keep = if refused { 0 } else { spares_wanted(k, short).min(spares[k].len()) };
+                            gone.extend(spares[k].split_off(keep));
+                        }
+                        gone
+                    };
                     drop(gone);
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -1370,10 +1395,10 @@ impl Worker {
             card.wants_spares.notify_one();
         }
         // (One of the usual size is as good as a new one.)
-        if !short {
+        {
             let mut spares = lock(&card.spares);
             gone.retain(|h: &Heap| {
-                let Some(k) = (0..2).find(|&k| h.bytes == HEAP[k] && spares[k].len() < spare_count(k)) else { return true };
+                let Some(k) = (0..2).find(|&k| h.bytes == HEAP[k] && spares[k].len() < spares_wanted(k, short)) else { return true };
                 spares[k].push(h.heap.clone());
                 false
             });
