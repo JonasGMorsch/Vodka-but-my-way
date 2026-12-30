@@ -107,6 +107,8 @@ both, and 192 B with join edges. Profiles: the sum of waves per SIMD over the 65
 pass goes from 170 to 162 VGPRs, 5 to 6 waves). Pixel programs: none of 3,400 measured, including the
 2,500 largest, spill.
 
+> **Correction, 29 December:** the waves in this page were counted with registers handed out in steps of 8. On RDNA 2 a wave of 32 gets them in steps of 16 (a wave of 64 in steps of 8), so the sums 427 and 482 and "5 to 6 waves" are too high in places. The registers and spills are as measured. The right count is in `scripts/improve/direct/regs.py`; what waves are worth is in [SHADERS.md](../my-way/SHADERS.md).
+
 In game, each profile entry was checked with a shadow test: the candidate translation and the current
 one run on the same bound inputs and their output textures are compared byte for byte (39,681 SAME and
 0 DIFFERENT over 20 programs with fast math; 24,078 and 7,599 SAME for the earlier lists). Every

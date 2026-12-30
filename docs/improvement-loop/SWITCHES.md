@@ -93,6 +93,9 @@ Most can be turned while the game runs: `loop.ps1 laps "A:" "B:LARP_PC_SORT=0"`.
 |---|---|---|
 | `LARP_PC_SORT` * | off | `64`: 0.55 fps |
 | `LARP_PC_RUNS` * (needs `LARP_PC_RUNS_FILE`) | on | Joined draws: 31.1 without in the same session where all else was equal; 0.3 to 0.5 fps on average |
+| `LARP_PC_UPSCALE_BESIDE` | off | FSR on a queue of its own, beside the first draws of the next frame: 33.6 to 34.3 fps, 1% low 28.1 to 29.0, card 182 to 187 W (29 December). [How](../my-way/GPU-FRAME.md) |
+| `LARP_PC_SHADOWS_BESIDE` | off | Shadow maps beside the first of the lighting: 34.2 to 34.6 fps, 1% low 29.1 to 30.0 (29 December). Rain and indoors not looked at |
+| `LARP_PC_ASLEEP` * | off | `2`: programs for reflections with nothing to do are not sent: 0.86 ms less on the card (29 December) |
 | `LARP_PC_RAYS_BESIDE`, `LARP_PC_RAYS_SPLIT`, `LARP_PC_RAYS_EARLY`, `LARP_PC_RAYS_AHEAD` * | on | Rays' structures on a queue of their own. `0` if the card is lost |
 | `LARP_PC_WAIT_PROGRAMS`, `LARP_PC_WAIT_COPIES`, `LARP_PC_WAIT_ENDS`, `LARP_PC_HOME_SHADING` | the shorter waits | The card waits only for what it must |
 | `LARP_PC_KNOWN_BUFFERS`, `LARP_PC_KNOWN_FRAMES`, `LARP_PC_KNOWN_PAGES`, `LARP_PC_KEEP_CELLS` | on | Only new bytes go up |
