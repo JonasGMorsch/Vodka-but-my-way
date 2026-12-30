@@ -59,7 +59,7 @@ pub use script_report::report_script_faults;
 pub use after::call_after;
 #[cfg(windows)]
 pub use large_code::{large_memory, lock_pages_allowed};
-pub use detour::{DetourError, call_site, call_stub, detour, jump_site, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, jump_site, near_data, patch, patch_data, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

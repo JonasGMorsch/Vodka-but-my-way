@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Empty a heap only when each of its textures has a stretch in the others (awwab12).
 //! The card's side of the files' textures (`docs/PC_RENDER.md`, "The files' textures"): memory for them, the textures ([`Tex`]), room in which the
 //! processor lays their rows out ([`Card::lay`]), and the queue that copies those ([`Worker`]).
 //!
@@ -48,6 +49,41 @@ fn spare_count(kind: usize) -> usize {
         out
     });
     SET[kind]
+}
+/// So many of either while the card is short of memory, with `LARP_PC_SPARES_WHEN_SHORT=1` (40 MiB in all). Without it there are none then, and every texture
+/// that finds no room makes a heap itself: on a full card Windows has to put something away first, and whoever waits for the texture waits for that.
+const SPARES_SHORT: [usize; 2] = [2, 1];
+fn spares_wanted(kind: usize, short: bool) -> usize {
+    static KEEPS: super::live::Live = super::live::Live::new("LARP_PC_SPARES_WHEN_SHORT");
+    match short {
+        false => spare_count(kind),
+        true if KEEPS.get() == Some(1) => SPARES_SHORT[kind].min(spare_count(kind)),
+        true => 0,
+    }
+}
+/// `LARP_PC_HOLD_MIB=<n>`, to test with: so much of the card's memory is taken at the start and never used or given back, as if another program had it. What
+/// a full card does to the game cannot be seen otherwise where it is not full (a browser is enough for that on a card of 16 GB).
+fn hold(device: &ID3D12Device) {
+    let Some(mib) = std::env::var("LARP_PC_HOLD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) else { return };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: 64 << 20,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        ..Default::default()
+    };
+    let mut held = 0;
+    for _ in 0..mib.div_ceil(64) {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a plain creation.
+        if unsafe { device.CreateHeap(&desc, &mut heap) }.is_err() {
+            break;
+        }
+        let Some(heap) = heap else { break };
+        super::card::stays(device, &heap, true);
+        std::mem::forget(heap);
+        held += 64;
+    }
+    tracing::warn!("PC renderer: {held} MiB of the card's memory are held for a test (LARP_PC_HOLD_MIB)");
 }
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
@@ -146,7 +182,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What nobody has of a heap, in stretches that do not touch.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Stretches {
     free: BTreeMap<u64, u64>,
     longest: u64,
@@ -189,6 +225,12 @@ impl Stretches {
     }
 }
 
+/// Whether there is a stretch for each of these in the heaps `others`, dealt out as [`Card::take`] does. (That enough is free in all says little: it
+/// may lie in short stretches. What finds none gets a new heap, which is the emptiest then and is chosen next, and so on for good.)
+fn all_fit(sizes: &[u64], mut others: Vec<Stretches>) -> bool {
+    sizes.iter().all(|&bytes| others.iter_mut().any(|s| s.take(bytes).is_some()))
+}
+
 struct Heap {
     heap: ID3D12Heap,
     bytes: u64,
@@ -202,6 +244,17 @@ struct Heap {
     closing: Option<Instant>,
     /// That came to nothing, then.
     rests: Option<Instant>,
+}
+
+impl Heap {
+    /// How long the stretches of its textures are: up to where the next one or a free one begins. (What nobody has any more does not move.)
+    fn taken(&self) -> Vec<u64> {
+        let ends = |at: u64| {
+            let next = self.of.range(at + 1..).next().map_or(self.bytes, |(&n, _)| n);
+            self.stretches.free.range(at..).next().map_or(next, |(&f, _)| f.min(next))
+        };
+        self.of.iter().filter(|(_, t)| t.strong_count() > 0).map(|(&at, _)| ends(at) - at).collect()
+    }
 }
 
 /// A stretch of a heap: of which kind and number, where, and how long.
@@ -551,6 +604,7 @@ impl Card {
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
+            hold(device);
             Ok(Arc::new(Card {
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
@@ -610,7 +664,10 @@ impl Card {
                 Some(heap) => heap,
                 None => {
                     self.counts.at_once.fetch_add(1, Relaxed);
-                    self.heap(size)?
+                    let began = Instant::now();
+                    let heap = self.heap(size);
+                    slow::spent(On::Room, began.elapsed());
+                    heap?
                 }
             };
             let new = Some(Heap { heap, bytes: size, used: 0, stretches: Stretches::of(size), of: BTreeMap::new(), empty: Some(Instant::now()), closing: None, rests: None });
@@ -634,7 +691,9 @@ impl Card {
         // SAFETY: a plain creation.
         unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a heap for textures"))?;
         slow::span(began, "a heap for textures", || format!(" of {} KB", size >> 10));
-        heap.ok_or("no heap for textures".into())
+        let heap = heap.ok_or("no heap for textures")?;
+        super::card::goes_first(&self.device, &heap);
+        Ok(heap)
     }
 
     /// Makes heaps before somebody wants them, until the process ends: Windows and the driver make one at a time, 32 MiB in about 6 ms, and whoever
@@ -644,11 +703,12 @@ impl Card {
             let wanting = {
                 let mut spares = lock(&self.spares);
                 loop {
-                    let wanting = if self.short.load(Relaxed) { None } else { (0..2).rev().find(|&k| spares[k].len() < spare_count(k)) };
+                    let short = self.short.load(Relaxed);
+                    let wanting = (0..2).rev().find(|&k| spares[k].len() < spares_wanted(k, short));
                     if wanting.is_some() {
                         break wanting;
                     }
-                    if self.short.load(Relaxed) {
+                    if short && (0..2).any(|k| spares[k].len() > spares_wanted(k, short)) || short && spares_wanted(0, short) == 0 {
                         break None;
                     }
                     spares = self.wants_spares.wait(spares).unwrap_or_else(|e| e.into_inner());
@@ -662,7 +722,17 @@ impl Card {
                 }
                 // (Short of memory, or the card would not: later.)
                 _ => {
-                    let gone = std::mem::take(&mut *lock(&self.spares));
+                    let gone: Vec<_> = {
+                        let mut spares = lock(&self.spares);
+                        let short = self.short.load(Relaxed);
+                        let refused = wanting.is_some();
+                        let mut gone = Vec::new();
+                        for k in 0..2 {
+                            let keep = if refused { 0 } else { spares_wanted(k, short).min(spares[k].len()) };
+                            gone.extend(spares[k].split_off(keep));
+                        }
+                        gone
+                    };
                     drop(gone);
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -704,7 +774,15 @@ impl Card {
             // (Some is lost where the others have it in short stretches.)
             let fits = |h: &Heap| h.used <= h.bytes / 4 * 3 && h.used + h.used / 4 <= free - (h.bytes - h.used);
             let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
-            if let Some(h) = heaps.iter_mut().flatten().filter(|h| h.closing.is_none() && h.used > 0 && fits(h) && rested(h)).min_by_key(|h| h.used) {
+            let open = |h: &Heap| h.closing.is_none();
+            let mut some: Vec<(u64, usize)> =
+                (heaps.iter().enumerate()).filter_map(|(n, h)| h.as_ref().filter(|h| open(h) && h.used > 0 && fits(h) && rested(h)).map(|h| (h.used, n))).collect();
+            some.sort_unstable();
+            let chosen = some.into_iter().map(|(_, n)| n).find(|&n| {
+                let others = heaps.iter().enumerate().filter(|&(o, _)| o != n).filter_map(|(_, h)| h.as_ref().filter(|h| open(h)).map(|h| h.stretches.clone()));
+                heaps[n].as_ref().is_some_and(|h| all_fit(&h.taken(), others.collect()))
+            });
+            if let Some(h) = chosen.and_then(|n| heaps[n].as_mut()) {
                 h.closing = Some(Instant::now());
                 moves.extend(h.of.values().cloned());
             }
@@ -1344,10 +1422,10 @@ impl Worker {
             card.wants_spares.notify_one();
         }
         // (One of the usual size is as good as a new one.)
-        if !short {
+        {
             let mut spares = lock(&card.spares);
             gone.retain(|h: &Heap| {
-                let Some(k) = (0..2).find(|&k| h.bytes == HEAP[k] && spares[k].len() < spare_count(k)) else { return true };
+                let Some(k) = (0..2).find(|&k| h.bytes == HEAP[k] && spares[k].len() < spares_wanted(k, short)) else { return true };
                 spares[k].push(h.heap.clone());
                 false
             });
@@ -1538,6 +1616,22 @@ mod tests {
         assert_eq!(pace.picks(MOST, [(2, true, 85 << 20), (3, true, 1 << 20)].into_iter()), [true, false]);
     }
 
+    #[test]
+    fn what_has_no_stretch_elsewhere_stays_where_it_is() {
+        // Two heaps of 16 with 6 free each, in stretches of 3: 12 are free, and none of them takes 4.
+        let torn = || {
+            let mut s = Stretches::of(16);
+            assert_eq!([3, 5, 3, 5].map(|n| s.take(n)), [Some(0), Some(3), Some(8), Some(11)]);
+            s.give(0, 3);
+            s.give(8, 3);
+            s
+        };
+        assert!(!all_fit(&[4], vec![torn(), torn()]));
+        assert!(all_fit(&[3, 3, 3, 3], vec![torn(), torn()]));
+        assert!(!all_fit(&[3, 3, 3, 3, 1], vec![torn(), torn()]));
+        assert!(all_fit(&[], Vec::new()) && !all_fit(&[1], Vec::new()));
+    }
+
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {
         let mut done = Vec::new();
         loop {
@@ -1674,6 +1768,32 @@ mod tests {
                 assert!(card.read(t, l, level).expect("read") == pieces[&(level, 0)], "level {level}");
             }
         }
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    /// Two textures of 5.4 MiB lie in each heap of 16, and a third fits nowhere: a third of the memory is free and none of it is of use. All stay where
+    /// they are. (They moved into new heaps again and again.)
+    #[test]
+    fn what_fits_nowhere_else_does_not_move() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let mut worker = Worker::default();
+        // (11 MiB each: two in a heap of 32, and 10 free that take none. Those of 2,048 by 2,048 lie six in a heap here and leave nothing.)
+        let k = described(3, 3072, 2816, 1, 12, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let all: Vec<_> = (0..20).map(|_| Tex::new(&card, &k, &l, 0)).collect();
+        for (n, t) in all.iter().enumerate() {
+            card.send(Job { handle: n as u64, into: t.clone(), uploads: Vec::new(), kept: None, since: Instant::now() });
+        }
+        let (began, mut moved) = (Instant::now(), 0);
+        while began.elapsed() < Duration::from_secs(3) {
+            worker.turn(&card, &mut |d| moved += usize::from(matches!(d, Done::Moved(_))));
+            worker.wait(&card);
+        }
+        println!("{moved} moved: {}", card.line());
+        assert!(all.iter().all(|t| t.there().is_some()) && card.memory().1 >= 2 * HEAP[1], "{}", card.line());
+        assert_eq!((moved, card.counts.emptied.load(Relaxed)), (0, 0), "{}", card.line());
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 

@@ -219,6 +219,10 @@ pub unsafe fn detour(
 /// to `hook`: to the hook itself where it is in reach, else to a relay
 /// (`jmp [rip+0]; <hook>`) in a page of ours near `target`.
 fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
+    reach_with(&System, target, hook)
+}
+
+fn reach_with(memory: &impl Memory, target: usize, hook: usize) -> Result<i32, DetourError> {
     let aim = |to: usize| i32::try_from(to as i64 - (target + 5) as i64).ok();
     if let Some(jump) = aim(hook) {
         return Ok(jump);
@@ -239,16 +243,8 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     let mut code = Vec::with_capacity(JUMP_LEN);
     code.extend_from_slice(&JUMP);
     code.extend_from_slice(&(hook as u64).to_le_bytes());
-    // SAFETY: our page, executable whenever a detour in it can run.
-    unsafe {
-        let mut old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(DetourError::Protect(page));
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
-    }
+    // SAFETY: our unused slot. Only publish it after protection and cache flush succeed.
+    unsafe { write_code(memory, relay, &code, Some(PAGE_EXECUTE_READ)) }?;
     pages[index].1 = used + SLOT;
     Ok(jump)
 }
@@ -350,6 +346,28 @@ pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
 pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
     // SAFETY: as this function's contract.
     unsafe { patch_with(&System, target, old, new) }
+}
+
+/// Writes `new` over the bytes `old` of the title's constant data at `target`. (Not [`patch`]: that asks for memory that may be run, which Windows refuses for
+/// the pages of an image that hold data.) On an error the data is as it was, or readable and writable with the new bytes in it.
+///
+/// # Safety
+/// `target` is mapped data of the title's that no thread reads or writes meanwhile (before the title runs), and `new` may stand there.
+pub unsafe fn patch_data(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
+    let len = old.len();
+    if len == 0 || new.len() != len {
+        return Err(DetourError::Length(new.len()));
+    }
+    // SAFETY: mapped, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let before = [PAGE_WRITECOPY, PAGE_READWRITE].into_iter().find_map(|to| System.protect(target, len, to)).ok_or(DetourError::Protect(target))?;
+    // SAFETY: mapped, by contract, and writable now.
+    unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len) };
+    System.protect(target, len, before).map(|_| ()).ok_or(DetourError::Stuck(target))
 }
 
 unsafe fn patch_with(memory: &impl Memory, target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
@@ -454,6 +472,24 @@ mod tests {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
 
     #[test]
+    fn constant_data_of_an_image_is_changed_and_stays_closed() {
+        static DATA: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        let at = std::hint::black_box(DATA.as_ptr()) as usize;
+        // SAFETY: our own constant, which this test alone reads.
+        let read = || unsafe { (at as *const [u8; 12]).read_volatile() };
+        let other = [7; 12];
+        // SAFETY: as above.
+        assert!(matches!(unsafe { patch_data(at, &other, &[0; 12]) }, Err(DetourError::OtherCode(_))));
+        assert_eq!(read()[0], 1);
+        // SAFETY: as above.
+        unsafe { patch_data(at, &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], &[0; 12]) }.expect("written");
+        assert_eq!(read(), [0; 12]);
+        // (The page says what it said before: read only.)
+        let was = System.protect(at, 12, 0x02).expect("a protection");
+        assert_eq!(was, 0x02);
+    }
+
+    #[test]
     fn stubs_of_any_length_get_room_of_their_own() {
         const NOPS: [u8; 5] = [0x90; 5];
         // SAFETY: a fresh page of ours: `nop` five times and `ret`, for each stub.
@@ -538,6 +574,14 @@ mod tests {
             if !stuck {
                 assert_eq!(left(), PAGE_EXECUTE_READ, "{fail:?}");
             }
+        }
+        // A distant destination requires a relay. A close or flush failure must
+        // be reported before the caller can use its displacement.
+        start();
+        for fail in [&[1][..], &[2]] {
+            let result = reach_with(&Failing::at(fail), page, page ^ (1usize << 40));
+            assert!(matches!(result, Err(DetourError::Finish(_))), "{fail:?}: {result:?}");
+            assert_eq!((bytes(), left()), (OLD, PAGE_EXECUTE_READ));
         }
         // The call of a stub: what fails first is the stub's own room, then the site.
         let stub = [0xb8, 1, 0, 0, 0, 0xc3];

@@ -4,11 +4,27 @@ All on **one PC**: Radeon RX 6800 16 GB, Xeon E5-2696 v3 (18 cores, 36 threads),
 
 ## The whole, against the official release
 
-![Real fps, 1% low and 0.1% low of the official 1.1.3 and both renderers here](charts/whole.svg)
+![Real fps, 1% low and 0.1% low of the official 1.1.4 and both renderers here](charts/whole.svg)
 
-*(From 28 December. Later builds are faster; this is renewed after the next full round of runs.)*
+VIrage 0.7.3.post1, the last 45 s of `fast-drive` by day, 1920x1088 to 3840x2160, FSR 4.1.2 and XeSS 2x on all sides, warm caches, 30 December. Official 1.1.4 as downloaded: four starts, 22.7 to 22.9 fps. Ours, on the same 1.1.4, by turns: two starts each, 30.3 and 30.4, 35.3 and 35.5.
 
-VIrage 0.7.3.post1, the `fast-drive` route by day, 1920x1088 to 3840x2160, XeSS 2x, warm caches, three starts each, 28 December.
+| | official 1.1.4 | here, usual renderer | here, Radeon native renderer | native against official |
+|---|---|---|---|---|
+| real fps | 22.8 | 30.4 | **35.4** | +55% |
+| 1% low | 13.7 | 24.9 | **30.2** | 2.2 times |
+| 0.1% low | 10.9 | 20.0 | **27.9** | 2.6 times |
+| longest frame, worst of all laps | 157 ms | 55 ms | **36 ms** | a quarter |
+| frames over 50 ms a lap | 90 | 0.5 | **0** | none left |
+| processor time a frame | 561 ms | 461 ms | **342 ms** | -39% |
+| processor power | 94 W | 96 W | 95 W | the same, for half as many frames again |
+| card power | 157 W | 174 W | 191 W | it waits less |
+| RAM the start adds on the PC | 15.4 GB | 20.7 GB | **14.2 GB** | -1.2 GB |
+
+(The card's power limit was 15% higher than on 28 December, for all three.)
+
+### The same two days before, on 1.1.3
+
+Three starts each, 28 December, before we took FSR 4.1 (a finer picture that costs more).
 
 | | official 1.1.3 | here, usual renderer | here, Radeon native renderer | native against official |
 |---|---|---|---|---|
@@ -22,7 +38,7 @@ VIrage 0.7.3.post1, the `fast-drive` route by day, 1920x1088 to 3840x2160, XeSS 
 | card power | 151 W | 159 W | 169 W | it waits less |
 | RAM the start adds on the PC | 17.2 GB | 20.7 GB | 19.6 GB, or **15.0** | see below |
 
-The official release uses its usual renderer here too, because it keeps its own native one closed on RX 6000. So the first two columns compare like with like. **The usual renderer here takes 3 to 4 GB more RAM than the release: a weak spot of ours.** The 15.0 GB are the Radeon native renderer with `LARP_LARGE_HEAP_MB=1024`, measured later, at 34.5 fps. The middle column was flown ten hours after the others.
+The official release uses its usual renderer here too, because it keeps its own native one closed on RX 6000 (as of 1.1.3; its 1.1.4 did the same in our runs). So the first two columns compare like with like. **The usual renderer here takes 3 to 5 GB more RAM than the release: a weak spot of ours.** The 15.0 GB are the Radeon native renderer with `LARP_LARGE_HEAP_MB=1024`, measured later, at 34.5 fps. The middle column was flown ten hours after the others.
 
 ### RAM, by itself
 
@@ -34,7 +50,8 @@ What the start of the game takes from the whole PC, large pages included. 64 GB 
 | here, usual renderer | 20.7 GB | 28 December, with 6 GB in large pages |
 | here, Radeon native renderer | 19.6 GB | 28 December, with 6 GB in large pages |
 | the same, `LARP_LARGE_HEAP_MB=1024` | 15.0 GB | 28 December: as fast |
-| builds of 29 December | 13.8 to **14.3 GB** | three laps each; the last with a quick build |
+| builds of 29 December | 13.8 to 14.3 GB | three laps each; the last with a quick build |
+| **30 December, on 1.1.4** | **14.2 GB** | two laps; the official 1.1.4 takes 15.4, our usual renderer 20.7 |
 
 The card's own memory: 12.8 of 16 GB on 29 December.
 
@@ -65,6 +82,7 @@ Each line against the build before it, on the same laps. Six laps, three a side,
 | 29 Dec | a third of the draw calls (3,301 to 939 in one frame); reflection programs with nothing to do are not sent | 32.5 to 33.6 | 28.1 to 29.0 | 179 to 184 W |
 | 29 Dec | FSR runs beside the first draws of the next frame (quick build) | 33.6 to 34.3 | 28.1 to 29.0 | 182 to 187 W |
 | 29 Dec | shadow maps drawn beside the first of the lighting (quick build, clock not held) | 34.2 to 34.6 | 29.1 to 30.0 | 186 to 188 W |
+| 30 Dec | nine shorter light and ray programs (full build, two laps a side) | 34.9 to 35.0: no difference | 29.8 to 29.2 | 189, 189 W |
 
 These start below the 34.4 above because FSR 4.1 came in between: a finer picture that cost about 2.8 ms more a frame at first, 0.4 ms less since we shortened its programs. Laps of different sessions differ a little, so the lines do not chain exactly.
 
@@ -78,7 +96,7 @@ Any other card, any other processor, 16 and 32 GB of RAM, Linux, other routes, a
 
 | Card | Processor, RAM | Official | Here | Who, when, link |
 |---|---|---|---|---|
-| RX 6800 | Xeon E5-2696 v3, 64 GB | 22.5 / 13.3 | 34.4 / 28.9 | the owner, 28 December 2026 |
+| RX 6800 | Xeon E5-2696 v3, 64 GB | 22.8 / 13.7 | 35.4 / 30.2 | the owner, 30 December 2026 |
 | *Intel Arc* | | | | *wanted* |
 | *NVIDIA RTX* | | | | *wanted* |
 | *RX 7000, RX 9000* | | | | *wanted* |

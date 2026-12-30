@@ -13,11 +13,11 @@ def chart(name,title,sub,panels,alt):
         out.append(f'<line class="g" x1="{X}" x2="{X}" y1="{a-4}" y2="{y-2}"/>'); y+=30
     H=y-10
     open(f'{HERE}/{name}.svg','w',encoding='utf8',newline='\n').write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="{alt}">{CSS}<rect class="s" width="{W}" height="{H}" rx="8"/><text class="a t" x="24" y="32">{title}</text><text class="b" x="24" y="52">{sub}</text>'+''.join(out)+'</svg>\n')
-R3=lambda a,b,c:[('Official 1.1.3',a,0),('Here, usual renderer',b,1),('Here, Radeon native renderer',c,1)]
-chart('whole','The same drive, three ways','RX 6800, Xeon E5-2696 v3 held at 2.3 GHz, 1920x1088 to 3840x2160, 28 December 2026',[
- ('Real frames a second','more is better',R3(22.5,32.6,34.4)),('1% low','fps, more is better',R3(13.3,26.5,28.9)),('0.1% low','fps, more is better',R3(10.9,21.2,26.1))],
- 'Real fps 22.5, 32.6 and 34.4; 1% low 13.3, 26.5 and 28.9; 0.1% low 10.9, 21.2 and 26.1')
+R3=lambda a,b,c:[('Official 1.1.4',a,0),('Here, usual renderer',b,1),('Here, Radeon native renderer',c,1)]
+chart('whole','The same drive, three ways','RX 6800, Xeon E5-2696 v3 held at 2.3 GHz, 1920x1088 to 3840x2160, 30 December 2026',[
+ ('Real frames a second','more is better',R3(22.8,30.4,35.4)),('1% low','fps, more is better',R3(13.7,24.9,30.2)),('0.1% low','fps, more is better',R3(10.9,20.0,27.9))],
+ 'Real fps 22.8, 30.4 and 35.4; 1% low 13.7, 24.9 and 30.2; 0.1% low 10.9, 20.0 and 27.9')
 chart('processor','What one frame costs the processor','All threads together, the same PC. Less is better',[
- ('To 3840x2160, by day','ms of processor time a frame',R3(591,468,365)),
+ ('To 3840x2160, by day','ms of processor time a frame',R3(561,461,342)),
  ('2560x1440, by night','ms of processor time a frame, usual renderer',[('1.1.3 built by us',615,0),('Here, no settings changed',480,1),('Here, with our settings',470,1)])],
- 'To 4K: 591, 468 and 365 ms a frame. At 1440p: 615, 480 and 470 ms')
+ 'To 4K: 561, 461 and 342 ms a frame. At 1440p: 615, 480 and 470 ms')

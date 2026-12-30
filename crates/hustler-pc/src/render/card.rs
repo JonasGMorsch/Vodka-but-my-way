@@ -138,6 +138,29 @@ pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
 }
 
+/// Windows is told what to put away first when another program takes memory of the card: the textures of the files; and what is
+/// drawn into stays longer than the rest. `LARP_PC_FILES_GO_FIRST=0`: only what [`stays`] is told of has a rank, and Windows guesses
+/// among all others: with 3 GB taken at once the picture stood still for 7 s in all, and for 2.4 with the ranks. (After Vodka Continued
+/// c3fc3704, GPL-3.0-or-later.)
+fn ranks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_FILES_GO_FIRST").map_or(true, |v| v.trim() != "0"))
+}
+fn rank(device: &ID3D12Device, of: windows::core::Result<ID3D12Pageable>, how: D3D12_RESIDENCY_PRIORITY) {
+    if ranks() && let Ok(of) = of {
+        // SAFETY: a live heap or a texture with memory of its own; both lists live for the call. (If it fails it counts as others do.)
+        let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &Some(of), &how)) };
+    }
+}
+/// A heap for textures of the files.
+pub(super) fn goes_first(device: &ID3D12Device, heap: &ID3D12Heap) {
+    rank(device, heap.cast(), D3D12_RESIDENCY_PRIORITY_LOW);
+}
+/// A texture the engine draws into.
+pub(super) fn drawn_into(device: &ID3D12Device, texture: &ID3D12Resource) {
+    rank(device, texture.cast(), D3D12_RESIDENCY_PRIORITY_HIGH);
+}
+
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on
 /// purpose, and what was put away for want of room comes on top.
 pub(super) fn memory() -> Option<[u64; 3]> {

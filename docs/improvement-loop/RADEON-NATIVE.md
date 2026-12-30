@@ -2,7 +2,7 @@
 
 Experimental and off by default (`LARP_DIRECT=1`). It draws from the engine's own data instead of translating the console's command lists. It is Hustler's renderer by CoinTosser and contributors, in its AMD version by Macko, brought into this program and changed in some 100 commits. `native/` holds another version of the same renderer; ours is a second copy, and which parts should go over there is one of the questions of this pull request.
 
-**Measured on an RX 6800**, 1920x1088 to 3840x2160, by day, three starts each: 34.4 real fps against 32.6 of this branch's usual renderer and 22.5 of the official 1.1.3 (which uses its translating renderer there, because its launcher keeps `native/` closed on RX 6000); 1% low 28.9, 26.5 and 13.3.
+**Measured on an RX 6800**, 1920x1088 to 3840x2160, by day, three starts each: 34.4 real fps against 32.6 of this branch's usual renderer and 22.5 of the official 1.1.3, on 28 December (which uses its translating renderer there, because its launcher keeps `native/` closed on RX 6000); 1% low 28.9, 26.5 and 13.3.
 
 ## Known faults
 
@@ -33,6 +33,8 @@ python scripts/improve/direct/make_pack.py --lists <results>/cache/pipelines --c
 `--card` sets the translator facts for the whole pack to what the usual renderer publishes on that card (`larp-gpu`, `vendor.rs`): on RDNA 3, helper-at-entry of the five discard programs and the glass kill exclusion, with fast maths off as in the usual renderer. Fast maths and kills-go-on were tuned on RX 6000 and stay on for `--card rdna2` as before; `--amd-fast-fp on|off` and `--kills-go-on <value>` override them. Step 5 runs `join_ps.py` and `ps_reads.py`, so `render.runs`, `render.pixels` and `render.reads` are written.
 
 It prints the switches to set. **All of them are needed:** without `LARP_PC_RENDER_SWAP` shadows on walls and trees are striped, because the two pack makers write one list in two different layouts.
+
+**3b. Nine shorter programs, optional.** `python scripts/improve/direct/ported.py --pack <folder>/render.pack --out <folder>/wide-tiles` puts them into the folder of `LARP_PC_RENDER_SWAP`. It leaves out what your pack binds in another way. What they are and what they bring: [SHADERS.md](../my-way/SHADERS.md#shorter-programs-after-pengvin-30-december).
 
 **4. The first start compiles for your card,** 10 to 60 minutes. Then try it in the loop:
 

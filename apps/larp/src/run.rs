@@ -403,6 +403,7 @@ pub fn run(
     }
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::mapmark::install_for(&hash, image.base());
+    larp_hle::pausemenu::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -447,7 +448,8 @@ pub fn run(
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
-    crate::record_room::install(&hash, image.base());
+    // SAFETY: the hash is of this mapped image and the title has not started.
+    unsafe { crate::record_room::install(&hash, image.base(), direct) }.map_err(anyhow::Error::msg)?;
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     if !direct {

@@ -267,6 +267,30 @@ Remove-Item Env:LARP_SHADER_PROFILES     # else the next pack you make has it to
 
 `<list.txt>` has a line `<hash> <stage>` for each program. There is only one swap folder at a time, and the pack needs one already (next point): **copy into that folder**, do not replace it.
 
+### Shorter programs after PengVIn (30 December)
+[PengVIn](https://git.gtahub.st/Panzanella/PengVIn) (Linux, GPL-3.0-or-later) has some of the title's light and ray programs written by hand. Its Linux driver takes the console's machine code nearly as it is; AMD's Windows driver takes DXIL only, so its files cannot be used here. Their **shape** can: nine programs are written anew in HLSL for our bindings, in `scripts/improve/direct/ported/`. We took the full forms only, never the ones of its "fast lighting", which cut rays short.
+
+```powershell
+python scripts/improve/direct/ported.py --pack <packs>/render.pack --out <the swap folder>
+```
+
+| Program | before | after | code of the card, before and after |
+|---|---|---|---|
+| `a53a7977` light cache, shading | 0.305 ms | **0.168** | 269 KB, 103 KB |
+| `f22a76fc` rays of the screen's probes | 0.372 | **0.324** | |
+| `2809db6c` places for the rays' bins | 0.071 | **0.029** | 8 KB, 12 KB |
+| `2fe07814` shading of what a ray hits | 0.135 | **0.098** | 260 KB, 106 KB |
+| `5a51983c` light cache, second look | 0.142 | **0.110** | 245 KB, 104 KB |
+| `6d7fe774` rays of reflections | 0.406 | **0.383** | 62 KB, 28 KB |
+| `940c2635` last step of the light (skin, leaves) | 0.177 | **0.160** | 23 KB, 13 KB |
+| `b1317a69` sorting the jobs of a table | 0.099 | **0.087** | 3 KB, 6 KB |
+| `f607780a` is the sun seen from a probe | 0.053 | 0.052 | 8 KB, 7 KB |
+
+RX 6800, by day, two laps each side by turns, timed by program. **Together 0.35 ms less by program, 0.13 ms less for the card's whole frame, and no fps we could measure** (34.9 against 35.0): some of them ran beside other work already. Most of the gain came with shorter code, not with fewer registers.
+
+**Is it the same picture?** Off the card both forms ran in a simulator on made-up data: reflections, ray bins and the sun's rays came out the same to the bit, the light programs but for rounding, and in five of 880 scenes they differ more (three of them where the made-up fog was infinite). In the game, three places by day and by night, about 50 pictures each side: the pairs differ less than our own pictures do among themselves, no white or black spots. Not looked at: rain, sea, indoors, fog.
+Nothing to gain: `2dc364df` and `34fb51b8` (our forms do the same work already) and the clouds.
+
 ### One layout for all: striped shadows
 The lighting writes a list of screen tiles, and 14 programs that trace rays read it. Our writer packs a tile's place in a newer way (column in 9 bits, for wide screens). The 14 readers came from the other pack maker with the old way (8 bits). They read every row number doubled. Result: all 9,658 entries lay in even rows, and **shadows on walls and trees were cut into stripes** (12/28).
 

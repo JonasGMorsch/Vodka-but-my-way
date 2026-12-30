@@ -50,6 +50,9 @@ pub(crate) fn input_with_pad_ids(
         return (false, 0);
     };
     s.menu.pad_buttons = buttons;
+    if let Some(taken) = pathtracing::poll(s, held, raw_vks, Instant::now()) {
+        return (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources));
+    }
     let taken = poll_with_pad_ids(s, held, anything, raw_vks, ids);
     (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
 }
@@ -57,8 +60,15 @@ pub(crate) fn input_with_pad_ids(
 /// Another window is in front, though pads still report. F10 stays up but
 /// takes no input. False if it is closed.
 pub(crate) fn suspend() -> bool {
+    if pathtracing::suspend() {
+        return true;
+    }
     let mut guard = state();
-    let Some(s) = guard.as_mut().filter(|s| s.menu.open) else { return false };
+    let Some(s) = guard.as_mut() else { return false };
+    unasked(s);
+    if !s.menu.open {
+        return false;
+    }
     suspend_at(s, Instant::now());
     true
 }
@@ -108,6 +118,24 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     }
     s.menu.held = held;
 
+    if let Some(until) = s.menu.asking {
+        if pressed & CONFIRM != 0 {
+            s.menu.asking = None;
+            change::close_now();
+            return true;
+        }
+        let back = pressed & BACK != 0;
+        if pressed == 0 && now < until {
+            return true;
+        }
+        unasked(s);
+        if back {
+            // (The title is not to go back as well.)
+            s.menu.swallow = Some(CloseHold { sources: held & BACK_SOURCES, deadline: now + SWALLOW_MAX });
+            return true;
+        }
+    }
+
     // F10 always wins, even during the release wait or a simultaneous click.
     if pressed & TOGGLE != 0 {
         if s.menu.open {
@@ -131,6 +159,21 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         let down = pointer::take().is_some_and(|p| p.down);
         let changed = capture_button(s, escape_pressed, held & CONFIRM != 0 || down, now);
         view::refresh(s, now, changed);
+        return true;
+    }
+
+    // One of our rows in the title's pause menu: the press is ours, not the title's.
+    if !s.menu.open && s.menu.swallow.is_none() && pressed & CONFIRM != 0
+        && let Some(entry) = crate::pausemenu::confirm()
+    {
+        match entry {
+            crate::pausemenu::Entry::Settings => {
+                s.menu.open = true;
+                pointer::set_open(true);
+                view::refresh(s, now, true);
+            }
+            crate::pausemenu::Entry::Quit => ask_to_quit(s, now),
+        }
         return true;
     }
 
@@ -178,7 +221,24 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     true
 }
 
-fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
+/// How long "Quit game" waits for its second press.
+const ASKING: Duration = Duration::from_secs(6);
+
+/// "Quit game" in the pause menu: the next press ends the game, unless it is another button or comes too late.
+pub(super) fn ask_to_quit(s: &mut State, now: Instant) {
+    s.menu.asking = Some(now + ASKING);
+    let [yes, no] = if s.menu.pad_look_ps { ["Cross", "Circle"] } else { ["A", "B"] };
+    let hint = |keys: [&str; 2], action: &str| larp_overlay::KeyHint { keys: keys.map(str::to_owned).into(), action: action.into() };
+    overlay::ask("Quit the game?", "What is not saved is lost.", vec![hint([yes, "Enter"], "Quit"), hint([no, "Esc"], "Stay")]);
+}
+
+fn unasked(s: &mut State) {
+    if s.menu.asking.take().is_some() {
+        overlay::hide();
+    }
+}
+
+pub(super) fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
     let mut act = pressed;
     match menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -200,7 +260,7 @@ fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
         return Some(Action::Close(BACK_SOURCES));
     }
     if keys & (NEXT_PAGE | PREV_PAGE) != 0 {
-        let count = Tab::ALL.len();
+        let count = Tab::shown().len();
         let step = if keys & PREV_PAGE != 0 { count - 1 } else { 1 };
         return Some(Action::Tab((menu.page + step) % count));
     }

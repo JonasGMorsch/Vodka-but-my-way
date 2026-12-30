@@ -688,6 +688,9 @@ impl Textures {
             Ok(None) => return Err(format!("{title:?}: nothing came back")),
             Err(e) => return Err(format!("{title:?} as format {used}: {e}")),
         };
+        if flags & (TARGET | DEPTH | UNORDERED) != 0 {
+            super::card::drawn_into(&self.cards.device, &resource);
+        }
         // SAFETY: a plain query of a live texture's description.
         let bytes = |format: u32, flags: u32| unsafe { self.cards.device.GetResourceAllocationInfo2(0, 1, &desc(format, flags), None) }.SizeInBytes;
         let mut all = bytes(used, flags);

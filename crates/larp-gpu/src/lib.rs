@@ -137,6 +137,9 @@ pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
+mod full_pt;
+/// The path tracing, for its menu.
+pub use full_pt::menu as path_tracing;
 mod sampler;
 pub use sampler::upscaler_bias_less;
 /// The maker of marks ([`safecopy::marks_known`]), if this processor has one.

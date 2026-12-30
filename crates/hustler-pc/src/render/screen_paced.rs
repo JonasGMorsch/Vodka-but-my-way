@@ -85,6 +85,8 @@ pub(super) struct Frame {
     pub(super) step: Duration,
     /// What Intel's library is told of it. (None: nothing is known, or the library is AMD's.)
     pub(super) inputs: Option<between::Inputs>,
+    /// When its tick began ([`late`]).
+    pub(super) input: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -233,7 +235,8 @@ impl Paced {
         // (Intel's pictures between are dispatches only: on a compute queue the engine's drawing goes on beside them. `LARP_XEFG_QUEUE=graphics`: not so.)
         let computes = intel.is_some() && std::env::var("LARP_XEFG_QUEUE").as_deref() != Ok("graphics") && xess::there() && super::super::INTEL_COMPUTES.get().is_some_and(|make| make(device));
         let kind = if computes { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
-        tracing::info!("frame generation: shown from a {} queue", if computes { "compute" } else { "graphics" });
+        let place = if rank(computes) == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL { "normal" } else { "high" };
+        tracing::info!("frame generation: shown from a {} queue of {place} rank", if computes { "compute" } else { "graphics" });
         let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: rank(computes).0, ..Default::default() };
         // SAFETY: a plain creation.
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue to show from"))?;
@@ -337,6 +340,7 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
                 }
                 Err(why) => lock(&shared.line).failed = Some(why),
             }
+            late::seen(frame.input);
             drop(frame);
             line = lock(&shared.line);
             continue;
@@ -372,6 +376,7 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
             last = Some(at);
             gaps.one(Instant::now(), i == 0, ready);
         }
+        late::seen(frame.input);
         // (Whoever wants the set again finds it free.)
         drop(frame);
         line = lock(&shared.line);
@@ -627,7 +632,7 @@ mod tests {
                 made += 1;
                 // SAFETY: the queue that made them.
                 unsafe { gpu.queue.Signal(&fence, made) }.unwrap();
-                paced.give(Frame { set, patches: None, both, made, step: MS * 8, inputs: None }).unwrap();
+                paced.give(Frame { set, patches: None, both, made, step: MS * 8, inputs: None, input: None }).unwrap();
                 std::thread::sleep(MS * 16);
             }
             std::thread::sleep(MS * 60);

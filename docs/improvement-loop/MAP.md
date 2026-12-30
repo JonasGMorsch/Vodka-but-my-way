@@ -83,4 +83,6 @@ Everything below is under GPL-3.0-or-later like this project. If your name is mi
 
 **From other projects:** asking the process itself for its threads instead of the whole PC (`crates/larp-core/src/own_threads.rs`) after mayathaim-hue (tequila 209). Loop tails and loop exit by Aintor (vodka-rdna 196 and 159). `apps/larp/src/title_opt.rs`, `priority_scan.rs`, `rt_collector.rs` and `borrowed.rs` from larp-more-better 0.8.1 and 0.9.1. Wide lighting tiles by challi1337, after fablinoo/kelvaroq.
 
+**The shape of nine compute programs** (`scripts/improve/direct/ported/`) and the cure for lost light at Low global illumination (`shaders/replace/34fb51b8a0312e82.compute.hlsl`) are PengVIn's, by Panzanella and contributors ([PengVIn](https://git.gtahub.st/Panzanella/PengVIn), GPL-3.0-or-later). Vodka Continued 1.1.4 was brought in by thiagohille ([pull request 1](https://github.com/JonasGMorsch/Vodka-but-my-way/pull/1)), who also gave the packs for RX 7000 and 9000 the facts of their cards. Full-detail reflections (`apps/larp/src/gi_ultra.rs`) are skuzadev's; we only made them take effect here.
+
 **Tools used, not included:** VIrage, LibreHardwareMonitor, PresentMon, Radeon GPU Analyzer, Windows Performance Toolkit, Microsoft's DirectX shader compiler.

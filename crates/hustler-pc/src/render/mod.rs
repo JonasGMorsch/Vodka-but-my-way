@@ -63,6 +63,8 @@ mod helpers;
 pub(crate) mod hooks;
 pub(crate) mod kept;
 pub(crate) mod labels;
+pub(crate) mod late;
+pub(crate) mod steps;
 mod layouts;
 pub mod live;
 pub(crate) mod libraries;
@@ -124,6 +126,8 @@ mod barriers_cost;
 mod draws_cost;
 #[cfg(test)]
 mod dispatch_cost;
+#[cfg(test)]
+mod probe_rays_cost;
 #[cfg(test)]
 mod queues_side;
 #[cfg(test)]
