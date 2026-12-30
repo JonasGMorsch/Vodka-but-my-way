@@ -1,0 +1,1 @@
+eval "$(sed -n 3p @WORK@/victory-cache/scripts/v8test.sh | sed 's/^cd [^;]*;//')"; export CARGO_TARGET_DIR=@WORK@/GTA6/PrivateBuildV8/cache/target-big CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=1

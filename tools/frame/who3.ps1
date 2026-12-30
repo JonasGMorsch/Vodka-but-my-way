@@ -1,0 +1,4 @@
+(Get-Process -Id $PID).PriorityClass='Idle'; Add-Type -Path '@WORK@\GTA6\PrivateBuildV8\cache\loop-fly\edit\native.cs' -ReferencedAssemblies System.Core
+$f='@WORK@\GTA6\PrivateBuildV8\cache\loop-fly\work\logs\trace9-0-A.trace'; $t=[ImproveLoop.TraceFile]::Load($f); $p=New-Object ImproveLoop.Presents "$f.presents.csv"; $m=$p.Moments($t.From,$t.To)
+$t.Presenters($m) | select -First 5 | % { '{0} {1}: at {2:p0} of the presents, works {3:p0}' -f $_.Item1,$t.Names[$_.Item1],$_.Item2,$_.Item3 }; "chosen $($t.Presenter($m))"
+foreach($id in ($t.Names.GetEnumerator() | ? { $_.Value -match 'pc-shows|title-main|^main$|Presenter' } | % Key)) { $c=$t.Walk($t.From,$t.To,$id); $o=$c.Threads[$id]; if($o){ '{0} {1}: runs {2:0} ms, switches {3}; chain runs {4:0}, outside {5:0}, handovers {6}' -f $id,$t.Names[$id],$o.Runs,$o.Switches,$c.Runs,$c.Outside,$c.HandOvers } }

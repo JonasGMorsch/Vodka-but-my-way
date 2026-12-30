@@ -1,0 +1,5 @@
+d = open(r'@WORK@\victory-cache\scripts\launch_r146.ps1', encoding='utf-8').read()
+print('keys has Q2:', "'VICTORY_QUEUE2'" in d)
+print('env has Q2=3:', "VICTORY_QUEUE2='3'" in d)
+print('diag?', 'target\\diag' in d, '| release?', 'target\\release' in d)
+print('run146 count:', d.count('run146'))

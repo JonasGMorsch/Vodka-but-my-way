@@ -1,0 +1,3 @@
+$ErrorActionPreference = 'Stop'; $w = '@WORK@\GTA6\PrivateBuildV8\cache\loop-fly'; $s = '@WORK@\GTA6\PrivateBuildV8\prs\big\scripts\improve'; $conf = "$s\config.local.json"
+function Loop { powershell -NoProfile -ExecutionPolicy Bypass -File "$s\loop.ps1" @args }
+try { Copy-Item "$w\config.local.json" $conf -Force; Loop trace 'direct:LARP_LARGE_HEAP_MB=1024'; $t = (Get-ChildItem "$w\work\logs\trace*.trace" | Sort-Object LastWriteTime | Select-Object -Last 1); "size $([math]::Round($t.Length / 1MB)) MB"; 1, 2 | ForEach-Object { Loop trace -Read $t.FullName -Frame $_ } } finally { Remove-Item $conf -ErrorAction SilentlyContinue }

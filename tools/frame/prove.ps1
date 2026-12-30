@@ -1,0 +1,8 @@
+$w='@WORK@\GTA6\PrivateBuildV8\cache\loop-fly'; $s='@WORK@\GTA6\PrivateBuildV8\prs\big\scripts\improve'; Remove-Item "$w\known.trace","$w\known.trace.txt","$w\go" -EA 0
+Copy-Item $env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe "$w\knownwaits.exe" -Force
+$p = Start-Process "$w\knownwaits.exe" -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File $w\known.ps1" -RedirectStandardOutput "$w\rounds.txt"
+Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File $s\trace.ps1 -Process knownwaits -Go $w\go -Out $w\known.trace -Seconds 5"
+Start-Sleep 5; [IO.File]::WriteAllText("$w\go",''); $p.WaitForExit(); Start-Sleep 2; Get-ChildItem "$w\known.trace*" | % { "$($_.Name) $($_.Length)" }; Get-Content "$w\known.trace.txt" -EA 0; 'rounds in 16 s: ' + (Get-Content "$w\rounds.txt")
+Add-Type -Path "$s\native.cs" -ReferencedAssemblies System.Core; $t=[ImproveLoop.TraceFile]::Load("$w\known.trace"); "rows $($t.Rows.Count), kinds " + (($t.Rows | group Kind | % { "$($_.Name)=$($_.Count)" }) -join ' ')
+$id=($t.Names.GetEnumerator() | ? Value -eq 'planner').Key; foreach ($start in $id, 0) { $c=$t.Walk($t.From,$t.To,$start); "total {0:0} ms: runs {1:0}, ready {2:0}, outside {3:0}, taken {4:0}, begins {5:0}, hand-overs {6}, from {7}" -f (($t.To-$t.From)*1000/$t.Hz),$c.Runs,$c.Ready,$c.Outside,$c.Taken,$c.Begins,$c.HandOvers,$t.Names[$c.Start]
+ $c.Threads.Values | sort OnChain -Desc | select -First 5 | % { '  {0,-14} on the chain {1,6:0} ms, runs {2,6:0} ms, ready {3,5:0.0} ms, {4} switches  {5}' -f $_.Name,$_.OnChain,$_.Runs,$_.Ready,$_.Switches,(($_.What.GetEnumerator()|sort Value -Desc|select -First 2|%{"$($_.Key) $([int]$_.Value)"}) -join '; ') } }

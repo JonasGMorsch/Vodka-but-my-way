@@ -1,0 +1,3 @@
+Add-Type -Path '@WORK@\GTA6\PrivateBuildV8\prs\big\scripts\improve\native.cs' -ReferencedAssemblies System.Core; $k=New-Object ImproveLoop.Counters; $g=Get-Process dwm | select -First 1; Start-Sleep 1
+$e=Get-Process explorer | select -First 1; $w=[Diagnostics.Stopwatch]::new(); $c=[Diagnostics.Process]::GetCurrentProcess(); foreach($p in $g,$e){ $w.Restart(); $r=$k.Read($p.Id); "$($p.ProcessName): clock $([int]$r[0]) %, drawing $([int]$r[1]), compute $([int]$r[2]), copy $([int]$r[3]) %, card memory $($r[4].ToString('0.00')) GB, read in $($w.ElapsedMilliseconds) ms" ; Start-Sleep 1 }
+$w.Restart(); $n=[ImproveLoop.Threads]::Of($e).Count; "$n threads read in $($w.ElapsedMilliseconds) ms"

@@ -1,0 +1,9 @@
+# 12/29: turns a live switch on and off while a flight stands still. .\live-turns.ps1 -Switch LARP_PC_EXACT_WAITS [-Values 0,1] [-Seconds 6] [-Track stand3s] [-Shots]
+param([Parameter(Mandatory)][string]$Switch, [int[]]$Values = @(0,1), [int]$Seconds = 6, [string]$Track = 'stand3s', [string]$Build = 'build12', [string]$More = '', [switch]$Shots, [string]$Too = '')   # -Too "B=1": these as well while the switch is not 0 (else 0)
+$l='@WORK@\GTA6\PrivateBuildV8\prs\ports\scripts\improve'; $w='@WORK@\GTA6\PrivateBuildV8\cache\loop-fly'; $t='@WORK@\to-team'
+$file="$w\live.txt"; $log="$w\live-$Switch.log"; Set-Content $file "$Switch=$($Values[0])" -Encoding ascii; Set-Content $log '' -Encoding ascii
+$turner = Start-Job -ArgumentList $file,$log,$Switch,$Values,$Seconds,$Too -ScriptBlock { param($f,$g,$s,$v,$n,$too) $i=0; while ($true) { $x=$v[$i % $v.Count]; $more = if ($too) { if ($x) { "$too`n" } else { ($too -replace "=.*","=0") + "`n" } } else { "" }; [IO.File]::WriteAllText($f,"$s=$x`n$more"); [IO.File]::AppendAllText($g,('{0:HH:mm:ss.fff} {1}' -f [DateTime]::UtcNow,$x)+"`n"); $i++; Start-Sleep -Seconds $n } }
+if ($Shots) { Remove-Item "$w\pics-live" -Recurse -Force -ErrorAction SilentlyContinue; $s = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$l\shots.ps1",'-Out',"$w\pics-live",'-Every','6','-Skip','66','-Max','40','-Process','larp-134-v6' }
+$x="exe=$w\$Build\vodka.exe LARP_PC_RENDER_PACK=$t\base-pack\render.pack LARP_PC_RUNS_FILE=$t\base-pack\render.runs LARP_PC_RENDER_SWAP=@WORK@\GTA6\PrivateBuildV8\bin\direct\wide-nospill LARP_PC_LIVE=$file LARP_PC_RENDER_EVERY=30 LARP_PC_RENDER_TIMES_NAMED=900 $More"
+& "$l\loop.ps1" ab "turns:$x" "again:$x" -Starts 0 -Track $Track *> "$w\live.out"
+Stop-Job $turner; Remove-Job $turner -Force; if ($Shots -and -not $s.HasExited) { Stop-Process -Id $s.Id }

@@ -1,0 +1,10 @@
+base = open(r'@WORK@\victory-cache\scripts\launch_r73.ps1', encoding='utf-8').read()
+s = base.replace('# R73:', '# R77:')
+s = s.replace('RUN #73 start (BATCH=2 + wide-copies binary (smoke GATE))',
+              'RUN #77 start (banked + UPLOAD_POOL=1: kill the 20k resident waits)')
+s = s.replace('run73.', 'run77.')
+s = s.replace('RUN#73', 'RUN#77')
+s = s.replace("'VICTORY_MAP_THREADS',", "'VICTORY_MAP_THREADS','VICTORY_UPLOAD_POOL',")
+s = s.replace("VICTORY_CARD_STEPS='2'", "VICTORY_CARD_STEPS='2'; VICTORY_UPLOAD_POOL='1'")
+open(r'@WORK@\victory-cache\scripts\launch_r77.ps1', 'w', encoding='utf-8').write(s)
+print('wrote 77')

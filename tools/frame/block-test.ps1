@@ -1,0 +1,2 @@
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class V { [DllImport("kernel32.dll")] public static extern IntPtr VirtualAlloc(IntPtr a, IntPtr n, uint t, uint p); public static void Fill(IntPtr p, long mb) { for (long i = 0; i < mb << 20; i += 4096) Marshal.WriteByte(new IntPtr(p.ToInt64() + i), 1); } }'
+$p = [V]::VirtualAlloc([IntPtr]::Zero, [IntPtr](1536MB), 0x3000, 4); [V]::Fill($p, 300); Start-Sleep 25

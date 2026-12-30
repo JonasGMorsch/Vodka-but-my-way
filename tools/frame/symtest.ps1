@@ -1,0 +1,3 @@
+Add-Type -Path '@WORK@\GTA6\PrivateBuildV8\prs\big\scripts\improve\native.cs' -ReferencedAssemblies System.Core; $s=New-Object ImproveLoop.Symbols 'C:\'; $f='C:\Windows\System32\ntdll.dll'; $m=(Get-Process -Id $PID).Modules | ? ModuleName -eq 'ntdll.dll'; $s.Add($f,[uint64]$m.BaseAddress.ToInt64(),[uint32]$m.ModuleMemorySize)
+Add-Type -Name K -Namespace N -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetModuleHandle(string n); [DllImport("kernel32.dll")] public static extern IntPtr GetProcAddress(IntPtr m,string n);'
+$a=[N.K]::GetProcAddress([N.K]::GetModuleHandle('ntdll.dll'),'RtlQueryPerformanceCounter').ToInt64(); $s.Of([uint64]($a+8)); $s.Of([uint64]($m.BaseAddress.ToInt64()+$m.ModuleMemorySize-4096))

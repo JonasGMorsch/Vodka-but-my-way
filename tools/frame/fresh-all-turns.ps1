@@ -1,0 +1,2 @@
+# 12/29: every first use that waits for nothing (5 shaders, 14 targets, 15 depth, 25 copied into) and the engine's waits as it says them, against neither
+& "$PSScriptRoot\live-turns.ps1" -Switch LARP_PC_FRESH -Values @(0,33603616) -Too "LARP_PC_EXACT_WAITS=1" -Build build20 -Seconds 6 -Track stand3s -More "LARP_PC_ASLEEP=2 LARP_PC_FRESH_COUNT=1 LARP_PC_RUNS_FILE=@WORK@\victory-cache\joinps\pack\render.runs" -Shots

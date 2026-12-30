@@ -1,0 +1,5 @@
+$w='@WORK@\GTA6\PrivateBuildV8\cache\loop-fly'; $s='@WORK@\GTA6\PrivateBuildV8\prs\big\scripts\improve'; Remove-Item "$w\known2.trace","$w\known2.trace.txt","$w\known2.trace.presents.csv","$w\go" -EA 0
+$p = Start-Process "$w\known\knownpaths.exe" -PassThru -WindowStyle Hidden -ArgumentList "$w\known2.trace.presents.csv"
+Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File $s\trace.ps1 -Process knownpaths -Go $w\go -Out $w\known2.trace -Seconds 5"
+Start-Sleep 5; [IO.File]::WriteAllText("$w\go",''); $p.WaitForExit(); for ($i=0;$i -lt 20 -and -not (Test-Path "$w\known2.trace*");$i++) { Start-Sleep 1 }; Start-Sleep 1; Get-ChildItem "$w\known2.trace*" | % { "$($_.Name) $($_.Length)" }; Get-Content "$w\known2.trace.txt" -EA 0
+Copy-Item "$w\config.local.json" "$s\config.local.json"; & "$s\loop.ps1" trace -Read "$w\known2.trace" -Thread planner; & "$s\loop.ps1" trace -Read "$w\known2.trace" -Function busy; & "$s\loop.ps1" trace -Read "$w\known2.trace" -Frame 1; Remove-Item "$s\config.local.json"

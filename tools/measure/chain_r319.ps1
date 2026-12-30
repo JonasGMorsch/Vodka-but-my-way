@@ -1,0 +1,13 @@
+# R301 drop census + screen grabs, behind the copies gate.
+$S = '@WORK@\victory-cache\scripts'
+$Log = '@WORK@\victory-cache\setup-log.txt'
+$Repo = '@WORK@\victory-fork-privado-AMD-BR-main'
+while (Get-Process victory -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 5 }
+Push-Location $Repo
+$b = & cargo test -p victory-gpu --release --lib -- --ignored bench_copies --nocapture --test-threads=1 2>$null | Out-String
+Pop-Location
+$gb = 0.0; if ($b -match 'plain copy \d+ us \(([\d.]+) GB/s\)') { $gb = [double]$Matches[1] }
+Add-Content $Log ("[{0}] CHAIN r319 copies plain {1} GB/s" -f (Get-Date -Format 'HH:mm:ss'), $gb)
+if ($gb -lt 10.5) { Add-Content $Log ("[{0}] CHAIN r319 STOPPED: copies {1} GB/s < 10.5" -f (Get-Date -Format 'HH:mm:ss'), $gb); exit }
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $S 'launch_r319.ps1')
+Add-Content $Log ("[{0}] CHAIN r319 done" -f (Get-Date -Format 'HH:mm:ss'))

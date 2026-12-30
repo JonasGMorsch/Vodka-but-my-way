@@ -1,0 +1,15 @@
+import re
+p = r'@WORK@\victory-cache\scripts\launch_r115.ps1'
+d = open(p, encoding='utf-8').read()
+d = d.replace('run115.', 'run116.')
+d = d.replace('RUN #115 start (REMOVE HOST_PRESSURE=1: unthrottle prefetch)', 'RUN #116 start (REMOVE LIBRARY_LOCK=1 + dead UPLOAD_POOL: unserialize pipeline loading)')
+d = d.replace('RUN#115', 'RUN#116')
+d = d.replace("'VICTORY_LIBRARY_LOCK',", "")
+d = d.replace("VICTORY_LIBRARY_LOCK='1'; ", "")
+d = d.replace("VICTORY_LIBRARY_LOCK='1'", "")
+d = d.replace("'VICTORY_UPLOAD_POOL',", "")
+d = d.replace("VICTORY_UPLOAD_POOL='1'; ", "")
+d = d.replace("VICTORY_UPLOAD_POOL='1'", "")
+d = d.replace('-Run \\"run115\\"', '-Run \\"run116\\"')
+open(r'@WORK@\victory-cache\scripts\launch_r116.ps1', 'w', encoding='utf-8').write(d)
+print('LIBRARY_LOCK' in d, 'UPLOAD_POOL' in d, 'run116' in d)
