@@ -2,7 +2,7 @@
 
 One script starts the game, flies the same route again and again, tries one change at a time, keeps what is really better and writes down what is not. Everything in this branch was found this way, on one PC. Your PC is a different one, with other limits, so it will find other things.
 
-**You need:** Windows 11, your own working installation of the game and of Vodka Continued, [VIrage 0.7.3.post1](https://github.com/VIrage-bench/VIrage/releases/tag/v0.7.3.post1) (unpacked anywhere) and an SSD with 40 GB free. No programming, and nothing else to install: the loop is a script for the Windows PowerShell 5.1 every Windows has.
+**You need:** Windows 11, your own working installation of the game and of Vodka Continued, [VIrage 0.7.3.post1](https://github.com/VIrage-bench/VIrage/releases/tag/v0.7.3.post1) or 1.0.0 (unpacked anywhere; which one: below) and an SSD with 40 GB free. No programming, and nothing else to install: the loop is a script for the Windows PowerShell 5.1 every Windows has.
 
 | You are | Read |
 |---|---|
@@ -23,6 +23,8 @@ In a PowerShell window, in the checkout (if Windows refuses to run scripts: `Set
 ```
 
 It asks for the folders: the build, the game, VIrage, Vodka's data folder (from there it copies the game's own `settings.xml` and your `settings.ini`, nothing else) and one for results outside the checkout. The build needs its runtimes beside it (`scripts/get-runtimes.ps1 -Destination <folder of the build>`).
+
+**Which VIrage?** `noise`, `improve` and `ab` read both. **0.7.3 moves its camera unevenly:** it stands still for a few frames and then jumps, so the runs look as if the game stuttered although the frame times are even. fps and lows are not touched by it. **1.0.0 places the camera at every frame and is smooth.** Two things to know about 1.0.0: `laps` and `trace` do not work with it yet, and in our runs black bars of a cutscene slid in after half a minute, cause unknown. Never compare a run of one with a run of the other.
 
 **Save yourself the first long compile:** `-Cache <the cache you play with> -Name <the file name of the program you play with>`. AMD's driver keeps compiled shaders by that name.
 

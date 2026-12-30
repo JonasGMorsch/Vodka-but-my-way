@@ -34,6 +34,8 @@ python scripts/improve/direct/make_pack.py --lists <results>/cache/pipelines --c
 
 It prints the switches to set. **All of them are needed:** without `LARP_PC_RENDER_SWAP` shadows on walls and trees are striped, because the two pack makers write one list in two different layouts.
 
+**3b. Nine shorter programs, optional.** `python scripts/improve/direct/ported.py --pack <folder>/render.pack --out <folder>/wide-tiles` puts them into the folder of `LARP_PC_RENDER_SWAP`. It leaves out what your pack binds in another way. What they are and what they bring: [SHADERS.md](../my-way/SHADERS.md#shorter-programs-after-pengvin-30-december).
+
 **4. The first start compiles for your card,** 10 to 60 minutes. Then try it in the loop:
 
 ```powershell
