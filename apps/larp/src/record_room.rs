@@ -220,12 +220,17 @@ fn check(result: Result<(), larp_loader::DetourError>, fallback: &str) -> Result
     }
 }
 
-/// Raises the pool and guards exhaustion when requested on a supported build.
+/// Raises the pool and guards exhaustion when requested on a supported build. The Radeon native renderer (`direct`) has made room in the same
+/// pool, at the same places of the title's code, before this is called (`hustler_pc`, `engine/records.rs`), and lays out the frame heaps itself:
+/// behind it only the guard for empty pools goes in.
 ///
 /// # Safety
 /// The verified image with this hash must be mapped at `base` before any title code runs.
-pub unsafe fn install(hash: &str, base: usize) -> Result<(), String> {
+pub unsafe fn install(hash: &str, base: usize, direct: bool) -> Result<(), String> {
     poolfull::install(hash, base);
+    if direct {
+        return Ok(());
+    }
     let Some(records) = asked(std::env::var("LARP_RECORD_POOL").ok().as_deref()) else {
         return Ok(());
     };

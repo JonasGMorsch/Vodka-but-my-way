@@ -448,7 +448,7 @@ pub fn run(
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     // SAFETY: the hash is of this mapped image and the title has not started.
-    unsafe { crate::record_room::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
+    unsafe { crate::record_room::install(&hash, image.base(), direct) }.map_err(anyhow::Error::msg)?;
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     if !direct {
