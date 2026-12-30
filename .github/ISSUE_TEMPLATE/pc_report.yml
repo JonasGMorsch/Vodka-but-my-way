@@ -1,0 +1,36 @@
+name: Report from a PC
+description: What the improvement loop found on your PC. "No change" is a result too.
+labels: ["report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `loop.ps1 report` writes most of this into `REPORT.md`. Read it before you paste it: no names, no folders of your PC. Search first: if your card and processor have a report already, add yours there.
+  - type: input
+    id: card
+    attributes: { label: "Graphics card, memory, driver", placeholder: "Arc B580 12 GB, 32.0.101.0000" }
+    validations: { required: true }
+  - type: input
+    id: cpu
+    attributes: { label: "Processor and RAM", placeholder: "Ryzen 5 5600, 32 GB DDR4-3200" }
+    validations: { required: true }
+  - type: input
+    id: build
+    attributes: { label: "Build", description: "Commit, quick or full, with clang-cl or not", placeholder: "a1b2c3d, full, clang-cl" }
+    validations: { required: true }
+  - type: input
+    id: noise
+    attributes: { label: "Noise", description: "What loop.ps1 noise says: how much this PC differs from itself", placeholder: "0.6 fps, clock fixed" }
+    validations: { required: true }
+  - type: textarea
+    id: report
+    attributes: { label: "REPORT.md", description: "The tables, with the number of laps on each side" }
+    validations: { required: true }
+  - type: textarea
+    id: picture
+    attributes: { label: "Picture", description: "Anything missing, flickering or wrong? Where and at what time of day?" }
+    validations: { required: true }
+  - type: textarea
+    id: ai
+    attributes: { label: "AI Disclosure", description: "Model and program that ran the tests or wrote this, or: no AI assistance used" }
+    validations: { required: true }

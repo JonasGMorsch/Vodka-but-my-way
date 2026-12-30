@@ -1,8 +1,37 @@
-# Working on VODKA
+# Working on Vodka, but my way
 
-Make the problem reproducible and keep the change easy to review. For a local checkout, read `AGENTS.local.md` if present. Keep its contents private. Claude reads this same guide through CLAUDE.md.
+This is a fork of Vodka Continued about speed. Claude reads this same guide through CLAUDE.md. For a local checkout, read `AGENTS.local.md` if present and keep its contents private.
 
-## Start with the goal
+**You start with weeks of research done. Use it before you do anything new:**
+
+1. [docs/my-way/LESSONS.md](docs/my-way/LESSONS.md): the mistakes already made, and what hangs an AMD card.
+2. [docs/my-way/README.md](docs/my-way/README.md): the knowledge base, which page for which limit, and the open jobs.
+3. [docs/improvement-loop/AGENT-GUIDE.md](docs/improvement-loop/AGENT-GUIDE.md): how to measure here. [SWITCHES.md](docs/improvement-loop/SWITCHES.md) and [FINDINGS.md](docs/improvement-loop/FINDINGS.md): is your idea in there already?
+4. Search `docs/history` for the function, the switch or the symptom.
+
+**What the person may ask, and where to begin**
+
+| They say | You do |
+|---|---|
+| "make it faster on my PC" | the loop: `check`, `setup`, `noise`, `improve`. No code needed. Any card |
+| "build it" | [BUILD.md](docs/my-way/BUILD.md). Check `clang-cl --version` first |
+| "let me play" | [play/README.md](play/README.md). `manual.ps1 -Show` first, and tell them what will start |
+| "switch to the best build" | [play/README.md](play/README.md#switch-to-a-better-build): numbers and a long drive first |
+| "things are missing in the picture" | search the log for `a pipeline that will not draw`, then [SHADERS.md](docs/my-way/SHADERS.md) |
+| "it stutters" | [WAIT-CHAIN.md](docs/improvement-loop/WAIT-CHAIN.md) |
+| "send it to the project" | [CONTRIBUTE-BACK.md](docs/my-way/CONTRIBUTE-BACK.md): search, prepare, show, wait for their yes |
+
+**What fits which card:** the processor work is for everybody. The graphics work was made and measured on AMD (RX 6800). On NVIDIA the way of looking carries over, the settings may not: measure each. On Intel Arc nothing is known: begin with the usual renderer and the loop, and report whatever comes out.
+
+**Which model:** the owner recommends Claude Opus 5.6 for development, and finds DeepSeek Flash 4.1 1214 enough for flag tuning and test runs. If you run tests only: follow the loop, write results down, and leave code alone. If a result surprises you, say so in place of explaining it away.
+
+**Write down what you find,** the failures above all, in the page of its topic: what, why you expected it, numbers, card, processor, driver, date. That is how the next agent starts further along than you did.
+
+## Working on the code
+
+Make the problem reproducible and keep the change easy to review.
+
+### Start with the goal
 
 - Confirm the checkout, branch, local edits and requested outcome. Preserve existing changes and human authorship. Stop work on a paused goal. A status question alone does not change the goal.
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) before proposing a PR. Follow the [architecture map](docs/development/architecture.md) to the producer and every affected consumer. Prefer the smallest fix that covers the actual failure.

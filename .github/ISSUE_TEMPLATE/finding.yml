@@ -1,0 +1,16 @@
+name: Finding or dead end
+description: Something you learned about speed, without code. What did not help saves the next one a day.
+labels: ["finding"]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: "What, and why you expected it" }
+    validations: { required: true }
+  - type: textarea
+    id: numbers
+    attributes: { label: "Numbers", description: "Both sides, number of laps, 1% and 0.1% lows; card, processor, RAM, driver" }
+    validations: { required: true }
+  - type: textarea
+    id: ai
+    attributes: { label: "AI Disclosure" }
+    validations: { required: true }

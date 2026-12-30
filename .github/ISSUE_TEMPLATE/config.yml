@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: How to send something back
+    url: https://github.com/JonasGMorsch/Vodka-but-my-way/blob/main/docs/my-way/CONTRIBUTE-BACK.md
+    about: Which form or pull request fits what you have, for people and for agents.
   - name: Settings, HDR, mods and troubleshooting
     url: https://git.gtahub.st/ClemEsBot1/vodka-continued/src/branch/main/docs/vodka-guide.md
-    about: The guide answers most setup questions.
-  - name: Experimental Linux setup
-    url: https://git.gtahub.st/ClemEsBot1/vodka-continued/src/branch/main/linux/README.md
-    about: Run the portable build with Proton or Wine and check the required files.
+    about: The guide of Vodka Continued answers most setup questions.

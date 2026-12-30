@@ -1,4 +1,4 @@
-name: Bug or crash
+name: Something is broken
 description: Something broke, crashed, looks wrong or runs badly.
 labels: ["bug"]
 body:
@@ -12,9 +12,9 @@ body:
   - type: input
     id: version
     attributes:
-      label: VODKA version
-      description: Include the release tag or build ID. On Windows, check the bottom of the launcher sidebar.
-      placeholder: v0.6.3
+      label: Build
+      description: The commit you built, the renderer (usual or Radeon native) and the switches you set. Does it also happen in Vodka Continued itself? Then report it there.
+      placeholder: "a1b2c3d, usual renderer, no switches"
     validations:
       required: true
 

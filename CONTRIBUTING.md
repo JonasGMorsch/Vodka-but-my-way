@@ -1,4 +1,6 @@
-# Contributing to VODKA
+# Contributing
+
+**This fork is about speed, and it lives from other PCs. Begin with [CONTRIBUTE-BACK.md](docs/my-way/CONTRIBUTE-BACK.md):** what to send where, how a report looks, and what agents have to ask first. The rules of Vodka Continued below hold here as well.
 
 The most useful contribution is a problem you can reproduce and a change someone else can verify. A good report, independent test or confirmation that a bug is fixed on the latest release can save as much review time as a patch.
 
