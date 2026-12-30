@@ -22,8 +22,10 @@ if (-not $Force) {
     if ($LongDrive -eq 'not yet') { throw 'not driven: at least 3 minutes with info logs, then -LongDrive passed (or -Force)' }
 }
 $c = [IO.File]::ReadAllText($own) | ConvertFrom-Json; $to = Join-Path $c.bin "$Name.exe"
-if (Test-Path -LiteralPath $to) { throw "$Name.exe is in the folder already" }
-Copy-Item -LiteralPath $File $to
+if ((Resolve-Path -LiteralPath $File).ProviderPath -ne $to) {       # (build.ps1 puts it there itself)
+    if (Test-Path -LiteralPath $to) { throw "$Name.exe is in the folder already" }
+    Copy-Item -LiteralPath $File $to
+}
 $s = [ordered]@{}; foreach ($x in ($Switches -split ',')) { if ($x) { $k, $v = $x -split '=', 2; $s[$k.Trim()] = "$v" } }
 $all.builds = @($all.builds) + [pscustomobject]@{ name = $Name; file = "$Name.exe"; sha = (Get-FileHash -LiteralPath $to).Hash.Substring(0,8); made = (Get-Date -Format 'yyyy-MM-dd'); what = $What; against = $Against; numbers = $(if ($Numbers) { $Numbers } else { '' }); long_drive = $LongDrive; switches = [pscustomobject]$s }
 $all.best = $Name; Save

@@ -34,7 +34,7 @@ $c = Read-Json $own
 foreach ($k in 'game','data','bin') { if (-not $c.$k -or -not (Test-Path -LiteralPath $c.$k)) { throw "config.local.json: '$k' is not a folder of this PC ($($c.$k))" } }
 
 # --- the build
-if (-not (Test-Path -LiteralPath $mine)) { throw 'No build is written down yet: .\promote.ps1 -File <your vodka.exe> -Name first -Force' }
+if (-not (Test-Path -LiteralPath $mine)) { throw 'No build is written down yet: .\build.ps1 -Name first makes one, as ours is built' }
 $all = Read-Json $mine
 if ($List) {
     foreach ($b in $all.builds) { Say ('{0} {1,-10} {2}  {3}' -f $(if ($b.name -eq $all.best) { '*' } else { ' ' }), $b.name, $b.made, $b.what); if ($b.numbers) { Say "             against $($b.against): $($b.numbers); long drive: $($b.long_drive)" } }
@@ -50,7 +50,7 @@ if ($b.sha -and $b.sha -ne $sha) { throw "$($b.file) is $sha and was written dow
 $native = -not $Usual -and (Test-Pack "$($c.pack)"); $card = Get-NativeCard
 if (-not $native -and -not $Usual -and ($card -or $c.pack)) {
     # Said and stopped, not passed over: people measured the usual renderer for days and took it for ours.
-    throw "The Radeon native renderer is what we play and measure, and its pack is not here$(if ($c.pack) { " (config.local.json: 'pack' needs render.pack, render.runs and wide-tiles)" }). Make it once: docs\improvement-loop\RADEON-NATIVE.md$(if ($card) { ", with --card $card" }). Until then, or for that first drive: .\manual.ps1 -Usual"
+    throw "The Radeon native renderer is what we play and measure, and its pack is not here$(if ($c.pack) { " (config.local.json: 'pack' needs render.pack, render.runs and wide-tiles)" }). Make it once, from your own game: .\make-native.ps1 (it says what it needs; docs\improvement-loop\RADEON-NATIVE.md). Until then, or for the drive it asks for: .\manual.ps1 -Usual"
 }
 $e = Get-OurSwitches $native "$($c.pack)" $c.bin "$($c.cache)"
 if ($b.switches) { foreach ($q in $b.switches.PSObject.Properties) { $e[$q.Name] = [string]$q.Value } }

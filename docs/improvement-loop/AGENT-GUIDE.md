@@ -31,20 +31,21 @@ You are asked to make the game run better on this PC. This is the way that worke
 
 ## The compiler: check this before you measure anything
 
-Parts of this program are C and C++ (Opus sound, libdeflate). They are built with `clang-cl` **only if it is found on `PATH`**. If not, the build takes `cl.exe`, works, and is slower. Nothing fails; there is one warning line. Many people build the slow way without knowing. In the same window as the build:
+Parts of this program are C and C++ (Opus sound, libdeflate). They need `clang-cl`. Without it they would be built with `cl.exe`: that works, is slower, and used to say so in one line of warning. Many people measured such a build without knowing. **Now a release build on Windows stops without clang.** Do not go around it.
 
 ```powershell
-$env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
-clang-cl --version
+.\play\build.ps1 -Show        # what is here, what is missing
+.\play\build.ps1 -Install     # fetches what is missing with Windows' own installer; ask the person first
+.\play\build.ps1 -Name try1 -Quick
 ```
 
-(`winget install LLVM.LLVM` if there is none; ask first.) Then look for `no clang-cl.exe on PATH` in the build's output: it must not be there. Worth: Opus 10% less time with the same sound to the bit, unpacking 2 to 4%, the whole game 1.2% fewer processor cycles. No fps on our PC; it is free all the same.
+Worth: Opus 10% less time with the same sound to the bit, unpacking 2 to 4%, the whole game 1.2% fewer processor cycles on our PC.
 
 **Quick builds for trying, the full build for keeping.** The release profile (`lto = "fat"`, one unit) takes long and gains little for a comparison. While you try things:
 
 ```powershell
-$env:CARGO_PROFILE_RELEASE_LTO = "off"; $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
-cargo build --release --locked -p larp
+.\play\build.ps1 -Name try1 -Quick      # minutes, to judge a change
+.\play\build.ps1 -Name v1             # one piece (fat LTO), to play
 ```
 
 Compare quick with quick and full with full, never one with the other. When a batch has proven itself, make one full build, measure it, and keep it as the last known good one. Leave profile-guided optimization for the very end: with it, every change moves everything.

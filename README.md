@@ -51,6 +51,8 @@ Some of the steps on the way, each measured against the build before it with six
 
 ## New on 30 December
 
+- **The Radeon native renderer in one command:** [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md) makes its shader files from your own game, for RX 6000, 7000 and 9000. No second project to find any more: Hustler's pack maker, by CoinTosser and Macko, [is in here](tools/pack-base/README.md).
+- **Our exact conditions, for everybody:** [OUR-SETUP.md](docs/my-way/OUR-SETUP.md). The play script and the loop take them by themselves.
 - **Based on Vodka Continued 1.1.4** now, brought in by [thiagohille](https://github.com/JonasGMorsch/Vodka-but-my-way/pull/1). With the Radeon native renderer it did not start at first; that is mended.
 - **Fewer freezes when the card's memory is full** (Radeon native renderer): textures from files give way first. With 3 GB of the card taken by another program, the stops fell to about a third. Without that nothing changes.
 - **Pause menu:** *PC settings* with a gear, and *Quit game* (asks once). Works with a controller.
@@ -65,7 +67,7 @@ Some of the steps on the way, each measured against the build before it with six
 
 The numbers above come from one setup. With another one you get something else, so please begin with this:
 
-- **the Radeon native renderer** on RX 6000 and newer. It needs a [pack made once from your own game](docs/improvement-loop/RADEON-NATIVE.md); our scripts no longer start the other renderer without saying so;
+- **the Radeon native renderer** on RX 6000 and newer. It needs shader files made once from your own game: [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md), one command, for RX 6000, 7000 and 9000. Our scripts no longer start the other renderer without saying so;
 - **FSR 4.1, performance**, to 3840x2160, for the upscaling;
 - **XeSS frame generation, 2x**: it leaves no trail behind cars at speed, FSR's does.
 
@@ -117,6 +119,7 @@ Whatever you use: the rules are the same, and the person at the PC has the last 
 - The Radeon native renderer lost the graphics card six times on 27 December. One cause is found and closed; whether it was the only one is not proven. It needs a pack, so the program alone starts the usual renderer; our scripts start the native one.
 - Shadow maps beside the lighting, and the shorter programs: compared by day and by night, but not in rain, at sea or indoors.
 - **Grain** at the edges of moving shadows: the game draws them with few samples, and FSR 4.1 does not smooth that where a shadow moves. Both renderers have it. Grain in reflections: cause not found.
+- **The shader files `make-native.ps1` makes are newer than those of our numbers** and were not yet flown with the native renderer. What differs: [RADEON-NATIVE.md](docs/improvement-loop/RADEON-NATIVE.md#known-faults).
 - When the card's memory is full (about 15 of 16 GB after some minutes at 4K here) there can still be stops.
 - **Coming from the official version,** shaders compile once anew: our translator and some shader files differ. The release guard `v072_cache_compat` lists our files beside the official ones since 30 December.
 - Linux and HDR are untested with these changes.

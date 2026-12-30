@@ -1,0 +1,18 @@
+{
+  "about": "What play/make-native.ps1 gives each family of cards from the start. 'in use': into the folder that is played. 'trial': into a folder of its own, to be compared. 'off': not made. Do not write 'in use' by hand: cards.py accept does it when the form is whole, and 'in use' without whole proof counts as a trial. python scripts/improve/direct/cards.py explains.",
+  "rdna2": {
+    "cards": "RX 6000",
+    "pengvin": "in use",
+    "proof": "RX 6800, 30 December 2026: 0.35 ms less of the card a frame by program, no fps that could be measured, pictures alike by day and by night"
+  },
+  "rdna3": {
+    "cards": "RX 7000",
+    "pengvin": "trial",
+    "proof": ""
+  },
+  "rdna4": {
+    "cards": "RX 9000",
+    "pengvin": "trial",
+    "proof": ""
+  }
+}

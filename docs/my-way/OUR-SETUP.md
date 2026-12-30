@@ -10,6 +10,7 @@
 | **Upscaler** | **FSR 4.1**, mode **performance** | the game's own, FSR 3.1, quality modes |
 | **Frame generation** | **XeSS, 2x**, on a queue of its own, evenly paced | FSR's |
 | **Output** | 3840x2160, so about 1920x1080 is drawn | 2560x1440 at performance draws 1280x720 |
+| **Build** | [play/build.ps1](../../play/build.ps1): fat LTO, **clang** for the C and C++ parts, for this processor | a build without clang, a quick or a debug build |
 | **Console profile** | Series X | Series S |
 | **Switches** | [play/switches.json](../../play/switches.json), `both` and `native` | none |
 | **Picture settings** | [play/settings.ini](../../play/settings.ini) | your own |
@@ -20,6 +21,8 @@
 **Why 4K performance, also on a smaller screen?** FSR 4.1 was at its best there: thin things like hair were clean at exactly half the width and height, and grainy at sizes beside it.
 
 ## Get it
+
+**First, on a Radeon RX 6000 or newer, the shader files:** `play\make-native.ps1`, once. It makes them from your own game, for your card, and says whether they are the same as ours. [More](../improvement-loop/RADEON-NATIVE.md).
 
 **To play:** the scripts in [play/](../../play/README.md) set the switches. For the picture:
 
@@ -58,7 +61,8 @@ That sets renderer, switches, picture, output size and route as above. The line 
 
 ## For agents
 
-1. Run `loop.ps1 check` and read the lines `renderer` and `conditions` **before** the first flight. On a Radeon RX 6000 or newer, `usual renderer` means that you are about to measure the wrong thing: make the pack first.
+1. Build with `play\build.ps1`, never around clang ([AGENTS.md](../../AGENTS.md)).
+1. Run `loop.ps1 check` and read the lines `renderer` and `conditions` **before** the first flight. On a Radeon RX 6000 or newer, `usual renderer` means that you are about to measure the wrong thing: make the pack first: `play\make-native.ps1 -Show` says what is missing for it.
 2. Name the renderer in every table and every sentence with a number. "35 fps" alone says nothing.
 3. Switches such as `LARP_DEFER_LISTS` and `LARP_TILE_QUEUE` tune the usual renderer's way of translating. A result with them there says nothing about the native one.
 4. Never change the person's own settings file without their yes. The loop has its own copy.

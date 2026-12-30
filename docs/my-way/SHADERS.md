@@ -254,7 +254,7 @@ Depth-only passes keep their usual form: their pixel programs have about 7 instr
 - Form: 0 usual, 2 fitted to one partner (mesh with pixel).
 - `<pack name>.pipelines` beside it is the list of pipelines to compile before play.
 
-How to make one: [RADEON-NATIVE.md](../improvement-loop/RADEON-NATIVE.md). You need **two** pack makers. Ours refuses some 50 programs, most of which trace rays. Without the other maker's file under it these are simply missing.
+How to make one: `play\make-native.ps1` ([RADEON-NATIVE.md](../improvement-loop/RADEON-NATIVE.md)). It uses **two** pack makers. Ours refuses some 50 programs, most of which trace rays. Without the other maker's file under it these are simply missing.
 
 ### Try one program: swap folders
 `LARP_PC_RENDER_SWAP=<folder>` puts files of a folder in the place of the pack's programs: `<hash>.<stage>.dxil`, for example `<hash>.compute.dxil`. If the new form reads other things, `<hash>.<stage>.bindings` must lie beside it. The pack stays untouched. To make some:
@@ -309,7 +309,7 @@ A program that is not in the pack draws **nothing**: a decal, a blur, a person i
 
 **Look at `programs-wanted.bin` after every long session.** On 12/28 we knew that things were missing and not which; a day later we found them in this file.
 
-The recipe:
+**In short: `play\make-native.ps1 -Missing`.** By hand:
 1. **Close the game.**
 2. Copy both files under the names `make-pack` knows:
 

@@ -13,20 +13,19 @@ Test PC: 18 cores, 36 threads, 64 GB. All dates are 2026. For the normal release
 4. **`target-cpu=native` is for your own PC only.** Such a program may crash at once on another processor.
 5. **Not every test needs a build.** If the change has a switch, one build can test both sides.
 
-## 2. Check clang first
+## 2. clang, always
 
-Two C libraries (Opus for sound, libdeflate for unpacking files) are faster when built with clang. **If it is missing, the build does not fail. It only prints a warning and gives you a slower program.**
+Two C libraries (Opus for sound, libdeflate for unpacking files) are faster when built with clang. **Without clang a release build on Windows stops.** Before 30 December it only printed a warning and gave a slower program, and people blamed the code.
 
-```sh
-export PATH="/c/Program Files/LLVM/bin:$PATH"     # where LLVM is installed
-clang-cl --version                                 # must print a version
+**The short way, for people and agents:**
+
+```powershell
+cd play
+.\build.ps1 -Install              # Rust, Visual C++ build tools and clang, if they are missing
+.\build.ps1 -Name v1              # the full build, as ours. -Quick: to judge a change
 ```
 
-After the build, look for these lines. None of them may be there:
-
-```sh
-grep -E "no clang-cl|built with the default compiler" <build>/build.log
-```
+It does what the sections below do by hand, and says `with clang` at the end. clang is found on `PATH` or where its installer puts it (`C:\Program Files\LLVM\bin`). `VODKA_SLOW_C=1` goes on without it; that is for machines that only check whether the code builds, never for a program somebody plays or measures.
 
 What clang gives: Opus 10%, libdeflate 2 to 4%. In the game: 1,511 against 1,529 million clocks a frame (1.2%), fps the same (24 Dec, 4 drives each).
 Our memory allocator built with clang (`CC_PREFER_CLANG_CL_OVER_MSVC=1`): no difference, costs nothing.

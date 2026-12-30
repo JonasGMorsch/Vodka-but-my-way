@@ -43,6 +43,8 @@ fn listed(root: &Path, mk: &str, var: &str) -> Vec<PathBuf> {
     out
 }
 
+include!("../clang_or_stop.rs");
+
 fn main() {
     let root = std::env::var_os("LARP_OPUS_SRC").map(PathBuf::from).unwrap_or_else(|| {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("third-party").join("opus-1.5.2")
@@ -78,21 +80,10 @@ fn main() {
     }
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
 
-    // Prefer clang-cl for the native Windows release decoder when installed.
-    // Keep cc's explicit CC / CC_PREFER_CLANG_CL_OVER_MSVC choices and the
-    // normal cl.exe fallback. Never change the compiler for cross builds.
-    let prefer_clang = release
-        && std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc")
-        && std::env::var("HOST") == std::env::var("TARGET")
-        && std::process::Command::new("clang-cl.exe")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-    // (Without this a clang-cl put on PATH later is not noticed, and cl.exe's build stays.)
-    println!("cargo:rerun-if-env-changed=PATH");
-    if release && msvc && !prefer_clang && cfg!(windows) {
-        println!("cargo:warning=no clang-cl.exe on PATH: Opus is built with the default compiler");
-    }
+    // clang-cl for the native Windows release decoder; without it the build
+    // stops. Never change the compiler for cross builds.
+    println!("cargo:rerun-if-changed=../clang_or_stop.rs");
+    let prefer_clang = clang_or_stop("Opus (the game's sound)");
     if release && x86 && msvc {
         add_decoder_dispatch(&mut common, &mut avx2);
     }

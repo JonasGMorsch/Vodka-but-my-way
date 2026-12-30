@@ -1,0 +1,159 @@
+# Which programs are ours on an AMD card, over CoinToss's render.pack of v1.0.0; measured on a RX 7900 XT, 24 December 2026.
+# 'exact': without the faster arithmetic (LARP_AMD_FAST_FP). All of our compute programs, for some keep from frame to frame what once was no number.
+* 0
+* 1
+* 2
+* 4
+ab5455fc6abb804f 3 exact
+962a7cfc5520cf4f 3 exact
+488b12f581b37bfc 3 exact
+7b2c3c1db2298f44 3 exact
+04d46e7934e1fe24 3 exact
+be87288ad49b521b 3 exact
+1f8e2bb1d26f9a53 3 exact
+6d7fe7745ab9c6d8 3 exact
+8d7bf99583310094 3 exact
+5c6224a6bc3a4066 3 exact
+5cf00dc39042edaf 3 exact
+9d1d228b02e56a96 3 exact
+bfad8c6743ac5977 3 exact
+0a5ecfee6b79e13b 3 exact
+0e90505eff274aa4 3 exact
+2bf91065944bcff4 3 exact
+d3c2bcd69864ab66 3 exact
+2809db6c31de483d 3 exact
+191ecaed66eea3b1 3 exact
+e535cfd7baac93b8 3 exact
+# The lamps' ray-traced shadows: nine programs over one atlas, all or none. The pack's lay it out in two ways and the shadows come out as noise.
+96ccb14ef981fd85 3 exact
+0e64f14fae060d04 3 exact
+002e93a6cc2aa355 3 exact
+07c93bfb77fecebb 3 exact
+dbdbf36298727135 3 exact
+b1eb5db361c10621 3 exact
+c07823591d4c66c0 3 exact
+e6ac855a4cddb16d 3 exact
+eb9a057a81d18c42 3 exact
+# Steadier ray-traced reflections and light around: the two resolves, the probes, and where reflections fade with roughness.
+71883e40620a567a 3 exact
+4031c6c05fa7ec48 3 exact
+34fb51b8a0312e82 3 exact
+f0c91b4d2578f5bf 3 exact
+# For the RX 6000 cards only: ours reads its views one lane at a time. The pack's does not, and an RX 6800 was lost to that in another build.
+3e28ebd6128bd351 3 exact rdna2
+# These stay the pack's: the first makes car windows dark, the others belong together.
+-b37565055f2f7d3b 2
+-573d1857e903fab5 2
+-cf43bdbfc75c9296 4
+-656fdcac1e85f2ea 4
+# With ours in the place of one of these (which one is not known) the windows of cars are black and mirror nothing.
+-11bf217ad13edd7c 0
+-11bf217ad13edd7c 2
+-1407289e381df336 0
+-1407289e381df336 2
+-311d36f1c9e4eaa9 0
+-311d36f1c9e4eaa9 2
+-3212e1d185104746 0
+-3212e1d185104746 2
+-3ae25b11290cadde 0
+-3ae25b11290cadde 2
+-4cde906781d9b043 0
+-4cde906781d9b043 2
+-4eb407bd8e8d0223 0
+-4eb407bd8e8d0223 2
+-5277115a95efdb8d 0
+-5277115a95efdb8d 2
+-55e52a40b5d79b20 0
+-55e52a40b5d79b20 2
+-5630e9f88a7bf24d 0
+-5630e9f88a7bf24d 2
+-73644c6a0b7b5b35 0
+-73644c6a0b7b5b35 2
+-758649b5598455c8 0
+-758649b5598455c8 2
+-86077023d6c1ec62 0
+-86077023d6c1ec62 2
+-8f84b28482aaeca9 0
+-8f84b28482aaeca9 2
+-91ab4f26e3c6f348 0
+-91ab4f26e3c6f348 2
+-98d64e449af39d03 0
+-98d64e449af39d03 2
+-9ff3db5ab8609686 0
+-9ff3db5ab8609686 2
+-a5d8f39892a63276 0
+-a5d8f39892a63276 2
+-a885ba5d98ce46bf 0
+-a885ba5d98ce46bf 2
+-b37565055f2f7d3b 0
+-b611cae927f41d36 0
+-b611cae927f41d36 2
+-c4a269f4eeba3cac 0
+-c4a269f4eeba3cac 2
+-c5d4ff74b695d1f2 0
+-c5d4ff74b695d1f2 2
+-c94c4c7b5775cc2b 0
+-c94c4c7b5775cc2b 2
+-d7b97830ede61511 0
+-d7b97830ede61511 2
+-e63bdd53a9b47da8 0
+-e63bdd53a9b47da8 2
+-ef8d349e75ba18d5 0
+-ef8d349e75ba18d5 2
+# These, too: others leave them out on cards of RDNA 3, and ours are no faster.
+-35dff73759428365 0
+-35dff73759428365 2
+-43fc2af1f70920f1 0
+-43fc2af1f70920f1 2
+-59b1ba494f18c894 0
+-59b1ba494f18c894 2
+-c10e7d95d8266d2a 0
+-c10e7d95d8266d2a 2
+-cad3ecfdcdcf2a7d 0
+-cad3ecfdcdcf2a7d 2
+# Ours, but a model changes for its coarser one at once, not by noise: cards of RDNA 3 were found to stop in them.
+271a87c54ac648a5 0 still
+271a87c54ac648a5 2 still
+b5640b1075483a54 0 still
+b5640b1075483a54 2 still
+6590393ed93ff071 0 still
+6590393ed93ff071 2 still
+ef111e39488b7561 0 still
+ef111e39488b7561 2 still
+794198ca2f7c9b67 0 still
+794198ca2f7c9b67 2 still
+1b76a3859a228436 0 still
+1b76a3859a228436 2 still
+26319e68357cef57 0 still
+26319e68357cef57 2 still
+89069e131eabee03 0 still
+89069e131eabee03 2 still
+35625827a266650a 0 still
+35625827a266650a 2 still
+d5bd4e47430e3b15 0 still
+d5bd4e47430e3b15 2 still
+04c03f1fbca6e95a 0 still
+04c03f1fbca6e95a 2 still
+b8df138593588098 0 still
+b8df138593588098 2 still
+a5650efaef2741c6 0 still
+a5650efaef2741c6 2 still
+# Faster than the pack's since loops keep to one way out and empty edges are left out (LARP_LOOP_FOLD=all, LARP_JOIN_EDGES=1), measured on
+# a RX 7900 XT, 25 December 2026: together 0.4 ms of a frame.
+6697dff15287e544 3 rdna3 exact
+39f0e9aeb156a61c 3 rdna3 exact
+577248728544d74b 3 rdna3 exact
+e71c92f2a86c8760 3 rdna3 exact
+7168dd781ca7efb9 3 rdna3 exact
+915ed81ea580a276 3 rdna3 exact
+776d835da5ffa646 3 rdna3 exact
+fd46520032208bed 3 rdna3 exact
+a1bf269d5b19f025 3 rdna3 exact
+2561af9577c47289 3 rdna3 exact
+03e3e26783a5799b 3 rdna3 exact
+d3e5b737ea7cc150 3 rdna3 exact
+2da4beb386509b77 3 rdna3 exact
+2f03a2df10503cef 3 rdna3 exact
+68029c67dca01425 3 rdna3 exact
+a3d1a26ad0c8c2cd 3 rdna3 exact
+2620618869072a85 3 exact

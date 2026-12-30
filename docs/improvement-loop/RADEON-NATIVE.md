@@ -10,35 +10,47 @@ It draws from the engine's own data instead of translating the console's command
 
 - **On 27 December it lost the graphics card six times** (`0x887A0006`): four in 72 automatic starts and twice in play. One way it happens is found and closed since: a program that read a place of a reserved buffer without memory. Whether that was all of it is not proven. Save often. If it happens, send the log.
 - Never tried on RX 7000, RX 9000, or any NVIDIA or Intel card.
-- The files we play with were made on 26 December with the steps below. Files made anew with the script of this branch have all the same programs, about a third of them in a newer translation. Flown four times on 28 December: as fast (34.3 against 34.4 fps), and the same picture side by side, in daylight only. Look at night, rain and water yourself.
+- **The files `make-native.ps1` makes are newer than the ones all our numbers come from** (those are of 26 to 30 December). Compared on 30 December, program by program: every one of ours beside the pack is the same to the bit, but for one that is now in the pack itself. In the pack, about two thirds of the programs are the same to the bit, and a third have newer code from this source and Vodka Continued 1.1.4. The same command run twice gives the same files to the bit. The newer code was **not flown yet with the native renderer**: this line goes when it was. An earlier remake, on 28 December, was as fast as ours (34.3 against 34.4 fps).
+- **The newer files cure something:** in our older pack seven programs of particles that light shines through (`ptfx_PS_Transmission...`: smoke, steam, spray and the like) throw every pixel away, so those are not drawn at all. In the new files they draw.
 
 ## Make the shader files, once
 
-They hold the game's programs, so they are made on your PC from your copy. **Never share or commit them.**
+**What they are and why you have to make them.** The program we build holds the renderer and a translator, but not the game's shaders: those are only in your copy of the game, in the console's form. The usual renderer translates them while it runs. The native one wants them all translated before: that is the *pack*, about 890 MB. It holds the game's programs, so it is made on your PC from your copy. **Never share or commit it.**
 
-**1. Drive once with the usual renderer.** `loop.ps1 setup -Usual`, then `loop.ps1 noise`, does. The lists of shaders are then in `<results folder>/cache/pipelines`.
+**1. One drive with the usual renderer,** so that the game's shaders are written down: `play\manual.ps1 -Usual` until you stand in the world, or the loop (`loop.ps1 setup -Usual`, then `loop.ps1 noise`). If you have played with the usual renderer of this fork before, this is done.
 
-**2. Build the two pack makers.** Ours cannot make some 50 programs, most of them for rays; Hustler AMD's can.
-
-```powershell
-cargo build --release --locked -p hustler-pack
-```
-
-Theirs is the program of the same name in the source of **Hustler AMD beta 7** (GPL-3.0-or-later), built the same way in its own folder. `release/amd/amd-choice.txt` of that source is the `--base-choice` below.
-
-**3. Make the files.** Needs the Windows SDK (10.0.26100 or newer) for Microsoft's shader tools. About 10 minutes on 32 threads.
+**2. One command:**
 
 ```powershell
-python scripts/improve/direct/make_pack.py --lists <results>/cache/pipelines --card rdna2 --base-maker <theirs>/make-pack.exe --base-choice <theirs>/amd-choice.txt --maker target/release/make-pack.exe --shaders <vodka folder>/shader-replace --out <folder>
+cd play
+.\make-native.ps1 -Show      # starts nothing: what is there, what is missing
+.\make-native.ps1
 ```
 
-`--card` sets the translator facts for the whole pack to what the usual renderer publishes on that card (`larp-gpu`, `vendor.rs`): on RDNA 3, helper-at-entry of the five discard programs and the glass kill exclusion, with fast maths off as in the usual renderer. Fast maths and kills-go-on were tuned on RX 6000 and stay on for `--card rdna2` as before; `--amd-fast-fp on|off` and `--kills-go-on <value>` override them. Step 5 runs `join_ps.py` and `ps_reads.py`, so `render.runs`, `render.pixels` and `render.reads` are written.
+It finds your card (RX 6000: `rdna2`, RX 7000: `rdna3`, RX 9000: `rdna4`), builds the two pack makers, makes the files, compares them with ours and tells `play` about them. 10 to 40 minutes; cut off, it goes on where it stopped. It needs Rust, Python 3.9 or newer and the Windows SDK 10.0.26100 or newer, and says how to get what is missing.
 
-It prints the switches to set. **All of them are needed:** without `LARP_PC_RENDER_SWAP` shadows on walls and trees are striped, because the two pack makers write one list in two different layouts.
+**Which shaders come from whom?** You do not have to choose; the script takes for each program what was best for us:
 
-**3b. Nine shorter programs, optional.** `python scripts/improve/direct/ported.py --pack <folder>/render.pack --out <folder>/wide-tiles` puts them into the folder of `LARP_PC_RENDER_SWAP`. It leaves out what your pack binds in another way. What they are and what they bring: [SHADERS.md](../my-way/SHADERS.md#shorter-programs-after-pengvin-30-december).
+| Step | Whose | For which programs | Why |
+|---|---|---|---|
+| 1 | **Hustler AMD beta 7** (CoinTosser, Macko), in [tools/pack-base](../../tools/pack-base/README.md) | all, as the ground; in the end about 57 stay theirs | the only one that can make those that trace rays and look up the triangle they hit |
+| 2 | **ours** (`crates/hustler-pack`), with the hand-written ones of `shaders/replace` | all the others, over them | our register work; the same translator as the usual renderer |
+| 3 | ours, `widen_tiles.py` | 14 readers of the lighting's tile list | both makers' programs then read one layout; without it shadows are striped |
+| 4 | ours, RX 6000 only | 7 programs that kept registers in memory | none does any more |
+| 5 | ours, `join_ps.py` | mesh and pixel programs | a third of the draw calls |
+| 6 | **after PengVIn** (Panzanella), written anew | 9 light and ray programs | RX 6000: in use, 0.35 ms less of the card. RX 7000 and 9000: **a trial**, made into a folder of its own (`wide-tiles-pengvin`); the script prints the command that compares the two. Nobody has done it yet. **One proven report gives it to everybody with that card from the start:** [how](../my-way/CONTRIBUTE-BACK.md#you-have-an-rx-7000-or-9000-the-pull-request-we-want-most) |
 
-**4. The first start compiles for your card,** 10 to 60 minutes. Then tell the loop, and `play/config.local.json` as `pack`:
+Vodka Continued's own `packtool` (in `native/`) only packs and unpacks finished programs; it translates none.
+
+**3. Is it what our PC makes?** The last step says so: `SAME`, `NEARLY` or `NOT THE SAME`, by hashes ([same_pack.py](../../scripts/improve/direct/same_pack.py)). Put that line into your report. With `NOT THE SAME` your numbers and ours are of two different things.
+
+**4. The first start compiles for your card,** 10 to 60 minutes. **Save your game first.**
+
+**5. Now and then: `.\make-native.ps1 -Missing`.** Some programs show up only in certain places. One that the pack does not have draws nothing; the renderer writes it down, and this adds it. We found 16 that way in three hours of play.
+
+The steps one by one, for other options: `python scripts/improve/direct/make_pack.py --help`.
+
+Then tell the loop, and `play/config.local.json` as `pack`:
 
 ```powershell
 .\scripts\improve\loop.ps1 setup -Pack <folder>

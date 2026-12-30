@@ -1,0 +1,4 @@
+# The sources of Opus and libdeflate are the ones this repository has already.
+[env]
+LARP_OPUS_SRC = { value = "../../third-party/opus-1.5.2", relative = true }
+LARP_DEFLATE_SRC = { value = "../../third-party/libdeflate-1.27", relative = true }

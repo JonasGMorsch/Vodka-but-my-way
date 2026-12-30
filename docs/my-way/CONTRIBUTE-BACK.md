@@ -42,6 +42,25 @@ New behaviour comes behind a switch, off by default, unless it is a plain cure. 
 
 What we look at, in this order: does it lose the card or data, is the picture the same, frames over 50 ms, 1% low, fps, processor time, RAM.
 
+## You have an RX 7000 or 9000: the pull request we want most
+
+It makes the native renderer ready for everybody with your card. With what `play\make-native.ps1` made:
+
+1. `loop.ps1 setup -Pack <folder>`, `check` (it has to say *Radeon native renderer* and *as ours*), `noise`.
+2. The native renderer against the usual one, and against the official release if you have it.
+3. The trial: `loop.ps1 ab "ours:" "pengvin:LARP_PC_RENDER_SWAP=<folder>\wide-tiles-pengvin"`.
+4. Pictures of the same places with both, by day and by night: shadows, reflections, wet streets, people.
+5. A drive of ten minutes without an error in the log.
+
+**People test, agents write.** Whether the picture is right, only a person in front of that screen can say. The form keeps the two apart:
+
+```powershell
+python scripts/improve/direct/cards.py form rdna3 > form.json      # rdna4 for RX 9000
+python scripts/improve/direct/cards.py accept rdna3 form.json      # checks it, and writes it into cards.json
+```
+
+It is accepted only when it is whole: native renderer, conditions as ours, three laps a side, not slower, ten minutes without an error, and **what the person saw by day and by night, in their words**. An agent asks for those two answers and copies them; without them it leaves them empty and says so. Never write `in use` into `cards.json` by hand: without whole proof it counts as a trial. If the trial does not hold, write `off` and why. That helps just as much.
+
 ## A report
 
 ```powershell

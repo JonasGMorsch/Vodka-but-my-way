@@ -4,6 +4,13 @@ This is a fork of Vodka Continued about speed. Claude reads this same guide thro
 
 **The conditions first.** We play and measure with the **Radeon native renderer**, FSR 4.1 performance to 3840x2160 and XeSS frame generation 2x: [docs/my-way/OUR-SETUP.md](docs/my-way/OUR-SETUP.md). On a Radeon RX 6000 or newer, numbers from the usual (translating) renderer are not numbers of this fork's main path. `loop.ps1 check` says which one you have and what differs from ours; read it before the first flight.
 
+**Building: with clang, always.** Parts of the program are C and C++. Without clang they get a slower compiler, the program still works, and people blame the code for what is a compiler problem. So:
+
+- Build with **`play\build.ps1`** (`-Name x`, or `-Name x -Quick` to judge a change). It finds clang, builds as ours is built, and says `with clang` at the end. `-Show` tells what is missing.
+- clang missing? **Ask the person, then `play\build.ps1 -Install`** (or `winget install LLVM.LLVM`). A plain `cargo build --release` on Windows stops without it, on purpose.
+- **Never go around that:** no `VODKA_SLOW_C=1`, no `CC=cl`, no debug build to measure or to play. If you cannot get clang, say so and stop.
+- Report a number only with: commit, quick or full, and *with clang*.
+
 **You start with weeks of research done. Use it before you do anything new:**
 
 1. [docs/my-way/LESSONS.md](docs/my-way/LESSONS.md): the mistakes already made, and what hangs an AMD card.
@@ -16,7 +23,8 @@ This is a fork of Vodka Continued about speed. Claude reads this same guide thro
 | They say | You do |
 |---|---|
 | "make it faster on my PC" | the loop: `setup` (with `-Pack` on a Radeon), `check`, `noise`, `improve`. No code needed. Any card |
-| "build it" | [BUILD.md](docs/my-way/BUILD.md). Check `clang-cl --version` first |
+| "build it" | `play\build.ps1 -Show`, then `-Name <name>`. Always with clang (above). Details: [BUILD.md](docs/my-way/BUILD.md) |
+| "use the native renderer", or a Radeon without a pack | `play\make-native.ps1 -Show`, then without `-Show`: [RADEON-NATIVE.md](docs/improvement-loop/RADEON-NATIVE.md) |
 | "let me play" | [play/README.md](play/README.md). `manual.ps1 -Show` first, and tell them what will start |
 | "switch to the best build" | [play/README.md](play/README.md#switch-to-a-better-build): numbers and a long drive first |
 | "things are missing in the picture" | search the log for `a pipeline that will not draw`, then [SHADERS.md](docs/my-way/SHADERS.md) |
@@ -28,6 +36,8 @@ This is a fork of Vodka Continued about speed. Claude reads this same guide thro
 **Which model:** the owner recommends Claude Opus 5.6 for development, and finds DeepSeek Flash 4.1 1214 enough for flag tuning and test runs. If you run tests only: follow the loop, write results down, and leave code alone. If a result surprises you, say so in place of explaining it away.
 
 **Write down what you find,** the failures above all, in the page of its topic: what, why you expected it, numbers, card, processor, driver, date. That is how the next agent starts further along than you did.
+
+**People test, agents write.** You may start the loop, read tables and fill in forms. Whether a picture is right, only the person in front of the screen can say: ask, and copy the answer. Never fill in for them what they saw, and never mark something as proven because the numbers are good. `cards.py` (which programs a family of cards gets from the start) refuses such entries.
 
 ## Working on the code
 
@@ -53,7 +63,7 @@ Make the problem reproducible and keep the change easy to review.
 ## Make it faster on the PC you are on
 
 - Asked for more fps, fewer stutters or less RAM? Follow the [improvement loop](docs/improvement-loop/AGENT-GUIDE.md): it starts the game, flies a fixed route, tries one change at a time and keeps what beats the noise.
-- Before any build, check that `clang-cl --version` works in the same window. Without it the C parts are built with a slower compiler, and only a warning says so.
+- Build with `play\build.ps1`, with clang, or do not measure (see *Building* above).
 - Search open and closed pull requests and issues before you propose anything. If it exists, add your measurements there.
 
 ## Command map
