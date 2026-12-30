@@ -83,7 +83,7 @@ Whatever you use: the rules are the same, and the person at the PC has the last 
 
 ## Known faults and what is not done
 
-- It is based on Vodka Continued **1.1.3**. Version 1.1.4 came out on 29 December and is **not merged**: that is the first open job.
+- It is based on Vodka Continued **1.1.4** (merged 29 December; the new renderer, Multiplayer page and other 1.1.4 changes are in, while the speed work here remains as measured).
 - The Radeon native renderer lost the graphics card six times on 27 December. One cause is found and closed; whether it was the only one is not proven. It is off by default.
 - The newest change (shadow maps beside the lighting) is a few hours old. By day and by night the order was checked command by command, but rain and indoors were not.
 - Linux and HDR are untested with these changes.
