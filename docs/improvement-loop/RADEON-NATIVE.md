@@ -30,6 +30,8 @@ Theirs is the program of the same name in the source of **Hustler AMD beta 7** (
 python scripts/improve/direct/make_pack.py --lists <results>/cache/pipelines --card rdna2 --base-maker <theirs>/make-pack.exe --base-choice <theirs>/amd-choice.txt --maker target/release/make-pack.exe --shaders <vodka folder>/shader-replace --out <folder>
 ```
 
+`--card` sets the translator facts for the whole pack to what the usual renderer publishes on that card (`larp-gpu`, `vendor.rs`): on RDNA 3, helper-at-entry of the five discard programs and the glass kill exclusion, with fast maths off as in the usual renderer. Fast maths and kills-go-on were tuned on RX 6000 and stay on for `--card rdna2` as before; `--amd-fast-fp on|off` and `--kills-go-on <value>` override them. Step 5 runs `join_ps.py` and `ps_reads.py`, so `render.runs`, `render.pixels` and `render.reads` are written.
+
 It prints the switches to set. **All of them are needed:** without `LARP_PC_RENDER_SWAP` shadows on walls and trees are striped, because the two pack makers write one list in two different layouts.
 
 **4. The first start compiles for your card,** 10 to 60 minutes. Then try it in the loop:

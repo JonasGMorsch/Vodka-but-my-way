@@ -6,9 +6,12 @@
 --lists       `created-pipelines.bin` and `created-shaders.bin`, which a drive with the usual renderer writes down (loop.py keeps them in <work>/cache/pipelines)
 --base-maker  make-pack of Hustler AMD (GPL-3.0-or-later). Our translator refuses some 50 programs, most of them trace rays; theirs makes them. docs/improvement-loop/RADEON-NATIVE.md says how to build it
 --maker       ours: cargo build --release -p hustler-pack
+--card        the card the programs are made for; our maker uses the same translator facts as the usual renderer on that card.
+              Fast float maths and kills-go-on were tuned on RX 6000 and stay on for --card rdna2 (override with --amd-fast-fp/--kills-go-on);
+              other cards keep the usual renderer's choices (RDNA 3: fast maths off, kills-go-on on except the glass program).
 Steps: 1. theirs makes all programs. 2. Ours makes all it can anew, over them. 3. The 14 readers of the lighting's tile list get its writer's layout (without this: striped shadows).
 4. RX 6000 only: the seven programs in groups of 1,024 and 512 threads that kept registers in the card's memory, in forms that do not (fewer_threads.py, or another profile of the translator).
-5. The forms for joined draws (optional: about 0.3 to 0.5 fps on an RX 6800). About 10 minutes on 32 threads, 2 GB of disk. Each step is left out if its result is there.
+5. The forms for joined draws (optional: about 0.3 to 0.5 fps on an RX 6800): mesh and pixel programs (join_ps.py writes `<name>.runs` and `<name>.pixels`), and what the pixel programs read. About 10 minutes on 32 threads, 2 GB of disk. Each step is left out if its result is there.
 Then it prints the switches to play with. SPDX-License-Identifier: GPL-3.0-or-later"""
 import argparse, os, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
@@ -22,16 +25,24 @@ PLAIN = 'f22a76fcb967ee59,36f04a4ed0ad1d9b,940c2635dc1312f4,a25ed0e3d4d521ba,359
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for k in ('lists', 'base-maker', 'base-choice', 'maker', 'shaders', 'out'): a.add_argument('--' + k, required=True)
-    a.add_argument('--card', required=True, choices=('rdna2', 'rdna3', 'rdna4')); a.add_argument('--threads', type=int, default=max(1, (os.cpu_count() or 2) - 2)); a.add_argument('--no-joined', action='store_true'); o = a.parse_args()
+    a.add_argument('--card', required=True, choices=('rdna2', 'rdna3', 'rdna4')); a.add_argument('--threads', type=int, default=max(1, (os.cpu_count() or 2) - 2)); a.add_argument('--no-joined', action='store_true')
+    a.add_argument('--amd-fast-fp', choices=('auto', 'on', 'off'), default='auto', help='LARP_AMD_FAST_FP for our maker; auto: on for rdna2 (as the RX 6000 files were made), the card default otherwise')
+    a.add_argument('--kills-go-on', default=None, help='LARP_KILLS_GO_ON for our maker; default: all for rdna2 (as the RX 6000 files were made), the card default otherwise')
+    o = a.parse_args()
     lists = os.path.abspath(o.lists); out = os.path.abspath(o.out); shaders = os.path.join(lists, 'created-shaders.bin'); os.makedirs(out, exist_ok=True); p = lambda n: os.path.join(out, n)
     if not os.path.isfile(shaders) or os.path.getsize(shaders) < 150e6: sys.exit('%s is missing or not complete (about 197 MB): drive a lap with the usual renderer first' % shaders)
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('LARP_')}; env.update(LARP_AMD_FAST_FP='1', LARP_KILLS_GO_ON='all', RUST_LOG='warn', MAKE_PACK_NOT_WRITTEN=PLAIN, N=str(o.threads))
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('LARP_')}; env.update(RUST_LOG='warn', MAKE_PACK_NOT_WRITTEN=PLAIN, N=str(o.threads))
+    fast = {'auto': '1' if o.card == 'rdna2' else None, 'on': '1', 'off': '0'}[o.amd_fast_fp]
+    if fast is not None: env['LARP_AMD_FAST_FP'] = fast
+    kills = o.kills_go_on if o.kills_go_on is not None else ('all' if o.card == 'rdna2' else None)
+    if kills is not None: env['LARP_KILLS_GO_ON'] = kills
 
     def step(n, what, result, *command, **more):
-        if os.path.exists(result): print('[%d of 5] %s: there already' % (n, what)); return
+        results = result if isinstance(result, tuple) else (result,)
+        if all(os.path.exists(r) for r in results): print('[%d of 5] %s: there already' % (n, what)); return
         print('[%d of 5] %s ...' % (n, what), flush=True); t = time.time(); log = p('step-%d.log' % n)
         with open(log, 'w', encoding='utf-8') as f: code = subprocess.run(command, env={**env, **more}, stdout=f, stderr=subprocess.STDOUT, creationflags=0x40).returncode
-        if code or not os.path.exists(result): sys.exit('failed (%s): %s' % (code, log))
+        if code or not all(os.path.exists(r) for r in results): sys.exit('failed (%s): %s' % (code, log))
         print('         %.1f minutes' % ((time.time() - t) / 60))
     py = [sys.executable, '-I']; t = str(o.threads)
     if not os.path.exists(p('render.pack')):
@@ -60,7 +71,7 @@ def main():
         for h in {*THREADS, *sum(PROFILES.values(), [])}:
             for kind in ('bindings', 'dxil'): shutil.copyfile(os.path.join(cured, '%s.compute.%s' % (h, kind)), p(os.path.join('wide-tiles', '%s.compute.%s' % (h, kind))))
     if not o.no_joined:
-        step(5, 'the forms for joined draws', p('render.runs'), *py, os.path.join(HERE, 'join_ms.py'), p('render.pack'), p('render.runs'))
+        step(5, 'the forms for joined draws, mesh and pixel programs', (p('render.runs'), p('render.pixels')), *py, os.path.join(HERE, 'join_ps.py'), p('render.pack'), p('render.runs'))
         step(5, 'what their pixel programs read', p('render.reads'), *py, os.path.join(HERE, 'ps_reads.py'), p('render.pack'), p('render.reads'))
     print('\nTo play and to measure with it:\n  LARP_DIRECT=1 LARP_PC_RENDER_PACK=%s LARP_PC_RENDER_SWAP=%s%s LARP_PC_SORT=64' % (p('render.pack'), p('wide-tiles'), '' if o.no_joined else ' LARP_PC_RUNS_FILE=' + p('render.runs')))
     print('The first start compiles for the card: 10 to 60 minutes.')

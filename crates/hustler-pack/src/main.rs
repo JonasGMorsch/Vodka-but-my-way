@@ -202,13 +202,9 @@ fn run() -> Result<(), String> {
     };
     let [folder, to] = &args[..] else { return Err("make-pack [--card amd|rdna2|rdna3|rdna4|nvidia] [--threads <n>] [--every <n>] <pipelines folder> <render.pack>".to_owned()) };
     let (folder, to) = (Path::new(folder), Path::new(to));
-    let amd = match card.as_str() {
-        "amd" | "rdna2" | "rdna3" | "rdna4" => true,
-        "nvidia" => false,
-        other => return Err(format!("programs for a card of {other}?")),
-    };
-    // What the older layer tells its translator when it has found the card (`larp-gpu`, `host.rs`), before the first program.
-    translated::for_card(amd, card == "rdna2");
+    let kind = translated::Card::parse(&card).ok_or_else(|| format!("programs for a card of {card}?"))?;
+    // What the older layer tells its translator when it has found the card (`larp-gpu`, `vendor.rs`), before the first program.
+    translated::for_card(kind);
     // (`--wave 32`: compute programs of 64 lanes as two waves of 32, on a card that has waves of 64: for comparisons.)
     if let Some(lanes) = wave {
         emit::set_host_max_wave(lanes);
@@ -224,7 +220,7 @@ fn run() -> Result<(), String> {
         }
         None => (read("created-pipelines.bin")?, read("created-shaders.bin")?),
     };
-    let mut base = base.map(|path| over::Base::open(&path).map(|base| base.for_rx_9000(card == "rdna4"))).transpose()?;
+    let mut base = base.map(|path| over::Base::open(&path).map(|base| base.for_rx_9000(kind == translated::Card::Rdna4))).transpose()?;
     // (`--every 40`: one pipeline of forty, for a quick look.)
     let pipelines: Vec<_> = records(&list, b"VICPSOS1", "the list of pipelines")?.into_iter().step_by(every).map(programs).collect();
     let containers: HashMap<u64, &[u8]> = records(&containers, b"VICPSHD1", "the containers")?
