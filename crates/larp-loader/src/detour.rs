@@ -348,6 +348,28 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     unsafe { patch_with(&System, target, old, new) }
 }
 
+/// Writes `new` over the bytes `old` of the title's constant data at `target`. (Not [`patch`]: that asks for memory that may be run, which Windows refuses for
+/// the pages of an image that hold data.) On an error the data is as it was, or readable and writable with the new bytes in it.
+///
+/// # Safety
+/// `target` is mapped data of the title's that no thread reads or writes meanwhile (before the title runs), and `new` may stand there.
+pub unsafe fn patch_data(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
+    let len = old.len();
+    if len == 0 || new.len() != len {
+        return Err(DetourError::Length(new.len()));
+    }
+    // SAFETY: mapped, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let before = [PAGE_WRITECOPY, PAGE_READWRITE].into_iter().find_map(|to| System.protect(target, len, to)).ok_or(DetourError::Protect(target))?;
+    // SAFETY: mapped, by contract, and writable now.
+    unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len) };
+    System.protect(target, len, before).map(|_| ()).ok_or(DetourError::Stuck(target))
+}
+
 unsafe fn patch_with(memory: &impl Memory, target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
     let len = old.len();
     if len == 0 || new.len() != len {
@@ -448,6 +470,24 @@ pub unsafe fn jump_site(target: usize, old: &[u8; 6], hook: usize) -> Result<(),
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+
+    #[test]
+    fn constant_data_of_an_image_is_changed_and_stays_closed() {
+        static DATA: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        let at = std::hint::black_box(DATA.as_ptr()) as usize;
+        // SAFETY: our own constant, which this test alone reads.
+        let read = || unsafe { (at as *const [u8; 12]).read_volatile() };
+        let other = [7; 12];
+        // SAFETY: as above.
+        assert!(matches!(unsafe { patch_data(at, &other, &[0; 12]) }, Err(DetourError::OtherCode(_))));
+        assert_eq!(read()[0], 1);
+        // SAFETY: as above.
+        unsafe { patch_data(at, &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], &[0; 12]) }.expect("written");
+        assert_eq!(read(), [0; 12]);
+        // (The page says what it said before: read only.)
+        let was = System.protect(at, 12, 0x02).expect("a protection");
+        assert_eq!(was, 0x02);
+    }
 
     #[test]
     fn stubs_of_any_length_get_room_of_their_own() {

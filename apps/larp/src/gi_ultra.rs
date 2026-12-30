@@ -79,9 +79,9 @@ pub(super) unsafe fn full_reflections(hash: &str, base: usize) {
     };
     // One level alone may change: each is whole by itself.
     // SAFETY: as above.
-    match places.iter().try_for_each(|at| unsafe { larp_loader::patch(start + at, &HALF, &FULL) }) {
+    match places.iter().try_for_each(|at| unsafe { larp_loader::patch_data(start + at, &HALF, &FULL) }) {
         Ok(()) => tracing::info!("reflections: full detail at every quality level"),
-        Err(e) => tracing::warn!("reflections: full detail not set at every level: {e}"),
+        Err(e) => tracing::warn!("reflections: full detail not set at every level: {e} ({})", std::io::Error::last_os_error()),
     }
 }
 
