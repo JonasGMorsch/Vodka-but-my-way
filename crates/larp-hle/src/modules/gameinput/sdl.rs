@@ -98,7 +98,7 @@ const AXES: usize = 6;
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
-const HINTS: [(&CStr, &CStr); 3] = [
+const HINTS: [(&CStr, &CStr); 4] = [
     // SDL would set the system timer to 1 ms for the process: the title's
     // timing would then differ with SDL3.dll there or not.
     (c"SDL_TIMER_RESOLUTION", c"0"),
@@ -108,6 +108,10 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // The pads are read whatever window has focus, as XInput reads them;
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
+    // Its XInput way gave a program without the focus nothing, for all of the
+    // hint above (SDL 3.4.20, an Xbox One S pad over Bluetooth, Windows 26300);
+    // raw input does, and has the pads XInput has.
+    (c"SDL_JOYSTICK_RAWINPUT", c"1"),
 ];
 
 /// Keeps SDL from DirectInput, set when a device does not answer it. SDL holds
