@@ -37,6 +37,8 @@ const HALT: f64 = 250.0;
 /// How much a step may be off its picture to catch up, and how much of what is missing one step takes on.
 const BAND: f64 = 0.15;
 const PART: f64 = 0.2;
+/// Milliseconds the game's clock may be off the true time. Beyond it the true time counts at once: whatever the pictures say, the game never runs slow for long.
+const OFF: f64 = 100.0;
 
 #[derive(Default)]
 struct Steps {
@@ -72,7 +74,11 @@ impl Steps {
         of.sort_by(f64::total_cmp);
         let usual = of[of.len() / 2];
         self.behind += real;
-        let step = (usual + (self.behind - usual) * PART).clamp(usual * (1.0 - BAND), usual * (1.0 + BAND)).max(1.0);
+        let step = if (self.behind - usual).abs() > OFF {
+            self.behind.max(1.0)
+        } else {
+            (usual + (self.behind - usual) * PART).clamp(usual * (1.0 - BAND), usual * (1.0 + BAND)).max(1.0)
+        };
         self.behind -= step;
         step
     }
@@ -178,6 +184,22 @@ mod tests {
         assert_eq!((s.step(4000.0), s.behind), (4000.0, 0.0));
         s.picture(at + 4000.0);
         assert_eq!(s.step(30.0), 30.0, "no pictures to go by yet");
+    }
+
+    /// 12/30/2026, the first try in the game: every picture was told of twice, and the game ran a quarter too slow.
+    #[test]
+    fn pictures_that_say_something_wrong_do_not_slow_the_game_down() {
+        for wrong in [0.3, 0.7, 1.5, 3.0] {
+            let mut s = Steps::default();
+            let (mut at, mut given, mut most) = (0.0, 0.0, 0.0f64);
+            for k in 1..=2000 {
+                at += 27.0 * wrong;
+                s.picture(at);
+                given += s.step(27.0);
+                most = most.max((27.0 * f64::from(k) - given).abs());
+            }
+            assert!(most <= OFF + 81.0, "{wrong}: {most} ms off");
+        }
     }
 
     #[test]

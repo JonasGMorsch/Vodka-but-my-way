@@ -219,8 +219,9 @@ pub(super) fn shows() -> Option<Instant> {
 
 /// The picture of the frame whose tick began `of` is made, and goes to the window.
 pub(super) fn seen(of: Option<Instant>) {
-    super::steps::picture();
+    // (Asked for every frame twice where a thread of its own shows the pictures: the first time there is none.)
     let Some(of) = of else { return };
+    super::steps::picture();
     noted(of.elapsed());
     if let Some(line) = way().aged(of.elapsed().as_secs_f32() * 1e3) {
         tracing::info!("PC renderer: {line}");
