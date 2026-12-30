@@ -232,7 +232,7 @@ Then `LARP_PC_RUNS_FILE=<packs>/render-rows.runs`. The three files must have the
 
 **Three traps:**
 - **Use the scripts in `scripts/improve/direct`.** `tools/measure/join_ps.py` has the same name but is the older try of 12/27, the way that **lost**.
-- `make_pack.py` runs `join_ms.py` only. It makes **no `.pixels`**. Without that file you silently get about three times the calls. Run `join_ps.py` yourself. The log says how many pixel programs have a form.
+- `make_pack.py` runs `join_ps.py`, which writes both `.runs` and `.pixels`. An older pack may have a `.runs` from `join_ms.py` and **no `.pixels`**: without that file you silently get about three times the calls. Run `join_ps.py` yourself. The log says how many pixel programs have a form.
 - A changed pack needs new files.
 
 | | Before | After |
@@ -345,7 +345,7 @@ Tools: `LARP_NARROW` for programs named by hash, `make-pack --wave 32` for all, 
 
 | Card | What exists | What is unknown |
 |---|---|---|
-| RX 7000 (RDNA 3) | a pack was made whole on 12/27: 27,838 programs, 0 failed. It has never drawn a picture | everything in the game. More registers a SIMD on the larger cards, so spill should matter less. Loop tails, loop exit, profiles and narrow programs are off there. Fast maths: off in the usual renderer, on in packs by `make_pack.py` |
+| RX 7000 (RDNA 3) | a pack was made whole on 12/27: 27,838 programs, 0 failed. It has never drawn a picture | everything in the game. More registers a SIMD on the larger cards, so spill should matter less. Loop tails, loop exit, profiles and narrow programs are off there. Packs made since 12/30 use the card's usual-translator facts (helper-at-entry of the five discard programs, the glass kill exclusion) and the usual renderer's fast maths: off on RDNA 3 (`--amd-fast-fp on` asks for it; packs before had it on and `LARP_KILLS_GO_ON=all`) |
 | RX 9000 (RDNA 4) | `--card rdna4`; fast maths already on | all the rest, and FSR's faster programs |
 | Other RX 6000 | the same register rules, so the counts should hold | fps, cards with 8 GB |
 | NVIDIA | `--card nvidia` in `make-pack`; our register work is off there | whether empty dispatches and draw calls cost anything there; RGA does not help, use Nsight |
