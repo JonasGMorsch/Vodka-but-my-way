@@ -8,9 +8,10 @@ use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
+use windows_sys::Win32::Devices::Display::*;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -157,6 +158,54 @@ fn told(monitor: HMONITOR) -> Option<(RECT, RECT, Vec<u16>)> {
         let mut info: MONITORINFOEXW = std::mem::zeroed();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         (GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0).then(|| (info.monitorInfo.rcMonitor, info.monitorInfo.rcWork, info.szDevice.to_vec()))
+    }
+}
+
+/// How many pictures a second the screen the game's window is on shows; none: there is no window, or nobody says. (Asked again when the window is on
+/// another screen or that one has another rate: the exact answer takes Windows some time.)
+pub(crate) fn refresh() -> Option<f64> {
+    static LAST: Mutex<(isize, u32, Option<f64>)> = Mutex::new((0, 0, None));
+    let window = ours()?;
+    // SAFETY: a plain question.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let (.., device) = told(monitor)?;
+    // SAFETY: a name that ends with nought, and a structure that says its size.
+    let whole = unsafe {
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        (EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0).then_some(mode.dmDisplayFrequency)?
+    };
+    let mut last = lock(&LAST);
+    if (last.0, last.1) != (monitor as isize, whole) {
+        // (Nought and one are "the hardware's own".)
+        *last = (monitor as isize, whole, exactly(&device).or((whole > 1).then_some(f64::from(whole))));
+        tracing::info!("window: its screen shows {:?} pictures a second", last.2);
+    }
+    last.2
+}
+
+/// The rate of the screen on this device as it is, 59.94 say, where the usual question rounds.
+fn exactly(device: &[u16]) -> Option<f64> {
+    // SAFETY: Windows fills as many of each as it is given room for, and says how many; each request says its kind and size.
+    unsafe {
+        let (mut paths, mut modes) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != 0 {
+            return None;
+        }
+        let mut all: Vec<DISPLAYCONFIG_PATH_INFO> = vec![std::mem::zeroed(); paths as usize];
+        let mut its: Vec<DISPLAYCONFIG_MODE_INFO> = vec![std::mem::zeroed(); modes as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, all.as_mut_ptr(), &mut modes, its.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return None;
+        }
+        all.iter().take(paths as usize).find_map(|path| {
+            let mut name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
+            name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            (name.header.adapterId, name.header.id) = (path.sourceInfo.adapterId, path.sourceInfo.id);
+            let rate = path.targetInfo.refreshRate;
+            (DisplayConfigGetDeviceInfo(&mut name.header) == 0 && text(&name.viewGdiDeviceName) == text(device) && rate.Numerator != 0 && rate.Denominator != 0)
+                .then(|| f64::from(rate.Numerator) / f64::from(rate.Denominator))
+        })
     }
 }
 

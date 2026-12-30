@@ -10,8 +10,8 @@ use larp_game::hooks::{Function, Hooks};
 pub(crate) mod bones;
 pub(crate) mod jobs;
 #[cfg(test)]
-mod late;
 mod mapped;
+mod late;
 mod phase_room;
 mod queue_put;
 mod ranges;

@@ -92,7 +92,7 @@ impl Pace {
     /// The engine wants frames of so many microseconds (0: as it likes).
     pub(super) fn set(&self, microseconds: u32) {
         let asked = if microseconds == 0 { SIXTIETH } else { Duration::from_micros(microseconds.into()) };
-        let every = length(asked, (self.cap)());
+        let every = length(asked, (self.cap)()).max(super::frames::shortest());
         {
             let mut c = self.clock();
             c.asked = asked;
@@ -109,7 +109,7 @@ impl Pace {
         let (tick, left, every) = {
             let mut c = self.clock();
             // (The player may have changed it.)
-            let every = length(c.asked, (self.cap)());
+            let every = length(c.asked, (self.cap)()).max(super::frames::shortest());
             if every != c.every {
                 c.set(every, now);
             }
