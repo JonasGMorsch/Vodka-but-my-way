@@ -1300,6 +1300,53 @@ fn losing_focus_disarms_the_keyboard_reset_and_refreshes_its_prompt() {
     assert_eq!(prompt(&s), Control::Button("Reset".into()));
 }
 
+/// "Quit game" in the pause menu: one more press ends the game, going back does not.
+#[test]
+fn the_pause_menus_quit_asks_once_more() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    for back in [true, false] {
+        s.menu.open = false;
+        s.menu.swallow = None;
+        // (The press that chose the row is still down.)
+        s.menu.held = CONFIRM;
+        input::open_from_pause(&mut s, crate::pausemenu::Entry::Quit);
+        assert!(s.menu.open && s.menu.armed);
+        input::poll(&mut s, CONFIRM, true, &[]);
+        assert_eq!(change::ENDED.load(Relaxed), 0);
+        input::poll(&mut s, 0, false, &[]);
+        input::poll(&mut s, if back { BACK } else { CONFIRM }, true, &[]);
+        assert_eq!((s.menu.open, change::ENDED.load(Relaxed)), if back { (false, 0) } else { (true, 1) });
+    }
+}
+
+/// From the first tab with a controller: LB, A, A. One press alone, or a press after moving away, ends nothing.
+#[test]
+fn the_game_closes_at_the_second_press() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.menu.shown = Some(view::build(&mut s));
+    press(&mut s, PREV_PAGE);
+    assert_eq!((Tab::ALL[s.menu.page], s.menu.selected()), (Tab::Exit, Some(Item::CloseGame)));
+    for not in [LEFT, RIGHT, RESET] {
+        press(&mut s, not);
+        assert!(!s.menu.armed);
+    }
+    press(&mut s, CONFIRM);
+    assert!(s.menu.armed);
+    press(&mut s, NEXT_PAGE);
+    press(&mut s, PREV_PAGE);
+    press(&mut s, CONFIRM);
+    input::suspend_at(&mut s, Instant::now());
+    press(&mut s, 0);
+    press(&mut s, CONFIRM);
+    assert_eq!(change::ENDED.load(Relaxed), 0);
+    press(&mut s, CONFIRM);
+    assert_eq!(change::ENDED.load(Relaxed), 1);
+}
+
 #[test]
 fn losing_focus_ends_a_rebind_and_ignores_what_is_still_held_on_return() {
     if !isolated(&[]) { return }

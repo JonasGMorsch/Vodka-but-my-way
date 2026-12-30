@@ -18,12 +18,14 @@ pub(super) enum Tab {
     Controller,
     DualSense,
     Advanced,
+    /// The last one, so that a controller comes to it from the first with one press.
+    Exit,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 7] = [
+    pub(super) const ALL: [Tab; 8] = [
         Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::Controller, Self::DualSense,
-        Self::Advanced,
+        Self::Advanced, Self::Exit,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -35,6 +37,7 @@ impl Tab {
             Self::Controller => "Controller",
             Self::DualSense => "DualSense",
             Self::Advanced => "Advanced",
+            Self::Exit => "Exit",
         }
     }
 }
@@ -45,6 +48,8 @@ pub(super) enum Item {
     Control(Id),
     /// One of [`PAD_ACTIONS`], or [`RESET_BUTTONS`].
     Pad(u8),
+    /// Ends the game.
+    CloseGame,
 }
 
 pub(super) struct Group {
@@ -119,6 +124,7 @@ pub(super) fn groups(tab: Tab) -> &'static [Group] {
         Tab::KeyBindings => BINDINGS,
         Tab::Controller => BUTTONS,
         Tab::DualSense => PLAYSTATION,
+        Tab::Exit => EXIT,
         Tab::Advanced => &[RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
     }
 }
@@ -129,6 +135,8 @@ const OVERRIDES: Group = Group {
     major: true,
     items: &[],
 };
+
+const EXIT: &[Group] = &[group("Game", &[Item::CloseGame])];
 
 const CONTROLS: &[Group] = &[
     group("Mouse", &[
@@ -241,6 +249,12 @@ const BUTTONS: &[Group] = &[
 const FLYING: &str = "Aircraft bumper yaw (Controls) puts yaw on L1/R1, fire on Cross and the weapon wheel on Square.";
 /// Under Boats and swimming.
 const SWIMMING: &str = "Swimming uses your On foot buttons. Changing one here changes it on foot too.";
+
+/// Of [`Item::CloseGame`]. (The title writes its save by itself: what it has begun to write is written to the end, and nothing is added.)
+pub(super) const CLOSE_GAME: Words = Words {
+    label: "Close the game",
+    about: "Ends the game and goes back to Windows. What you did since the last save is lost. Press twice.",
+};
 
 /// The row that puts every action back on its own button, in every set.
 pub(super) const RESET_BUTTONS: u8 = u8::MAX;
@@ -849,6 +863,7 @@ mod tests {
             Id::PromptStyle, Id::ResetDefaults,
         ].map(Item::Control));
         all.extend((0..mnk::CONTROLS.len()).map(|i| Item::Control(Id::Bind(i))));
+        all.push(Item::CloseGame);
         all
     }
 
@@ -874,6 +889,7 @@ mod tests {
                             let w = pad_words(at);
                             (w.label, w.about)
                         }
+                        Item::CloseGame => (CLOSE_GAME.label, CLOSE_GAME.about),
                     };
                     assert!((1..=34).contains(&label.chars().count()), "{tab:?}: {label}");
                     assert!((1..=200).contains(&about.chars().count()), "{label}: {about}");

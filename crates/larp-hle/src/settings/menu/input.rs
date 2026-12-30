@@ -134,6 +134,15 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         return true;
     }
 
+    // One of our rows in the title's pause menu: the press is ours, not the title's.
+    if !s.menu.open && s.menu.swallow.is_none() && pressed & CONFIRM != 0
+        && let Some(entry) = crate::pausemenu::confirm()
+    {
+        open_from_pause(s, entry);
+        view::refresh(s, now, true);
+        return true;
+    }
+
     let first_person = pressed & FIRST_PERSON != 0;
     if first_person {
         change::flush(s);
@@ -176,6 +185,18 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         view::refresh(s, now, dirty);
     }
     true
+}
+
+/// As F10 opens it; for "Quit game" at the last tab, with the first of its two presses done.
+pub(super) fn open_from_pause(s: &mut State, entry: crate::pausemenu::Entry) {
+    s.menu.open = true;
+    pointer::set_open(true);
+    if entry == crate::pausemenu::Entry::Quit {
+        s.menu.leave();
+        s.menu.page = Tab::ALL.len() - 1;
+        s.menu.positions[s.menu.page].item = Some(Item::CloseGame);
+        s.menu.armed = true;
+    }
 }
 
 fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
