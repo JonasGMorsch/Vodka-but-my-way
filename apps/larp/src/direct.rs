@@ -69,6 +69,7 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
         around_turn: |turn| crate::title_opt::small_cuts::frame_heaps_flip(turn),
         texture_bias: larp_gpu::upscaler_bias_less(),
         intel_computes: larp_gpu::xefg::lists_for_compute,
+        anti_lag: hustler_pc::render::anti_lag::AntiLag { tick: larp_gpu::antilag::lent_tick, ends: larp_gpu::antilag::lent_ends, shows: larp_gpu::antilag::lent_shows },
         panels: larp_gpu::overlay::direct::over,
         messages: larp_gpu::window_input,
         leave: |code| {

@@ -52,13 +52,16 @@ impl Beat {
     }
 }
 
-/// The most a frame is held (`LARP_XEFG_SMOOTH_MS`, 20 at most, 0: never).
+/// The most a frame is held (`LARP_XEFG_SMOOTH_MS`, 20 at most, 0: never). Only XeSS frame generation asks.
 pub fn most() -> Duration {
     parse(std::env::var("LARP_XEFG_SMOOTH_MS").ok().as_deref())
 }
 
+/// (12: pictures within 2 ms of even 60% -> 89% of the time, 12/23/2026, for some 8 ms on average.)
+const USUAL_MS: u64 = 12;
+
 fn parse(value: Option<&str>) -> Duration {
-    Duration::from_millis(value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(20))
+    Duration::from_millis(value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(USUAL_MS).min(20))
 }
 
 #[cfg(test)]
@@ -116,8 +119,8 @@ mod tests {
     }
 
     #[test]
-    fn it_is_off_unless_asked_for_and_bounded() {
-        for (value, want) in [(None, 0), (Some("0"), 0), (Some("x"), 0), (Some(" 12 "), 12), (Some("500"), 20)] {
+    fn it_is_on_unless_told_otherwise_and_bounded() {
+        for (value, want) in [(None, 12), (Some("0"), 0), (Some("x"), 12), (Some(" 5 "), 5), (Some("500"), 20)] {
             assert_eq!(parse(value), ms(want));
         }
     }

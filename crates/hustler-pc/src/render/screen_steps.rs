@@ -7,6 +7,7 @@
 //! come, those of other chains and of our own among them.
 //!
 //! `LARP_XESS_AS_IT_COMES=1`: nothing is watched.
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -19,6 +20,8 @@ use super::*;
 /// Nanoseconds from picture to picture (0: as they come).
 static STEP: AtomicU64 = AtomicU64::new(0);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+/// The presents to come, in their order: true for a generated picture. (Empty: the game's own.)
+static DUE: Mutex<VecDeque<bool>> = Mutex::new(VecDeque::new());
 /// What stood in the table: `IDXGISwapChain::Present` and `IDXGISwapChain1::Present1`, at [`PLACES`].
 static BEFORE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 const PLACES: [usize; 2] = [8, 22];
@@ -30,6 +33,28 @@ pub(super) fn every(step: Duration) {
     STEP.store((step.as_nanos() as u64).saturating_mul(15) / 16, Relaxed);
 }
 
+/// A frame goes to the library: its generated picture comes first, then its own. (That of the frame before may still be to come, but no more.)
+pub(super) fn comes(both: bool) {
+    due(&mut lock(&DUE), both);
+}
+
+fn due(line: &mut VecDeque<bool>, both: bool) {
+    while line.len() > 1 {
+        line.pop_front();
+    }
+    if both {
+        line.push_back(true);
+    }
+    line.push_back(false);
+}
+
+/// It said how many pictures the frame got. Where it made none after all, nobody knows how many of the line are out: it begins anew.
+pub(super) fn came(both: bool, shown: u32) {
+    if both && shown < 2 {
+        lock(&DUE).clear();
+    }
+}
+
 /// They go as they come again.
 pub(super) fn as_they_come() {
     STEP.store(0, Relaxed);
@@ -37,8 +62,17 @@ pub(super) fn as_they_come() {
 }
 
 fn hold(flags: u32) {
+    if flags & ONLY_ASKS != 0 {
+        return;
+    }
+    wait();
+    let generated = lock(&DUE).pop_front().unwrap_or(false);
+    anti_lag::shows(generated);
+}
+
+fn wait() {
     let step = Duration::from_nanos(STEP.load(Relaxed));
-    if step.is_zero() || flags & ONLY_ASKS != 0 {
+    if step.is_zero() {
         return;
     }
     let mut last = lock(&LAST);
@@ -103,4 +137,25 @@ fn put(factory: &IDXGIFactory5, device: &ID3D12Device) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_generated_picture_comes_before_its_own_frame() {
+        let mut line = VecDeque::new();
+        // The own picture of a frame is still to come when the next goes out.
+        due(&mut line, true);
+        assert_eq!(line.pop_front(), Some(true));
+        due(&mut line, true);
+        assert_eq!(line, [false, true, false]);
+        line.drain(..2);
+        due(&mut line, false);
+        assert_eq!(line, [false, false]);
+        // Presents that never came do not pile up.
+        (0..9).for_each(|_| due(&mut line, true));
+        assert_eq!(line, [false, true, false]);
+    }
 }

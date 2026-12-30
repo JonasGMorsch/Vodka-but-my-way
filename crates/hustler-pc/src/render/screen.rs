@@ -30,7 +30,7 @@ use super::submit::lock;
 use super::fidelityfx::{Between, Generator, Library};
 use super::textures::{Tex, Textures};
 use super::xess::{self, Intel};
-use super::{between, frames, late, pictures};
+use super::{anti_lag, between, frames, late, pictures};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -589,6 +589,7 @@ impl State {
             }
             self.shots.take(frame, Shot { size: [size[0], height], format, pitch, rows, white: 0.0 });
         }
+        anti_lag::ends();
         let sent = Instant::now();
         let told = e.paced.give(paced::Frame { set, patches, both, made, step, inputs: inputs.filter(|_| intels), input: self.input.take() }).map(|waited| {
             late::waited(waited);

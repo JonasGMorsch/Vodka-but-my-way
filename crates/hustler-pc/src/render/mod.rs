@@ -65,6 +65,7 @@ pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod late;
 pub(crate) mod steps;
+pub mod anti_lag;
 mod layouts;
 pub mod live;
 pub(crate) mod libraries;

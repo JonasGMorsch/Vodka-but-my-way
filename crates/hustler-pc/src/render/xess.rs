@@ -384,6 +384,11 @@ impl Intel {
         Ok(())
     }
 
+    /// Whether the frame that is presented next gets a generated picture.
+    pub(super) fn on(&self) -> bool {
+        self.on
+    }
+
     /// The frame's list is sent, and its present is next.
     pub(super) fn before_present(&self) {
         self.mark(SUBMIT_ENDS);

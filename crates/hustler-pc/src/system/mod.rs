@@ -51,6 +51,8 @@ pub struct Game<'a> {
     pub texture_bias: Option<f32>,
     /// Has Intel's frame generation make its lists for a compute queue, and says whether it does.
     pub intel_computes: fn(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool,
+    /// The driver's own way to have the pad read late.
+    pub anti_lag: crate::render::anti_lag::AntiLag,
     /// What lies over a picture of this size: the performance panel, the menu, notices.
     pub panels: fn([u32; 2]) -> Vec<std::sync::Arc<larp_overlay::Flat>>,
     /// Who gets the window's messages for keys and the mouse.
@@ -111,6 +113,7 @@ pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game<
     let _ = crate::render::TEXTURE_BIAS.set(game.texture_bias);
     let _ = crate::panels::OVER.set(game.panels);
     let _ = crate::render::INTEL_COMPUTES.set(game.intel_computes);
+    let _ = crate::render::anti_lag::BY.set(game.anti_lag);
     let asked = streamed::Asked { target: game.stream_budget, awaited: reads::into };
     let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
         let store = store::Store::open(folder, *bytes).map(|store| if let Some(lent) = &game.lent { store.lent(lent) } else { store });

@@ -1,4 +1,5 @@
-//! The game's tick begins late, so that what the pad says is young when the picture is seen (`LARP_PC_LATE=<ms>`; `LARP_DELAY_STATS=1` says how old).
+//! The game's tick begins late, so that what the pad says is young when the picture is seen (`LARP_PC_LATE=<ms>`; `LARP_DELAY_STATS=1` says how old,
+//! into the log and, with `LARP_DELAY_FILE=<file>`, behind what that file has. Both switches can be turned while the game runs).
 //!
 //! A frame that is ready early waits: for its even step ([`super::pace`]), for the card to be through with the one before, for its place in the line of
 //! those to be shown. All that time is as old as its input, for the game reads the pad first thing in its tick. Begun later by what the frame would wait,
@@ -17,6 +18,7 @@ use super::live::Live;
 
 /// Milliseconds of waiting that are left to a frame. Nought, or nothing: ticks begin as they come.
 static LEFT: Live = Live::new("LARP_PC_LATE");
+static STATS: Live = Live::new("LARP_DELAY_STATS");
 /// Frames to a line of the log.
 const FRAMES: usize = 300;
 /// More frames under way than this are of a hand-over that did not come.
@@ -118,8 +120,8 @@ fn left() -> Option<f32> {
 
 /// Whether frames are followed at all.
 fn on() -> bool {
-    static SAID: OnceLock<bool> = OnceLock::new();
-    left().is_some() || super::steps::on() || *SAID.get_or_init(|| std::env::var("LARP_DELAY_STATS").is_ok_and(|v| v.trim() == "1") || std::env::var_os(FILE).is_some())
+    static FILED: OnceLock<bool> = OnceLock::new();
+    left().is_some() || super::steps::on() || STATS.get().is_some_and(|n| n != 0) || *FILED.get_or_init(|| std::env::var_os(FILE).is_some())
 }
 
 /// `LARP_PC_TICKS_FILE=<file>`: a line for each frame, when its tick began and when its picture went to the window, in the counts of
@@ -171,12 +173,16 @@ pub(crate) static TICK: AtomicUsize = AtomicUsize::new(0);
 pub(crate) extern "system" fn tick(state: usize) -> usize {
     if on() {
         if left().is_some() {
+            // (What AMD's driver takes of the waits below is no wait of the frames any more, and this one goes back by it.)
             let late = way().late.now;
             // (Below that a sleep is longer than what it is for.)
             if late >= 0.5 {
                 std::thread::sleep(Duration::from_secs_f32(late / 1e3));
             }
         }
+    }
+    super::anti_lag::tick();
+    if on() {
         way().tick(Instant::now());
     }
     // SAFETY: the function whose place this took; its caller passes the state alone.
@@ -198,6 +204,35 @@ pub(super) fn built() {
 pub(crate) fn posted(token: u64) {
     if token == 0 && on() {
         way().posted();
+    }
+}
+
+/// What stands between a frame and its present on the thread that shows them, and how long it did, in microseconds of all frames since the last line:
+/// the card, the even beat, Intel's library for latency, the present itself.
+#[derive(Clone, Copy)]
+pub(super) enum Part {
+    Card,
+    Beat,
+    Xell,
+    Present,
+}
+
+static PARTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(super) fn part(which: Part, since: Instant) {
+    PARTS[which as usize].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// A line for the log goes behind what `LARP_DELAY_FILE` has as well, with the seconds of the run: a run at play logs warnings only.
+fn filed(line: &str) {
+    use std::io::Write;
+    static TO: OnceLock<Option<(Mutex<std::fs::File>, Instant)>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let file = std::env::var_os("LARP_DELAY_FILE")?;
+        Some((Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(file).ok()?), Instant::now()))
+    });
+    if let Some((to, began)) = to {
+        let _ = writeln!(to.lock().unwrap_or_else(PoisonError::into_inner), "{:.0} s: {line}", began.elapsed().as_secs_f32());
     }
 }
 
@@ -233,6 +268,9 @@ pub(super) fn seen(of: Option<Instant>) {
     super::steps::picture();
     noted(of.elapsed());
     if let Some(line) = way().aged(of.elapsed().as_secs_f32() * 1e3) {
+        let [card, beat, xell, present] = [0, 1, 2, 3].map(|i| PARTS[i].swap(0, Relaxed) as f64 / 1e3 / FRAMES as f64);
+        let line = format!("{line}; on the way to the window: card {card:.1}, even beat {beat:.1}, XeLL {xell:.1}, present {present:.1} ms");
+        filed(&line);
         tracing::info!("PC renderer: {line}");
     }
 }

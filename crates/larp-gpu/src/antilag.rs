@@ -287,6 +287,9 @@ fn wanted() -> bool {
 /// is running now (`running().is_some()`), so Anti-Lag yields exactly while
 /// a generated frame is pacing the queue.
 fn fg_enabled() -> bool {
+    if LENT.get().is_some() {
+        return LENT_RESTS.load(Relaxed);
+    }
     crate::dlssfg::generated_each() != 0
         || crate::dlssfg::running().is_some()
         || crate::xefg::reserves_latency()
@@ -300,8 +303,10 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 fn api(make: bool) -> Option<&'static Api> {
     let loaded = if make {
         API.get_or_init(|| {
-            let made = crate::host::host()
-                .map(|h| h.device.clone())
+            let made = LENT
+                .get()
+                .cloned()
+                .or_else(|| crate::host::host().map(|h| h.device.clone()))
                 .ok_or_else(|| "no host device".to_owned())
                 .and_then(|device| create(&device));
             if let Err(why) = &made {
@@ -392,6 +397,44 @@ pub fn tick_start() {
     if hr != S_OK {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a tick's update (said once)"));
+    }
+}
+
+/// The card of a renderer that has its own (`hustler-pc`), where this layer has no host device; its first tick lends it.
+static LENT: OnceLock<windows::Win32::Graphics::Direct3D12::ID3D12Device> = OnceLock::new();
+/// That renderer generates pictures and cannot tell the driver which: Anti-Lag 2 rests.
+static LENT_RESTS: AtomicBool = AtomicBool::new(false);
+
+/// [`tick_start`] for such a renderer: `generates` while it shows generated pictures, `told` if each present is marked then ([`lent_shows`]).
+pub fn lent_tick(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, generates: bool, told: bool) {
+    if wanted() && LENT.get().is_none() {
+        let _ = LENT.set(device.clone());
+    }
+    LENT_RESTS.store(generates && !told, Relaxed);
+    tick_start();
+}
+
+/// [`end_of_frame`] for such a renderer.
+pub fn lent_ends() {
+    lent_mark(SIGNAL_END_OF_FRAME);
+}
+
+/// [`frame_type`] for such a renderer.
+pub fn lent_shows(generated: bool) {
+    lent_mark(SIGNAL_FG_FRAME_TYPE | if generated { IS_INTERPOLATED_FRAME } else { 0 });
+}
+
+/// A mark that does not wait for [`GIVING`]: the tick holds that for as long as the driver holds the tick, and a present must not stand behind it. (The SDK
+/// makes these calls from the render and the present thread as they come, beside `Update`, without a lock.)
+fn lent_mark(flags: u32) {
+    if !wanted() || GIVEN.load(Relaxed) != MODE_ON {
+        return;
+    }
+    let Some(api) = api(false) else { return };
+    let hr = api.mark(flags);
+    if hr != S_OK {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?hr, flags, "Anti-Lag 2: the driver refused a frame generation marker (said once)"));
     }
 }
 
