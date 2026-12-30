@@ -72,6 +72,24 @@ These start below the 34.4 above because FSR 4.1 came in between: a finer pictur
 
 Single changes with their numbers, and **what did not help**: [FINDINGS.md](../improvement-loop/FINDINGS.md). How the last two work: [GPU-FRAME.md](GPU-FRAME.md).
 
+## RX 7900 XTX (RDNA 3), usual renderer
+
+One report, 30 December 2026: RX 7900 XTX 24 GB (driver 26.12.1), Ryzen 7 9800X3D (8 cores, 16 threads), 32 GB RAM, Windows 11. Fork with the Vodka Continued 1.1.4 merge, full LTO build with clang-cl; 3840x2160 output, FSR 4.1 Quality (2560x1440 drawn) + XeSS frame generation 2x, Series X; VIrage `lap-night` (45 s, the densest streets by night); processor clock free, no power sensors. Build switches: `LARP_FSR_VERSION=4.1 LARP_XEFG_QUEUE=own LARP_XEFG_PRESENT_THREAD=1 LARP_XEFG_SMOOTH_MS=12 LARP_NO_TEARING=1 LARP_DSTORAGE_STORE_ZLIB=1 LARP_DSTORAGE_ZLIB_CAP_MB=20480 LARP_DSTORAGE_ZLIB_ROTATE=0`.
+
+| | usual (3 laps) | `LARP_DEFER_LISTS=0` (3 laps) |
+|---|---|---|
+| real fps | 34.6 | **34.8** |
+| 1% low | 29.1 | **29.3** |
+| 0.1% low | 25.2 | **25.9** |
+| longest frame, worst of three laps | 40 (worst 44) ms | **39 (worst 40) ms** |
+| frames over 50 ms | 0 | 0 |
+| processor time a frame | 225.7 ms | **215.5 ms** |
+| RAM the start adds | 12.7 GB | 12.9 GB |
+| card's own memory | 12.7 GB | 12.7 GB |
+| processor clock | 5.18 GHz | 5.18 GHz |
+
+Noise of this PC: four equal starts (`loop.ps1 noise`) gave 34.6, 34.6, 34.6 and 34.7 fps: **nothing smaller than 0.1 fps is a result there**. The card's drawing queue was 93 to 94% busy and compute 14%. The Radeon native renderer, the register switches and pictures were not tried in this report.
+
 ## What is missing here
 
 Any other card, any other processor, 16 and 32 GB of RAM, Linux, other routes, and night for the first table. **Your result belongs on this page:** [CONTRIBUTE-BACK.md](CONTRIBUTE-BACK.md).
@@ -79,8 +97,9 @@ Any other card, any other processor, 16 and 32 GB of RAM, Linux, other routes, a
 | Card | Processor, RAM | Official | Here | Who, when, link |
 |---|---|---|---|---|
 | RX 6800 | Xeon E5-2696 v3, 64 GB | 22.5 / 13.3 | 34.4 / 28.9 | the owner, 28 December 2026 |
+| RX 7900 XTX | Ryzen 7 9800X3D, 32 GB | not measured | 34.8 / 29.3 | a contributor, 30 December 2026 (above) |
 | *Intel Arc* | | | | *wanted* |
 | *NVIDIA RTX* | | | | *wanted* |
-| *RX 7000, RX 9000* | | | | *wanted* |
+| *RX 9000* | | | | *wanted* |
 
 (real fps / 1% low, each with its own best settings)

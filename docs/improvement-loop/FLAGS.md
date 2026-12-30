@@ -40,7 +40,9 @@ For the largest step, the [Radeon native renderer](RADEON-NATIVE.md).
 
 ## RX 7000 and 9000 (RDNA 3 and 4)
 
-*Not measured.* Most of the register work is **off** by default for you, because these cards have more registers and other rules. The way to find out what your card needs is there: [how to count registers offline](../development/shader-register-pressure.md), on your PC, with your driver, without starting the game. This is where one owner with patience can help everybody who has the same card.
+**One RX 7900 XTX report** (30 December 2026; usual renderer; Ryzen 7 9800X3D with 16 threads, 32 GB, driver 26.12.1): 3840x2160, FSR 4.1 Quality + XeSS 2x, night lap: 34.6 fps, 1% low 29.1, 220 to 226 ms of processor time a frame; the card's drawing queue 93 to 94% busy. **`LARP_DEFER_LISTS=0` was kept** on this 16-thread PC: 34.6 to 34.8 fps, 1% low 29.1 to 29.3, 225.7 to 215.5 ms of processor time a frame (3 laps each, noise 0.1 fps; picture not compared yet; [RESULTS.md](../my-way/RESULTS.md)). The other switches of that group were not tried there.
+
+*RX 9000, and most of the rest on RX 7000, still not measured.* Most of the register work is **off** by default for you, because these cards have more registers and other rules. The way to find out what your card needs is there: [how to count registers offline](../development/shader-register-pressure.md), on your PC, with your driver, without starting the game. This is where one owner with patience can help everybody who has the same card.
 
 ## Intel Arc
 
