@@ -381,6 +381,64 @@ fn what_bad_pixels_leave_in_the_larger_picture() {
     }
 }
 
+/// Whether a version of the library's looks at the "reactive" and the "see-through" picture at all, and what they do to the edge of a shadow that moves over
+/// still ground (its motion is that of the ground: none). Something to look at (`--ignored --nocapture`): `HUSTLER_FSR=<the folder of AMD's libraries>`.
+#[test]
+#[ignore = "prints what the masks change"]
+fn what_the_masks_do_to_a_moving_shadow() {
+    const DRAWN: [u32; 2] = [1920, 1088];
+    const SHOWN: [u32; 2] = [3840, 2160];
+    let (Some(folder), Some(gpu)) = (std::env::var_os("HUSTLER_FSR").map(PathBuf::from), Gpu::get()) else { return };
+    let (library, _) = Library::load(&folder, &gpu.device).expect("the library");
+    for (id, name) in library.versions(&gpu.device, CREATE) {
+        let (mut library, _) = Library::load(&folder, &gpu.device).expect("the library");
+        library.pick = id;
+        let library: &'static Library = Box::leak(Box::new(library));
+        let mut plain: Vec<u16> = Vec::new();
+        for (what, masks) in [("none", [false, false]), ("none again", [false, false]), ("reactive", [true, false]), ("see-through", [false, true]), ("both", [true, true])] {
+            let engines = Create { header: Header::of(CREATE), flags: 0x29, render: DRAWN, output: SHOWN, message: None };
+            // SAFETY: a description that is there for the call.
+            let mut upscaler = match unsafe { Upscaler::new(library, &gpu.device, (&raw const engines).cast()) } {
+                Ok(upscaler) => upscaler,
+                Err(why) => { println!("{name}: not made ({why})"); break }
+            };
+            let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            let given = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8_UNORM].map(|f| texture(&gpu.device, DRAWN, f, target));
+            let output = texture(&gpu.device, SHOWN, DXGI_FORMAT_R16G16B16A16_FLOAT, target | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let mask = |on: bool| on.then(|| given[3].clone());
+            let textures = [Some(given[0].clone()), Some(given[1].clone()), Some(given[2].clone()), None, mask(masks[0]), mask(masks[1]), Some(output.clone())];
+            let at = |frame: i32| [500 + 7 * frame, 400];
+            for frame in 0..16 {
+                gpu.run(|list| {
+                    fill(&gpu, list, &given[0], [0.5, 0.5, 0.5, 1.0]);
+                    fill(&gpu, list, &given[1], [0.01, 0.0, 0.0, 0.0]);
+                    fill(&gpu, list, &given[2], [0.0; 4]);
+                    fill(&gpu, list, &given[3], [0.0; 4]);
+                    spot(&gpu, list, &given[0], at(frame), 200, [0.1, 0.1, 0.1, 1.0]);
+                    // (Where the shadow is and where it was: what an own pass would find.)
+                    spot(&gpu, list, &given[3], at(frame - 1), 200, [0.9; 4]);
+                    spot(&gpu, list, &given[3], at(frame), 200, [0.9; 4]);
+                });
+                let phase = [0.25, -0.25][frame as usize % 2];
+                let engines = Dispatch {
+                    header: Header::of(DISPATCH), list: std::ptr::null_mut(), textures: [Resource::NONE; TEXTURES],
+                    jitter: [phase, -phase], motion_scale: [DRAWN[0] as f32, DRAWN[1] as f32], render: DRAWN, output: SHOWN,
+                    sharpen: 0, sharpness: 0.0, frame_ms: 33.3, pre_exposure: 1.0, reset: u8::from(frame == 0),
+                    near_far: [10000.0, 0.15], angle: 0.56, metres: 1.0, flags: 0,
+                };
+                // SAFETY: textures that are there until the list has run.
+                gpu.run(|list| assert_eq!(unsafe { upscaler.record(&engines, list, &textures, 0.0) }, DONE, "frame {frame}"));
+            }
+            let now = reds(&gpu, &output, SHOWN);
+            let (w, x, y) = (SHOWN[0] as usize, 2 * (500 + 7 * 15) as usize, 2 * 500);
+            let row = |from: usize| (from..from + 40).step_by(4).map(|x| format!("{:.2}", of_half(now[y * w + x]))).collect::<Vec<_>>().join(" ");
+            let other = if plain.is_empty() { 0 } else { now.iter().zip(&plain).filter(|(a, b)| a != b).count() };
+            println!("{name} | {what}: {other} of {} pixels other than without | behind the shadow {} | its front {}", now.len(), row(x - 24), row(x + 400 - 16));
+            if plain.is_empty() { plain = now }
+        }
+    }
+}
+
 /// Lays texels into a texture, from home and back.
 fn put(gpu: &Gpu, texture: &ID3D12Resource, [width, height]: [u32; 2], format: DXGI_FORMAT, texel: usize, bytes: &[u8]) {
     let row = (width as usize * texel).next_multiple_of(256);
