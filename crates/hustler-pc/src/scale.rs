@@ -139,6 +139,7 @@ extern "system" fn sizes() {
 
 /// The render thread begins a frame.
 extern "system" fn begins(token: u64) -> u64 {
+    crate::render::late::posted(token);
     // (Every change has the title give up all its pictures: the next one waits until most of those are gone.)
     if SCALE.waits() && crate::render::pictures_given_up() < crate::settings::GIVEN_UP {
         // SAFETY: the title's own byte, which its code sets in the same way.

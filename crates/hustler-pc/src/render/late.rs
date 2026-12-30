@@ -1,0 +1,297 @@
+//! The game's tick begins late, so that what the pad says is young when the picture is seen (`LARP_PC_LATE=<ms>`; `LARP_DELAY_STATS=1` says how old).
+//!
+//! A frame that is ready early waits: for its even step ([`super::pace`]), for the card to be through with the one before, for its place in the line of
+//! those to be shown. All that time is as old as its input, for the game reads the pad first thing in its tick. Begun later by what the frame would wait,
+//! the tick costs no frame, and the picture is younger by it. Some of the wait has to stay, or an uneven frame comes too late: that is what the switch
+//! says, in milliseconds. By how much ticks may be late is found by what the last frames waited ([`Late`]).
+//!
+//! The way of a frame from its tick to its present is followed as in `larp-gpu/src/delay.rs`, where the older renderer has the same.
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed}};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::live::Live;
+
+/// Milliseconds of waiting that are left to a frame. Nought, or nothing: ticks begin as they come.
+static LEFT: Live = Live::new("LARP_PC_LATE");
+/// Frames to a line of the log.
+const FRAMES: usize = 300;
+/// More frames under way than this are of a hand-over that did not come.
+const MOST: usize = 8;
+/// Between two ticks: the game stood still, or loads.
+const APART: Duration = Duration::from_millis(250);
+
+/// How late ticks begin.
+#[derive(Default)]
+struct Late {
+    /// Found slowly; and what the last frame leaves of it.
+    found: f32,
+    now: f32,
+    waits: [f32; Late::FRAMES],
+    seen: usize,
+}
+
+impl Late {
+    const FRAMES: usize = 12;
+    const MOST: f32 = 20.0;
+
+    /// A frame waited `ms` in all, `left` are to stay, and frames take `usual`. Slow to grow, for a tick that begins too late costs a frame's time; quick to go
+    /// back, at once by half of what a single frame lacks.
+    fn waited(&mut self, ms: f32, left: f32, usual: f32) {
+        self.waits[self.seen % Self::FRAMES] = ms;
+        self.seen += 1;
+        if self.seen < Self::FRAMES {
+            return;
+        }
+        let mut waits = self.waits;
+        waits.sort_by(f32::total_cmp);
+        // (One in twelve may be a slow one.)
+        let over = waits[1] - left;
+        self.found = (self.found + (over * 0.06).clamp(-1.0, 0.25)).clamp(0.0, Self::MOST.min(usual * 0.6));
+        self.now = (self.found - (left - ms).max(0.0) * 0.5).max(0.0);
+    }
+}
+
+#[derive(Default)]
+struct Way {
+    late: Late,
+    /// When the last tick began, and that of the frame each place has: the tick, what it handed over, what the render thread has begun.
+    last: Option<Instant>,
+    ticking: Option<Instant>,
+    built: Option<Instant>,
+    posted: VecDeque<Instant>,
+    /// Milliseconds from tick to picture, those the ticks were late by, those the frames waited.
+    ages: Vec<f32>,
+    late_by: f32,
+    waited: f32,
+    counted: u32,
+}
+
+impl Way {
+    fn tick(&mut self, now: Instant) {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) > APART) {
+            self.late = Late::default();
+        }
+        (self.last, self.ticking) = (Some(now), Some(now));
+    }
+
+    fn posted(&mut self) {
+        // (A frame no tick built has no input to be old.)
+        let Some(of) = self.built.take() else { return self.posted.clear() };
+        self.posted.push_back(of);
+        if self.posted.len() > MOST {
+            self.posted.pop_front();
+        }
+    }
+
+    fn aged(&mut self, ms: f32) -> Option<String> {
+        self.ages.push(ms);
+        if self.ages.len() < FRAMES {
+            return None;
+        }
+        self.ages.sort_by(f32::total_cmp);
+        let (n, of) = (self.ages.len(), self.counted.max(1) as f32);
+        let line = format!(
+            "input is {:.1} ms old when its picture goes to the window (half of {n} frames; one in twenty over {:.1}); ticks began {:.1} ms late, frames waited {:.1} ms",
+            self.ages[n / 2],
+            self.ages[n * 19 / 20],
+            self.late_by / of,
+            self.waited / of
+        );
+        self.ages.clear();
+        (self.late_by, self.waited, self.counted) = (0.0, 0.0, 0);
+        Some(line)
+    }
+}
+
+fn way() -> MutexGuard<'static, Way> {
+    static WAY: OnceLock<Mutex<Way>> = OnceLock::new();
+    WAY.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn left() -> Option<f32> {
+    LEFT.get().filter(|&ms| ms != 0).map(|ms| ms as f32)
+}
+
+/// Whether frames are followed at all.
+fn on() -> bool {
+    static SAID: OnceLock<bool> = OnceLock::new();
+    left().is_some() || *SAID.get_or_init(|| std::env::var("LARP_DELAY_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The engine's tick as it was.
+pub(crate) static TICK: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the engine's tick, on its update thread, whose first jobs read the pad.
+pub(crate) extern "system" fn tick(state: usize) -> usize {
+    if on() {
+        if left().is_some() {
+            let late = way().late.now;
+            // (Below that a sleep is longer than what it is for.)
+            if late >= 0.5 {
+                std::thread::sleep(Duration::from_secs_f32(late / 1e3));
+            }
+        }
+        way().tick(Instant::now());
+    }
+    // SAFETY: the function whose place this took; its caller passes the state alone.
+    let engine: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICK.load(Acquire)) };
+    engine(state)
+}
+
+/// The frame heaps turn: the tick has a frame for the render thread. (At their second turn in a tick, nothing.)
+pub(super) fn built() {
+    if on() {
+        let mut way = way();
+        if let Some(of) = way.ticking.take() {
+            way.built = Some(of);
+        }
+    }
+}
+
+/// The render thread begins the frame with `token`, 0 for a new one.
+pub(crate) fn posted(token: u64) {
+    if token == 0 && on() {
+        way().posted();
+    }
+}
+
+/// Microseconds the frame that is shown next has waited so far.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// The thread that shows pictures had to wait.
+pub(super) fn waited(time: Duration) {
+    WAITED.fetch_add(time.as_micros() as u64, Relaxed);
+}
+
+/// That thread is about to show a frame, and is through with its waits. When the frame's tick began.
+pub(super) fn shows() -> Option<Instant> {
+    let ms = WAITED.swap(0, Relaxed) as f32 / 1e3;
+    if !on() {
+        return None;
+    }
+    let mut way = way();
+    let of = way.posted.pop_front()?;
+    match left() {
+        Some(left) => way.late.waited(ms, left, super::frames::usual().as_secs_f32() * 1e3),
+        None => way.late = Late::default(),
+    }
+    let late = way.late.now;
+    (way.late_by, way.waited, way.counted) = (way.late_by + late, way.waited + ms, way.counted + 1);
+    Some(of)
+}
+
+/// The picture of the frame whose tick began `of` is made, and goes to the window.
+pub(super) fn seen(of: Option<Instant>) {
+    let Some(of) = of else { return };
+    if let Some(line) = way().aged(of.elapsed().as_secs_f32() * 1e3) {
+        tracing::info!("PC renderer: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_has_the_tick_it_came_from() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut way = Way::default();
+        let built = |way: &mut Way| way.built = way.ticking.take().or(way.built);
+        way.tick(at(0));
+        built(&mut way);
+        // The next tick begins before this frame is drawn; the heaps turn twice in it.
+        way.tick(at(11));
+        way.posted();
+        built(&mut way);
+        built(&mut way);
+        way.posted();
+        assert_eq!(way.posted, [at(0), at(11)]);
+        // A frame without a tick: whatever was under way is not known any more.
+        way.posted();
+        assert!(way.posted.is_empty());
+    }
+
+    /// Milliseconds: the game's update and building, the render thread, the card, and how uneven they are.
+    struct Load {
+        update: f64,
+        builds: f64,
+        render: f64,
+        card: f64,
+        uneven: f64,
+    }
+
+    /// The engine's way from tick to picture, `n` frames: how long one takes, and how old its input is in the middle.
+    fn played(load: &Load, step: f64, left: Option<f32>, n: usize) -> (f64, f64) {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut about = |ms: f64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ms * (1.0 + load.uneven * ((seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0))
+        };
+        let mut late = Late::default();
+        let (mut ticked, mut rendered, mut presented, mut carded, mut began) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut ages, mut from) = (Vec::new(), 0.0);
+        for i in 0..n {
+            let tick = ticked + f64::from(late.now);
+            // (It builds when the render thread is through with the frame before.)
+            ticked = (tick + about(load.update)).max(rendered) + about(load.builds);
+            // (The lists go out while they are written, behind the present of the frame before.)
+            let sends = ticked.max(began);
+            rendered = sends + about(load.render);
+            let first = (sends + 2.0).max(presented);
+            began = first;
+            let sent = rendered.max(presented) + 1.0;
+            let shows = sent.max(carded).max(presented + step);
+            let was = carded;
+            carded = (first.max(was) + about(load.card)).max(sent + 1.0);
+            presented = shows;
+            if let Some(left) = left {
+                late.waited((shows - sent) as f32, left, 33.0);
+            }
+            if i == n / 4 {
+                from = carded;
+            }
+            if i > n / 4 {
+                ages.push(carded - tick);
+            }
+        }
+        ages.sort_by(f64::total_cmp);
+        ((carded - from) / ages.len() as f64, ages[ages.len() / 2])
+    }
+
+    #[test]
+    fn pictures_get_younger_and_no_fewer() {
+        let card = Load { update: 12.0, builds: 4.0, render: 13.0, card: 29.0, uneven: 0.12 };
+        for (what, load, step, less) in [
+            ("the card is the limit", &card, 0.0, 6.0),
+            ("held to even steps", &card, 33.3, 6.0),
+            ("the render thread is", &Load { card: 16.0, render: 25.0, ..card }, 0.0, -0.5),
+            ("the tick is", &Load { card: 16.0, update: 27.0, ..card }, 0.0, -0.5),
+        ] {
+            let (took, age) = played(load, step, None, 6000);
+            let (late_took, late_age) = played(load, step, Some(4.0), 6000);
+            println!("{what}: a frame {took:.2} -> {late_took:.2} ms, its input {age:.1} -> {late_age:.1} ms old");
+            assert!(late_took < took * 1.005, "{what}: frames take {late_took:.2} ms, not {took:.2}");
+            assert!(age - late_age > less, "{what}: {age:.1} -> {late_age:.1} ms");
+        }
+    }
+
+    #[test]
+    fn after_a_pause_ticks_begin_as_they_come() {
+        let start = Instant::now();
+        let mut way = Way::default();
+        way.tick(start);
+        (0..200).for_each(|_| way.late.waited(15.0, 4.0, 33.0));
+        assert!(way.late.now > 10.0);
+        // One slow frame takes half of what it lacks at once.
+        let was = way.late.now;
+        way.late.waited(0.0, 4.0, 33.0);
+        assert!(way.late.now < was - 1.7);
+        way.tick(start + Duration::from_secs(1));
+        assert_eq!(way.late.now, 0.0);
+    }
+}

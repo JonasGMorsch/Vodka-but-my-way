@@ -129,6 +129,9 @@ impl Pace {
         }
         let slept = left.max(held).min(limit).saturating_sub(now.elapsed());
         sleep(slept);
+        if event == PICTURE {
+            super::late::waited(slept);
+        }
         if let Some((_, pacer)) = even.as_deref_mut() {
             pacer.released(Instant::now());
         }
