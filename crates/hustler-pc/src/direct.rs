@@ -36,6 +36,11 @@ pub fn figures() -> (Option<f32>, Option<f32>, Option<[u64; 2]>, Option<[u32; 4]
     (r::screen::rate(), r::card_busy(), r::card_memory_used(), r::upscaling(), r::pipelines_waiting())
 }
 
+/// Frame generation, for the menu: whether AMD's library and Intel's can make pictures here, and whether Intel's makes them now (none: nobody does).
+pub fn generation() -> ([bool; 2], Option<bool>) {
+    crate::render::between::makers()
+}
+
 /// And what it holds: pipelines that are made, the card's memory by what it is for, the bytes the processor has written into it since the start.
 pub fn holds() -> (u64, Vec<(&'static str, u64)>, u64) {
     crate::render::holds()

@@ -130,8 +130,32 @@ fn offered(generator: Generator) -> Result<u32, Blocked> {
     }
 }
 
+/// Another renderer of this program that makes and shows the pictures itself says how its generators stand (`hustler-pc`).
+static LENT: larp_core::sync::OnceLock<fn() -> Live> = larp_core::sync::OnceLock::new();
+
+pub fn live_from(of: fn() -> Live) {
+    let _ = LENT.set(of);
+}
+
+/// XeSS comes and goes while the game runs: only where another renderer shows the pictures.
+pub fn switches_xess() -> bool {
+    LENT.get().is_some_and(|of| of().switch_xess)
+}
+
+/// What the menu says under both rows for such a renderer.
+pub(super) fn lent_status(asked: bool) -> Option<String> {
+    LENT.get().map(|of| match of().running {
+        _ if !asked => String::new(),
+        Some((by, rate)) => format!("{} {rate}x generates. A change applies at once.", by.name()),
+        None => "Waiting for the game's next frames.".to_owned(),
+    })
+}
+
 /// How every generator stands now.
 pub fn live() -> Live {
+    if let Some(of) = LENT.get() {
+        return of();
+    }
     let xess = if crate::xefg::presents() {
         Xess::Presents(crate::xefg::most())
     } else if crate::xefg::failed() {

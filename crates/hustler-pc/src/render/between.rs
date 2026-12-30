@@ -62,6 +62,33 @@ pub(crate) fn by_intel(yes: bool) {
     INTELS.store(yes, Relaxed);
 }
 
+/// Who made the pictures of the last present (0: nobody).
+static SHOWN: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn shows(by: Option<Maker>) {
+    SHOWN.store(by.map_or(0, |by| by as u32 + 1), Relaxed);
+}
+
+/// Frames without a generated picture since the last with one.
+static ALONE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// A frame goes to the window, with a generated picture before it or without.
+pub(super) fn goes(with: bool) {
+    let _ = ALONE.fetch_update(Relaxed, Relaxed, |n| Some(if with { 0 } else { n.saturating_add(1) }));
+}
+
+/// The window gets two pictures for a frame now. (In the map there are none between, and a frame is one picture of the screen's at once, not when a
+/// measured rate has seen it, a second or two later. One frame without, as behind a jump, is no reason yet.)
+pub(super) fn paired() -> bool {
+    ALONE.load(Relaxed) < 3
+}
+
+/// For the menu: whether AMD's library and Intel's can make pictures here, and whether Intel's makes them now (none: nobody does).
+pub(crate) fn makers() -> ([bool; 2], Option<bool>) {
+    let now = SHOWN.load(Relaxed);
+    ([super::hooks::upscaler::generates().is_some(), xess::there()], (now != 0).then_some(now == Maker::Intel as u32 + 1))
+}
+
 /// Who makes them, if there are to be any: the player wants them, and there is somebody who can.
 pub(super) fn maker() -> Option<Maker> {
     if !WANTED.load(Relaxed) {

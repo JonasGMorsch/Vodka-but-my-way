@@ -98,7 +98,7 @@ use crate::host::{
 use crate::object::This;
 
 mod live;
-pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
+pub use live::{Backend, Blocked, Cap, DlssStack, Live, live, live_from, switches_xess};
 pub(crate) use live::OBSERVED;
 use live::Refusal;
 
@@ -325,6 +325,9 @@ fn unavailable_status(why: &str) -> String {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if let Some(text) = live::lent_status(asked() > 0) {
+        return text;
+    }
     if crate::xefg::presents() {
         let cap_note = match crate::xefg::capped() {
             Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),

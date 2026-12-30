@@ -59,6 +59,7 @@ pub(super) fn came(both: bool, shown: u32) {
 pub(super) fn as_they_come() {
     STEP.store(0, Relaxed);
     *lock(&LAST) = None;
+    lock(&DUE).clear();
 }
 
 fn hold(flags: u32) {

@@ -41,6 +41,21 @@ fn wishes() -> Wishes {
     }
 }
 
+/// Frame generation for the F10 menu: this renderer changes between AMD's and Intel's, and turns both off, while the game runs.
+fn generation() -> larp_gpu::dlssfg::Live {
+    use larp_gpu::dlssfg::{Backend, Blocked, Cap, Live};
+    let ([amds, intels], now) = direct::generation();
+    let one = |there: bool| if there { Ok(Cap { most: 2, known: true }) } else { Err(Blocked::NotInstalled) };
+    Live {
+        generators: [Err(Blocked::Unsupported("The Radeon native renderer has FSR and XeSS frame generation.")), one(amds), one(intels)],
+        auto: amds.then_some(Backend::Fsr),
+        switch_xess: true,
+        running: now.map(|intels| (if intels { Backend::Xess } else { Backend::Fsr }, 2)),
+        upscaling: direct::figures().3.is_some(),
+        ..Live::default()
+    }
+}
+
 /// Card, engine, renderer, memory and files. After the recording threads, before every other patch of V7's.
 pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temporary: &Path, cache: PathBuf, stream_budget: Option<u64>, libraries: Vec<(usize, &larp_pe::ImageInfo)>) -> Result<()> {
     // (What V7 unpacked in earlier runs, 25 GB here: read in place, not written twice. `LARP_DIRECT_LENT=0`: not looked at.)
@@ -85,6 +100,7 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
         larp_gpu::overlay::direct::Figures { shown, maker: if wishes().by_intel { "XeSS" } else { "FSR" }, busy, memory, sizes, waiting }
     });
     larp_gpu::overlay::direct::holds_from(direct::holds);
+    larp_gpu::dlssfg::live_from(generation);
     larp_gpu::pager::room_from(direct::room_left);
     direct::card().map_err(Error::msg)?;
     // SAFETY: the image is of the build `hash` names, mapped for good, and none of its code runs yet.

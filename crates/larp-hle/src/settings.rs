@@ -171,9 +171,12 @@ impl Opt {
         }
     }
 
-    /// Intel's swap chain generates, so XeSS comes and goes with a start.
+    /// Intel's swap chain generates, so XeSS comes and goes with a start. (The Radeon native renderer makes the window's buffers anew.)
     fn waits_for_xess(&self) -> bool {
-        use larp_gpu::dlssfg::{xess_asked, xess_presents};
+        use larp_gpu::dlssfg::{switches_xess, xess_asked, xess_presents};
+        if switches_xess() {
+            return false;
+        }
         match self.def.target {
             Target::FrameGeneration => xess_presents() || xess_asked(),
             Target::FrameGenerator => {

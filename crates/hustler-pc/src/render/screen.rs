@@ -290,6 +290,7 @@ impl State {
             _ => None,
         };
         let evenly = maker == Some(between::Maker::Amd) || kind.is_some();
+        between::shows(maker.filter(|_| evenly));
         // (A window without generated pictures shows what the engine's own queue made.)
         match end {
             Some((queue, _)) if evenly => self.queue = queue,
@@ -380,6 +381,7 @@ impl State {
             let shot = Shot { size, format, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
             self.shots.take(frame, shot);
         }
+        between::goes(false);
         let sent = Instant::now();
         chain.present()?;
         Shown::tell(&self.air, [came, sent, Instant::now()]);
@@ -590,6 +592,7 @@ impl State {
             self.shots.take(frame, Shot { size: [size[0], height], format, pitch, rows, white: 0.0 });
         }
         anti_lag::ends();
+        between::goes(both || intels && inputs.is_some());
         let sent = Instant::now();
         let told = e.paced.give(paced::Frame { set, patches, both, made, step, inputs: inputs.filter(|_| intels), input: self.input.take() }).map(|waited| {
             late::waited(waited);

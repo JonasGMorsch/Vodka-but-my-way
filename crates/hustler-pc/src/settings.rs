@@ -2,6 +2,8 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use crate::render::live::Live;
+
 /// So much memory of the card's may be in pictures the engine gave up before a change of the drawn size has it make others.
 pub(crate) const GIVEN_UP: u64 = 512 << 20;
 
@@ -42,7 +44,12 @@ pub(crate) fn told(by: Told) {
 fn look() {
     let Some(t) = TOLD.get() else { return };
     crate::render::frames::panel(crate::system::window::refresh());
-    let now = (t.wishes)();
+    let mut now = (t.wishes)();
+    // (For tests: a run without hands turns frame generation as the menu does. 0: off, 1: AMD's, 2: Intel's.)
+    static GENERATES: Live = Live::new("LARP_PC_FRAME_GENERATION");
+    if let Some(n) = GENERATES.get() {
+        (now.between, now.by_intel) = (n != 0, n == 2);
+    }
     let before = LAST.lock().unwrap_or_else(PoisonError::into_inner).replace(now);
     if before == Some(now) {
         return;

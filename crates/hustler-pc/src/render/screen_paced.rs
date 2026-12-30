@@ -309,9 +309,8 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
     // SAFETY: the calling thread's own rank.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let mut last: Option<Instant> = None;
-    // (Can be turned while the game runs, as whole milliseconds.)
-    static MOST: super::super::live::Live = super::super::live::Live::new("LARP_XEFG_SMOOTH_MS");
-    let (usual, mut even) = (larp_core::beat::most(), larp_core::beat::Beat::with(larp_core::beat::lead()));
+    static MOST: super::super::live::Live = super::super::live::Live::new("LARP_PC_BEAT_MS");
+    let mut even = larp_core::beat::Beat::with(larp_core::beat::lead());
     let (mut spare, mut gaps) = (Spare::default(), Gaps::new(Instant::now()));
     let mut line = lock(&shared.line);
     loop {
@@ -333,13 +332,15 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
         let ready = Instant::now();
         late::part(late::Part::Card, taken);
         if intel {
-            // The pictures of uneven frames go on the frames' average beat, held by a little at the most: V7's way (`LARP_XEFG_SMOOTH_MS`).
+            // `LARP_PC_BEAT_MS=<20 at most>`: the pictures of uneven frames go on the frames' average beat, held by so much at the most: V7's way. Off: until
+            // 12/30/2026 this asked `Frame::both`, which a frame for Intel's library never has, so nobody has seen it here, and the presents' even steps
+            // ([`steps::every`]) and the turn of the picture ([`super::super::pace`]) were found smooth without it. It costs what it holds.
             let hurry = {
                 let line = lock(&shared.line);
                 line.hurry || line.over
             };
-            let most = MOST.get().map_or(usual, |ms| Duration::from_millis(ms.min(20)));
-            if !most.is_zero() && frame.both && !hurry {
+            let most = Duration::from_millis(MOST.get().map_or(0, |ms| ms.min(20)));
+            if !most.is_zero() && frame.inputs.is_some() && !hurry {
                 sleep_until(even.release(ready, most));
                 late::part(late::Part::Beat, ready);
             } else {
