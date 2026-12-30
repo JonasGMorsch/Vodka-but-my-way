@@ -235,7 +235,8 @@ impl Paced {
         // (Intel's pictures between are dispatches only: on a compute queue the engine's drawing goes on beside them. `LARP_XEFG_QUEUE=graphics`: not so.)
         let computes = intel.is_some() && std::env::var("LARP_XEFG_QUEUE").as_deref() != Ok("graphics") && xess::there() && super::super::INTEL_COMPUTES.get().is_some_and(|make| make(device));
         let kind = if computes { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
-        tracing::info!("frame generation: shown from a {} queue", if computes { "compute" } else { "graphics" });
+        let place = if rank(computes) == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL { "normal" } else { "high" };
+        tracing::info!("frame generation: shown from a {} queue of {place} rank", if computes { "compute" } else { "graphics" });
         let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: rank(computes).0, ..Default::default() };
         // SAFETY: a plain creation.
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue to show from"))?;
