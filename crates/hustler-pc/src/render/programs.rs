@@ -86,6 +86,11 @@ impl Program {
         self.of.pixel == Some(0xa09d_cf11_2c93_45a7)
     }
 
+    /// It paints a film's black bars into the finished picture and puts the scene's depth back below them (`PS_BlitColourAndDepth`).
+    pub(crate) fn paints_the_bars(&self) -> bool {
+        self.of.pixel == Some(0x813a_7ead_7f09_ebd7)
+    }
+
     /// It adds up how many pixels are how bright, for the exposure, or reads the sums. The engine says no wait between the two that covers it: a card that
     /// runs both at once finds nothing in the counts, and the picture is white. (From Xiaohu 4.0.3, GPL-3.0-or-later.)
     pub(crate) fn weighs_the_picture(&self) -> bool {

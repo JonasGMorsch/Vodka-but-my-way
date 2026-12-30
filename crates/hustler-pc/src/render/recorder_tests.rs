@@ -425,6 +425,16 @@ fn persistent(d: &Desk) {
 
 /// Every way a program gets at something, in a dispatch between draws; then what a change costs. Both kinds of programs: those that find
 /// a raw view's shift in a list, and those that find it in the table's word.
+/// They are left out where the picture is larger than the depth below it, and only there.
+#[test]
+fn a_films_bars_are_not_painted_onto_a_smaller_depth() {
+    assert!(bars_miss([[3840, 2160], [1920, 1080]]));
+    assert!(bars_miss([[2560, 1440], [2560, 1080]]));
+    assert!(!bars_miss([[1920, 1080], [1920, 1080]]));
+    // (Memory for the largest picture there may be, with a smaller one in it.)
+    assert!(!bars_miss([[1920, 1080], [1920, 1088]]));
+}
+
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
     for (flags, raw) in [(0, "plain_raw"), (1, "packed_raw")] {

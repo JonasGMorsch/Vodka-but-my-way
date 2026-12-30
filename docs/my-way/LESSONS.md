@@ -30,6 +30,7 @@
 - **For every change of order: does each read still find what the same command wrote?** `tools/frame/same_data.py` answers it from a written-down frame. An older check had passed a version that would have wiped the shadows of glass.
 - **By day is not by night.** The same code took another way at night, because each lamp has a shadow map of its own.
 - **A file and its readers have one layout.** Shader files from two makers in one pack gave striped shadows on walls and trees.
+- **Behind an upscaler, two pictures of one frame have two sizes.** In films a strip stood below the black bar at the top. It looked like the frame generation inventing a picture, with XeSS and with FSR alike. It was a draw of the game's own: it puts saved depth back in rows of the 4K picture, onto a depth of 1080 rows. One written-down frame showed it; guessing had not.
 
 ## The card
 
