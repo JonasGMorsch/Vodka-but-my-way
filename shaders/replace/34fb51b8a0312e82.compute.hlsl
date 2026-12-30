@@ -341,7 +341,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uint4  tapClass = gPrevMeta >> 6u;
 
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
-        float accNormalConf = 0.0f;
+        // At Low the title gives no limit for the normals (0) and leaves their test out: the likeness then stayed at 0, the count of
+        // earlier frames never passed 1, and the light was noisy. (Found and cured by PengVIn, temporal_resolve.comp, GPL-3.0-or-later.)
+        float accNormalConf = select(normalRejParam > 0.0f, 0.0f, 1.0f);
 
         if (normalRejParam > 0.0f)
         {
