@@ -19,6 +19,10 @@ body:
     attributes: { label: "Build", description: "Commit, quick or full, with clang-cl or not", placeholder: "a1b2c3d, full, clang-cl" }
     validations: { required: true }
   - type: input
+    id: conditions
+    attributes: { label: "Renderer and conditions", description: "The lines `renderer` and `conditions` of loop.ps1 check. On a Radeon RX 6000 or newer we hope for the native renderer: docs/my-way/OUR-SETUP.md", placeholder: "Radeon native renderer, as ours, free clock" }
+    validations: { required: true }
+  - type: input
     id: noise
     attributes: { label: "Noise", description: "What loop.ps1 noise says: how much this PC differs from itself", placeholder: "0.6 fps, clock fixed" }
     validations: { required: true }

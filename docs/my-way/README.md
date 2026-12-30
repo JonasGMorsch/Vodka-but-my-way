@@ -4,6 +4,7 @@ What we know about making this fast, by topic. Each page says how to do it, what
 
 ## In which order
 
+0. **[OUR-SETUP.md](OUR-SETUP.md): the conditions all of this was measured under.** Set them first.
 1. [LESSONS.md](LESSONS.md): ten minutes that save days.
 2. [BUILD.md](BUILD.md): a build that can be compared with ours.
 3. [The loop](../improvement-loop/AGENT-GUIDE.md): `setup`, `noise`. Now you can measure.
@@ -26,7 +27,7 @@ What we know about making this fast, by topic. Each page says how to do it, what
 
 | Job | Needs | Why |
 |---|---|---|
-| Merge Vodka Continued 1.1.4 | any Windows PC, then a drive | 564 commits; the longer it waits, the harder it gets |
+| **The Radeon native renderer on RX 7000 and 9000** | such a card | never reported; the packs can be made (`--card rdna3`, `rdna4`) |
 | Run the loop on an **Intel Arc** card | an Arc card | nobody ever did; most to find |
 | Run the loop on an **RTX**; is async compute worth it there? | an RTX card | the processor work should help at once, the queue work is unknown |
 | Register choices for **RDNA 3 and 4** | RX 7000 or 9000 | the tools are there ([shader-register-pressure](../development/shader-register-pressure.md)), the card is missing |

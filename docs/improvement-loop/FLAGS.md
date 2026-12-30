@@ -36,9 +36,11 @@ DLSS and Reflex are untouched. The native renderer has six small fixes ([MAP](MA
 
 On by default, nothing to do: FSR 3.1 instead of the newer one (0.94 against 2.24 ms at 1440p), the register work for compute shaders, and compute shaders with more lanes at once where that was faster. For XeSS frame generation add `LARP_XEFG_QUEUE=own`: 2.0 instead of 3.7 ms of the card per real frame. It works with `libxess_fg` 1.3.1.78; with any other version it falls back by itself.
 
-For the largest step, the [Radeon native renderer](RADEON-NATIVE.md).
+**The largest step, and where to begin: the [Radeon native renderer](RADEON-NATIVE.md)** with [our setup](../my-way/OUR-SETUP.md). Everything else in this section is for the usual renderer.
 
 ## RX 7000 and 9000 (RDNA 3 and 4)
+
+**Begin with the [Radeon native renderer](RADEON-NATIVE.md)** (`--card rdna3` or `rdna4`) and [our setup](../my-way/OUR-SETUP.md): nobody has reported it from these cards yet, and that is the number we want most. Save first.
 
 *Not measured.* Most of the register work is **off** by default for you, because these cards have more registers and other rules. The way to find out what your card needs is there: [how to count registers offline](../development/shader-register-pressure.md), on your PC, with your driver, without starting the game. This is where one owner with patience can help everybody who has the same card.
 

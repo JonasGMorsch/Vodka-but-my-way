@@ -2,17 +2,19 @@
 #   .\manual.ps1              the best build (builds.local.json says which)
 #   .\manual.ps1 -List        your builds, with what they brought
 #   .\manual.ps1 -Exe v8n     another one, for this time only
-#   .\manual.ps1 -Usual       the usual renderer, for every card (without a pack that is what you get anyway)
+#   .\manual.ps1 -Picture ours    our picture settings into yours: FSR performance, XeSS frame generation 2x (settings.ini here); -Picture before: yours again
+#   .\manual.ps1 -Usual       the usual (translating) renderer. On an RX 6000 and newer the Radeon native renderer is what we play and measure; it needs a pack
 #   .\manual.ps1 -Set LARP_PC_SORT=0,LARP_THIN_THREADS=8     switches of your own, for this time only
 #   .\manual.ps1 -Show        starts nothing: says what it would do
 # The first time it asks for your folders and keeps them in config.local.json, which stays on this PC. How to change the best build: README.md here.
 # SPDX-License-Identifier: GPL-3.0-or-later
 param([string]$Exe = '', [switch]$Usual, [string]$Resolution = '', [ValidateSet('series-s','series-x')][string]$Console = 'series-x', [ValidateSet('4.1','3.1')][string]$Fsr = '4.1',
-    [string[]]$Set = @(), [ValidateSet('warn','info')][string]$LogLevel = 'warn', [switch]$NoSaveCopy, [switch]$List, [switch]$Show)
+    [string[]]$Set = @(), [ValidateSet('warn','info')][string]$LogLevel = 'warn', [ValidateSet('','ours','before')][string]$Picture = '', [switch]$NoSaveCopy, [switch]$List, [switch]$Show)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot; $own = Join-Path $here 'config.local.json'; $mine = Join-Path $here 'builds.local.json'
 function Read-Json($path) { [IO.File]::ReadAllText($path) | ConvertFrom-Json }
 function Say($text) { Write-Host $text }
+. (Join-Path $here 'ours.ps1')
 
 # --- the folders of this PC
 if (-not (Test-Path -LiteralPath $own)) {
@@ -24,7 +26,7 @@ if (-not (Test-Path -LiteralPath $own)) {
     $c.data  = Read-Host 'Vodka''s data folder (settings and saves)'
     $c.bin   = Read-Host 'The folder with your builds'
     $c.cache = Read-Host 'A folder for the caches (SSD, 40 GB free)'
-    $c.pack  = Read-Host 'The pack of the Radeon native renderer (Enter: none)'
+    $c.pack  = Read-Host 'The pack of the Radeon native renderer (Enter: none yet)'
     $c.run_as = Read-Host 'The name the program runs under [vodka-play.exe]'; if (-not $c.run_as) { $c.run_as = 'vodka-play.exe' }
     [IO.File]::WriteAllText($own, ($c | ConvertTo-Json))
 }
@@ -45,11 +47,13 @@ $sha = (Get-FileHash -LiteralPath $file).Hash.Substring(0,8)
 if ($b.sha -and $b.sha -ne $sha) { throw "$($b.file) is $sha and was written down as $($b.sha): another program under the same name. promote.ps1 writes it down anew." }
 
 # --- the switches: the shared ones, the renderer's, the build's, yours. Nothing is taken over from the window this is started in.
-$native = -not $Usual -and $c.pack -and (Test-Path -LiteralPath $c.pack)
-$sw = Read-Json (Join-Path $here 'switches.json'); $e = [ordered]@{}
-$parts = @($sw.both, $(if ($native) { $sw.native } else { $sw.usual }), $b.switches)
-foreach ($p in $parts) { if ($p) { foreach ($q in $p.PSObject.Properties) { $e[$q.Name] = [string]$q.Value } } }
-if ($native -and (Test-Path -LiteralPath (Join-Path $c.pack 'render-rows.runs'))) { $e.LARP_PC_RUNS_FILE = '{pack}\render-rows.runs' }     # pixel programs' rows as well (docs/my-way/SHADERS.md)
+$native = -not $Usual -and (Test-Pack "$($c.pack)"); $card = Get-NativeCard
+if (-not $native -and -not $Usual -and ($card -or $c.pack)) {
+    # Said and stopped, not passed over: people measured the usual renderer for days and took it for ours.
+    throw "The Radeon native renderer is what we play and measure, and its pack is not here$(if ($c.pack) { " (config.local.json: 'pack' needs render.pack, render.runs and wide-tiles)" }). Make it once: docs\improvement-loop\RADEON-NATIVE.md$(if ($card) { ", with --card $card" }). Until then, or for that first drive: .\manual.ps1 -Usual"
+}
+$e = Get-OurSwitches $native "$($c.pack)" $c.bin "$($c.cache)"
+if ($b.switches) { foreach ($q in $b.switches.PSObject.Properties) { $e[$q.Name] = [string]$q.Value } }
 $e.LARP_GAME_DIR = $c.game; $e.LARP_DATA_DIR = $c.data; $e.LARP_CACHE_DIR = $c.cache; $e.LARP_FSR_PATH = Join-Path $c.bin 'fsr'; $e.LARP_XESS_PATH = Join-Path $c.bin 'xess'
 if (Test-Path -LiteralPath (Join-Path $c.bin 'shader-replace')) { $e.LARP_SHADER_REPLACE = Join-Path $c.bin 'shader-replace' }
 $e.LARP_FSR_VERSION = $Fsr; $e.LARP_LOG = $LogLevel
@@ -61,7 +65,10 @@ $e.LARP_RESOLUTION = $Resolution
 foreach ($s in ($Set -split ',')) { if ($s) { $k, $v = $s -split '=', 2; $e[$k.Trim()] = "$v" } }
 foreach ($k in @($e.Keys)) { $e[$k] = $e[$k].Replace('{bin}', $c.bin).Replace('{pack}', "$($c.pack)").Replace('{cache}', "$($c.cache)") }
 
-Say "$name ($sha), $(if ($native) { 'Radeon native renderer' } else { 'usual renderer' }), $Resolution, FSR $Fsr, $Console"
+Say "$name ($sha), $(if ($native) { 'Radeon native renderer' } else { 'usual renderer (translates)' }), $Resolution, FSR $Fsr, $Console"
+$ini = Get-ChildItem -LiteralPath $c.data -Recurse -Depth 1 -Filter settings.ini -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName
+if ($Picture -and $ini -and -not $Show) { Say (Set-Picture $ini $Picture) } elseif ($Picture -and -not $ini) { Say 'picture: no settings.ini in the data folder yet. Start the game once first' }
+$other = @(if ($ini) { Compare-Picture $ini }); if ($other) { Say "picture: $($other.Count) settings are not as we play (.\manual.ps1 -Picture ours):"; $other | ForEach-Object { Say "  $_" } } elseif ($ini) { Say 'picture: as we play' }
 if ($Show) { foreach ($k in $e.Keys) { Say "$k=$($e[$k])" }; return }
 $as = $c.run_as; $short = $as -replace '\.exe$',''
 if (Get-Process -Name $short -ErrorAction SilentlyContinue) { throw 'The game or a test is still running.' }

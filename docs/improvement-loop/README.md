@@ -6,9 +6,10 @@ One script starts the game, flies the same route again and again, tries one chan
 
 | You are | Read |
 |---|---|
+| **everybody, first** | [OUR-SETUP.md](../my-way/OUR-SETUP.md): the conditions all our numbers come from. `setup` sets them |
 | a player who wants the best settings for this PC | this page, then [FLAGS.md](FLAGS.md) |
 | an agent, or somebody who gives this to one | [AGENT-GUIDE.md](AGENT-GUIDE.md) |
-| on an RX 6000 or newer and want the Radeon native renderer | [RADEON-NATIVE.md](RADEON-NATIVE.md) |
+| on an RX 6000 or newer | [RADEON-NATIVE.md](RADEON-NATIVE.md): make the pack, then `setup -Pack <folder>`. Without it `setup` stops, unless you say `-Usual` |
 | **looking for what holds a frame** | [WAIT-CHAIN.md](WAIT-CHAIN.md): the way most of our gains were found, step by step |
 | looking for one switch, or about to test one | [SWITCHES.md](SWITCHES.md): some 150 we tried, their defaults, and what came of it |
 | curious what helped, what did not and how we know | [FINDINGS.md](FINDINGS.md) |
@@ -51,8 +52,8 @@ shows what was kept; `loop.ps1 status` whether a loop is at work and its last li
 ## What it does for you
 
 - **It starts the game and gets it into the world by itself.** Every run is a new game without a save. **Your saves are neither read nor written.**
-- **It flies any route.** The usual one is the last 45 seconds of VIrage's `fast-drive`, through the densest streets, by night (`lap-night`) or by day (`lap-day`). For a place of your own, write points into a text file (`x y z pitch heading seconds`, one a line) and run `loop.ps1 route <name> <file>`, then `-Track <name>`.
-- **It measures the game as you play it:** your upscaler, your frame generation, your picture settings. After changing them run `setup` again, or give another file with `-Settings`. The output size is `-Resolution` (2560x1440 if you say nothing).
+- **It flies any route.** The usual one is the last 45 seconds of VIrage's `fast-drive`, through the densest streets, by night (`-Track lap-night`) or by day (`lap-day`, what `setup` takes). For a place of your own, write points into a text file (`x y z pitch heading seconds`, one a line) and run `loop.ps1 route <name> <file>`, then `-Track <name>`.
+- **It measures under our conditions, so that results can be compared:** the native renderer, FSR performance to 3840x2160, XeSS frame generation 2x. Your own settings file is not touched. To measure the game as *you* play it: `setup -MyPicture`, `-Settings <file>`, `-Resolution`. `check` and every result say what is not as ours.
 - **It measures what matters:** real fps (generated pictures are recognised and left out), 1% and 0.1% lows, the longest frame, frames over 50 ms, the processor time each frame costs, and how much RAM the start takes from the PC, large pages included. A second table shows what was used: the processor's real clock, how busy the card's drawing, compute and copy queues were, memory of both, and the threads that work most. Windows itself gives these, on every card. With LibreHardwareMonitor also watts, load and the card's clock (see below). For the Radeon native renderer also the card's working time and gaps a frame, and what all threads did in the long frames: that is where the next idea comes from.
 - **It shows what a frame waits for:** `loop.ps1 trace` records 15 seconds of the drive and follows the waits from thread to thread to their end, with the call path of each. No other tool is needed: [WAIT-CHAIN.md](WAIT-CHAIN.md).
 - **It can be cut off at any time.** The game, VIrage and the loggers end with it, a hang or a lost graphics card ends that start at once, and `improve` goes on where it was. It is made for agents.
@@ -64,6 +65,8 @@ shows what was kept; `loop.ps1 status` whether a loop is at work and its last li
 Download [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases), then run `setup` again with `-Sensors <folder>\LibreHardwareMonitorLib.dll` in an **administrator** window, or with `-Elevate`, which asks Windows for those rights for the sensors alone. Without it everything else still works; only the processor's watts are missing.
 
 ## A fixed clock: read this
+
+**A free clock is the default, and right for playing and for large differences:** your PC at its best. The price is that equal runs differ more, for the reasons below. Hold the clock when you want to prove something small.
 
 **The turbo can hide a real gain, or show you one that is not there.** An Intel processor may draw much more power than it is made for (PL2), but only for a time window; then it falls back to its lasting limit (PL1). Which part of a lap lands in that window depends on what the PC did before, and on how warm it is. AMD's boost follows heat and power in the same way. So the same build is faster or slower by chance.
 

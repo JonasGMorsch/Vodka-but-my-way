@@ -1,6 +1,8 @@
 # The Radeon native renderer (RX 6000 and newer)
 
-Experimental and off by default (`LARP_DIRECT=1`). It draws from the engine's own data instead of translating the console's command lists. It is Hustler's renderer by CoinTosser and contributors, in its AMD version by Macko, brought into this program and changed in some 100 commits. `native/` holds another version of the same renderer; ours is a second copy, and which parts should go over there is one of the questions of this pull request.
+**This is the renderer we play and measure with.** On a Radeon RX 6000 or newer, begin here: [OUR-SETUP.md](../my-way/OUR-SETUP.md). It is still experimental, and the program alone does not start it, because it needs files made from your game (`LARP_DIRECT=1` and the pack below); [play/manual.ps1](../../play/README.md) and `loop.ps1 setup -Pack` do.
+
+It draws from the engine's own data instead of translating the console's command lists. It is Hustler's renderer by CoinTosser and contributors, in its AMD version by Macko, brought into this program and changed in some 100 commits. `native/` holds another version of the same renderer; ours is a second copy, and which parts should go over there is one of the questions of this pull request.
 
 **Measured on an RX 6800**, 1920x1088 to 3840x2160, by day, three starts each: 34.4 real fps against 32.6 of this branch's usual renderer and 22.5 of the official 1.1.3, on 28 December (which uses its translating renderer there, because its launcher keeps `native/` closed on RX 6000); 1% low 28.9, 26.5 and 13.3.
 
@@ -14,7 +16,7 @@ Experimental and off by default (`LARP_DIRECT=1`). It draws from the engine's ow
 
 They hold the game's programs, so they are made on your PC from your copy. **Never share or commit them.**
 
-**1. Drive once with the usual renderer.** `loop.ps1 noise` does. The lists of shaders are then in `<results folder>/cache/pipelines`.
+**1. Drive once with the usual renderer.** `loop.ps1 setup -Usual`, then `loop.ps1 noise`, does. The lists of shaders are then in `<results folder>/cache/pipelines`.
 
 **2. Build the two pack makers.** Ours cannot make some 50 programs, most of them for rays; Hustler AMD's can.
 
@@ -36,7 +38,14 @@ It prints the switches to set. **All of them are needed:** without `LARP_PC_REND
 
 **3b. Nine shorter programs, optional.** `python scripts/improve/direct/ported.py --pack <folder>/render.pack --out <folder>/wide-tiles` puts them into the folder of `LARP_PC_RENDER_SWAP`. It leaves out what your pack binds in another way. What they are and what they bring: [SHADERS.md](../my-way/SHADERS.md#shorter-programs-after-pengvin-30-december).
 
-**4. The first start compiles for your card,** 10 to 60 minutes. Then try it in the loop:
+**4. The first start compiles for your card,** 10 to 60 minutes. Then tell the loop, and `play/config.local.json` as `pack`:
+
+```powershell
+.\scripts\improve\loop.ps1 setup -Pack <folder>
+.\scripts\improve\loop.ps1 check      # renderer: Radeon native renderer; conditions: as ours
+```
+
+To see what it brings on your card, against the usual renderer (this one needs `setup -Usual` before it, so that both sides start from the same base):
 
 ```powershell
 .\scripts\improve\loop.ps1 ab "usual:" "direct:LARP_DIRECT=1 LARP_PC_RENDER_PACK=... LARP_PC_RENDER_SWAP=... LARP_PC_RUNS_FILE=... LARP_PC_SORT=64"
@@ -50,4 +59,4 @@ This renderer reads some switches again during the game, so two settings can be 
 .\scripts\improve\loop.ps1 laps "sorted:LARP_PC_SORT=64" "as they come:LARP_PC_SORT=0" -Laps 9
 ```
 
-For that, put the switches that turn the renderer on into `"base"` of `scripts/improve/config.local.json`. The game has to confirm each switch in its log, or the loop stops: twice we had compared a build with itself.
+For that the renderer has to be on in every start: `setup -Pack` does it. The game has to confirm each switch in its log, or the loop stops: twice we had compared a build with itself.

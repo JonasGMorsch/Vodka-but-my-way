@@ -8,6 +8,8 @@ cd play
 
 Run `manual.ps1` once before `promote.ps1`: it asks for the folders. `.\manual.ps1 -Show` starts nothing and says which build, renderer and switches it would use. (If Windows refuses to run scripts: `Set-ExecutionPolicy -Scope Process Bypass`, for this window only.)
 
+**Our picture settings** (FSR performance, XeSS frame generation 2x and the rest of [settings.ini](settings.ini)): `.\manual.ps1 -Picture ours`, and `-Picture before` puts yours back. Why these: [OUR-SETUP.md](../docs/my-way/OUR-SETUP.md).
+
 It copies your saves first, sets the switches of [switches.json](switches.json), starts the game under one fixed name and says at the end which lines of the log deserve a look.
 
 ## Switch to a better build
@@ -30,7 +32,7 @@ It refuses without numbers and a long drive. `-Force` does it all the same, and 
 
 ## The two renderers
 
-Without a pack you get the **usual renderer**: for every card, nothing to prepare. The **Radeon native renderer** needs a pack made from your own game ([how](../docs/improvement-loop/RADEON-NATIVE.md)); put its folder into `config.local.json` as `pack`. `-Usual` takes the usual one all the same.
+**On an RX 6000 and newer, play the Radeon native renderer:** 35.4 against 30.4 real fps on our RX 6800, and 6 GB less RAM. It needs a pack made once from your own game ([how](../docs/improvement-loop/RADEON-NATIVE.md)); put its folder into `config.local.json` as `pack`. Without one the script stops on such a card and says so. `-Usual` starts the **usual renderer**, which translates the console's commands: for the drive the pack is made from, and for comparing. On all other cards it is the one you get.
 
 `switches.json` is what we play with on an RX 6800, 64 GB and 36 threads. On another PC let the loop find yours. With 16 GB of RAM begin with `-Set LARP_LARGE_HEAP_MB=0,LARP_INFLATE_CACHE_MB=512` (a guess, not measured).
 

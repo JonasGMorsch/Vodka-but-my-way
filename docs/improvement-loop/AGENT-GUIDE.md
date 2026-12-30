@@ -13,7 +13,7 @@ You are asked to make the game run better on this PC. This is the way that worke
 
 ## Look first, 5 minutes
 
-1. `.\scripts\improve\loop.ps1 check`. If it is not set up: `setup`, with the folders from the person.
+1. `.\scripts\improve\loop.ps1 check`. If it is not set up: `setup`, with the folders from the person. **Read its lines `renderer` and `conditions`.** On a Radeon RX 6000 or newer it has to say *Radeon native renderer* and *as ours* ([OUR-SETUP.md](../my-way/OUR-SETUP.md)); if not, make the pack before you measure anything.
 2. What is the PC? Cores, RAM, card, driver. [FLAGS.md](FLAGS.md) says where such a PC usually has its limit, and what nobody has measured yet.
 3. What is known? [FINDINGS.md](FINDINGS.md) has what was tried and **what did not help**, [SWITCHES.md](SWITCHES.md) every switch we tested with its default and verdict. Then the open pull requests and issues: somebody may have done it last night.
 
@@ -25,6 +25,7 @@ You are asked to make the game run better on this PC. This is the way that worke
 - `loop.ps1 status` tells from anywhere whether a loop is at work and its last lines. Do not start a second one; it refuses (exit code 3). Exit code 1: nothing measured or something missing, and the last line says what.
 - To read by program: `improve-state.json` (each verdict with its numbers), `RESULTS.md`, `loop.log`, and in `logs` the raw figures of each start, all in the results folder.
 - A hang ends by itself after two silent minutes, a lost card or a crash after ten seconds.
+- The clock is free unless they want it held. Tell them once that equal runs then differ more (power window, heat), and take the number of `noise` seriously.
 - Ask the person before `-Clock fixed` (turns the turbo off in Windows' power plan while the loop flies) and `-Elevate` (administrator rights for the sensors). Both make better numbers.
 - The game inherits priority and processor threads from you. The loop sets both back to normal; if you start the game in another way, do that too.
 

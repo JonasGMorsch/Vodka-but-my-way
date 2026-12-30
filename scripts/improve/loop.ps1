@@ -27,7 +27,8 @@ param(
     [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest = @(),
     # setup
     [string]$Exe, [string]$Game, [string]$Virage, [string]$Work, [string]$Data, [string]$Shaders, [string]$Settings, [string]$Sensors, [string]$Cache, [string]$Name,
-    [string]$Resolution = '2560x1440', [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
+    [string]$Pack, [switch]$Usual, [switch]$MyPicture,             # the Radeon native renderer's pack; or the usual renderer; your own settings.ini in place of ours
+    [string]$Resolution = '3840x2160', [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [ValidateSet('fixed', 'free')][string]$Clock = 'free',      # fixed: turbo off in Windows while the loop flies, put back after it. Steadier numbers
     [switch]$Elevate,                                           # ask for administrator rights for the sensors alone
     # runs
@@ -53,6 +54,7 @@ $Measures = @(@('over50', 'frames over 50 ms', -1, 1.0), @('low1', '1% low', 1, 
 $CardLost = [regex]"0x887A000[567]|DXGI_ERROR_DEVICE_(REMOVED|HUNG|RESET)|card's device is gone"
 $script:LogFile = $null                                         # work\loop.log while something flies: for `status`, from any other window
 $script:Turbo = $false
+. (Join-Path $Checkout 'play\ours.ps1')                         # our switches and picture: the same as in play
 
 if (-not ('ImproveLoop.Native' -as [type])) { Add-Type -Path (Join-Path $Here 'native.cs') -ReferencedAssemblies System.Core }
 
@@ -152,13 +154,20 @@ function Invoke-Setup {
     # In a folder with the title's number, as in the data folder: VIrage passes it on by that name, and under another name the game starts with its defaults.
     $from = Split-Path (Split-Path (Split-Path $xml)); $title = Split-Path $from -Leaf; $to = Join-Path $work "settings\$title"; [void][IO.Directory]::CreateDirectory("$to\storage\settings")
     Copy-Item -LiteralPath $xml "$to\storage\settings\settings.xml" -Force
-    # The game is measured as this person plays it: their own upscaler, frame generation and picture settings, copied; theirs stay as they are.
-    $ini = "$to\settings.ini"; $theirs = "$from\settings.ini"
-    if ($script:Settings) { Copy-Item -LiteralPath $script:Settings $ini -Force } elseif (Test-Path -LiteralPath $theirs) { Copy-Item -LiteralPath $theirs $ini -Force } elseif (-not (Test-Path -LiteralPath $ini)) { [IO.File]::WriteAllText($ini, "upscaler = fsr`r`nupscaler_mode = performance`r`n") }
-    $c = [ordered]@{ exe = $exe; game = $game; virage = $virage; work = $work; shaders = "$replace"; title = $title; resolution = $Resolution; console = $script:Console; sensors = $script:Sensors; elevate = [bool]$Elevate; clock = $Clock; track = 'lap-night'
+    # Our picture settings, so that numbers of two PCs can stand side by side (docs/my-way/OUR-SETUP.md). -MyPicture: the person's own, copied; theirs stay as they are.
+    $ini = "$to\settings.ini"; $theirs = "$from\settings.ini"; $ours = Join-Path $OurFolder 'settings.ini'
+    if ($script:Settings) { $ours = $script:Settings } elseif ($MyPicture) { $ours = $theirs; if (-not (Test-Path -LiteralPath $theirs)) { Stop-Loop "there is no settings.ini of yours: $theirs" } }
+    Copy-Item -LiteralPath $ours $ini -Force
+    # The renderer: native where the card has it. Said and stopped, not passed over: people measured the usual one and took it for ours.
+    $played = Join-Path $OurFolder 'config.local.json'; if (-not $Pack -and -not $Usual -and (Test-Path -LiteralPath $played)) { $script:Pack = "$((Read-Json $played).pack)" }; $card = Get-NativeCard (Get-Machine).gpu
+    if ($script:Pack -and -not (Test-Pack $script:Pack)) { Stop-Loop "no whole pack: $($script:Pack) (needs render.pack, render.runs and wide-tiles; docs\improvement-loop\RADEON-NATIVE.md)" }
+    if ($card -and -not $script:Pack -and -not $Usual) { Stop-Loop "This card has the Radeon native renderer, which is what we play and measure. Give its pack: -Pack <folder> (made once, with --card $card`: docs\improvement-loop\RADEON-NATIVE.md). To measure the usual, translating renderer, or for the drive the pack is made from: -Usual" }
+    $c = [ordered]@{ exe = $exe; game = $game; virage = $virage; work = $work; shaders = "$replace"; title = $title; resolution = $Resolution; console = $script:Console; sensors = $script:Sensors; elevate = [bool]$Elevate; clock = $Clock; track = 'lap-day'
         # AMD's driver keeps compiled shaders by the program's name: every build runs under this one. The name you play with has its shaders ready.
         name = $(if ($script:Name) { $script:Name -replace '\.exe$', '' } else { 'vodka-loop' }); cache = $(if ($script:Cache) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:Cache) } else { Join-Path $work 'cache' }); base = '' }
-    if (Test-Path -LiteralPath $ConfigFile) { $c.base = "$((Read-Json $ConfigFile).base)" }     # switches for every start are written there by hand; a new setup keeps them
+    if (Test-Path -LiteralPath $ConfigFile) { $c.base = "$((Read-Json $ConfigFile).base)" }     # switches for every start; written by hand they stay
+    $renderer = 'LARP_DIRECT', 'LARP_PC_RENDER_PACK', 'LARP_PC_RENDER_SWAP', 'LARP_PC_RUNS_FILE'; $b = ConvertFrom-Switches $c.base
+    if ($script:Pack) { $c.base = ConvertTo-Words (Join-Sets $b (Get-OurSwitches $true $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:Pack) (Split-Path $exe) $c.cache)) } elseif ($Usual) { foreach ($k in $renderer) { $b.Remove($k) }; $c.base = ConvertTo-Words $b }
     Save-Text $ConfigFile ($c | ConvertTo-Json); "written: $ConfigFile"; $c = Get-Config; New-LapRoutes $c; [void](Test-Setup $c)
 }
 
@@ -231,6 +240,15 @@ function New-Stage($c, [string]$Program) {
 # the lines of a settings.ini that decide how large the picture is drawn and how it is shown
 function Get-Picture([string]$Ini) { if (Test-Path -LiteralPath $Ini) { Get-Content -LiteralPath $Ini | Where-Object { $_ -match '^\s*(upscaler|upscaler_mode|frame_generation|frame_generator)\s*=\s*(.+?)\s*$' } | ForEach-Object { "$($Matches[1]) = $($Matches[2])" } } }
 
+function Get-Renderer($c) { if ((ConvertFrom-Switches $c.base)['LARP_DIRECT'] -eq '1') { 'Radeon native renderer' } else { 'usual renderer (translates)' } }
+# what makes a run here another one than ours; the PC itself aside
+function Get-Differences($c) {
+    if ((Get-Renderer $c) -notmatch 'native') { 'usual renderer, not the Radeon native one' }
+    if ($c.resolution -ne '3840x2160') { "output $($c.resolution), not 3840x2160" }; if ($c.console -ne 'series-x') { "$($c.console), not series-x" }
+    if ($c.track -ne 'lap-day') { "route $($c.track), not lap-day" }
+    $p = @(Compare-Picture "$($c.work)\settings\$($c.title)\settings.ini"); if ($p) { "$($p.Count) picture settings: $($p -join ', ')" }
+}
+
 function Test-Setup($c) {
     $ok = $true
     foreach ($x in @('the build', $c.exe), @('the game', "$($c.game)\$GameExe"), @('VIrage', "$($c.virage)\virage.exe"), @('the lap', "$($c.work)\lap-night.toml"), @('settings', "$($c.work)\settings\$($c.title)\storage\settings\settings.xml")) {
@@ -245,8 +263,10 @@ function Test-Setup($c) {
     $m = Get-Machine; Write-Host "this PC    $($m.cpu), $($m.threads) threads, $($m.ram) GB, $($m.gpu), $($m.os)"
     Write-Host ('cache      ' + $c.cache + $(if (-not (Test-Path -LiteralPath (Join-Path $c.cache 'pipelines'))) { ': empty, the first start compiles all shaders (setup -Cache <the cache you play with> -Name <the program you play with> saves that)' }))
     Write-Host "picture    output $($c.resolution), $((Get-Picture "$($c.work)\settings\$($c.title)\settings.ini") -join ', ')"
+    Write-Host "renderer   $(Get-Renderer $c)"
+    $d = @(Get-Differences $c); Write-Host ('conditions ' + $(if ($d) { "NOT ours, so do not put these numbers beside ours: $($d -join '; ') (docs\my-way\OUR-SETUP.md)" } else { 'as ours (docs\my-way\OUR-SETUP.md)' }))
     Write-Host ('sensors    ' + $(if ($c.sensors) { 'yes' } else { 'no: power and load are left out (setup -Sensors <LibreHardwareMonitorLib.dll> -Elevate)' }))
-    Write-Host ('clock      ' + $(if ($c.clock -eq 'fixed') { 'fixed: turbo off while the loop flies' } else { 'FREE: the turbo and its power window can hide or invent small gains. setup -Clock fixed holds it' }))
+    Write-Host ('clock      ' + $(if ($c.clock -eq 'fixed') { 'fixed: turbo off while the loop flies' } else { 'free, full speed. Equal runs differ more that way: the turbo lasts for a time window and falls with heat. Run `noise` first; to prove a small gain: setup -Clock fixed' }))
     $ok
 }
 
@@ -504,6 +524,7 @@ function Compare-Laps($c, [string]$Tag, $Groups, [int]$Count, [string]$Route) {
 }
 
 function Save-Result($c, [string]$Title, $Groups, $R, [string[]]$Extra) {
+    $d = @(Get-Differences $c); $Extra = @($Extra) + "- Flown with: $(Get-Renderer $c)$(if ($d) { '. NOT our conditions: ' + ($d -join '; ') } else { ', our conditions' })$(if ($c.clock -ne 'fixed') { '. Free clock: equal runs differ more, compare with `noise`' })"
     $T = (Get-Table $c $Title $Groups $R) + ((@($Extra) + @(Get-Locked $R) | Where-Object { $_ }) -join "`r`n") + "`r`n"; $f = "$($c.work)\RESULTS.md"
     if (-not (Test-Path -LiteralPath $f)) {
         $m = Get-Machine; $T = "# Results of the improvement loop`r`n`r`n$($m.cpu), $($m.cores) cores, $($m.threads) threads, $($m.ram) GB RAM, $($m.gpu), $($m.os)`r`n" +
@@ -599,6 +620,7 @@ function Invoke-Improve {
             if ($flown -ge $Most) { break }
             $old = ConvertFrom-Switches $S.kept; $add = ConvertFrom-Switches $x.set; $new = Join-Sets $old $add; $base = ConvertFrom-Switches $c.base
             if ($x.direct -and -not (Join-Sets $base $old).Contains('LARP_DIRECT')) { Say "$($x.name): for the Radeon native renderer only, passed over"; continue }
+            $on = Join-Sets $base $old; if (-not @($add.Keys | Where-Object { "$($on[$_])" -ne $add[$_] })) { Say "$($x.name): is in our set already, passed over"; continue }
             if ($x.card -and $gpu -notmatch $x.card) { Say "$($x.name): not for this card, passed over"; continue }
             $flown++; $tag = New-Tag $c 'im'; Say "== ${tag}: $($x.name) ($($x.set))"; $G = @(@{ name = 'kept'; set = $old }, @{ name = 'new'; set = $new }); $lost = 0
             foreach ($again in 0, 1) {

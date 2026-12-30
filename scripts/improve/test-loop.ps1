@@ -83,5 +83,18 @@ try {
     } 'True', 'False'
     Test 'setup does not wait for nobody' {
         $o = 'x' | powershell -NoProfile -ExecutionPolicy Bypass -File $loop setup; $LASTEXITCODE, [bool]("$o" -match 'nobody is here to ask') } 1, 'True'
+    # --- our setup: the same in play and in the loop
+    $ours = Join-Path $OurFolder 'settings.ini'; $pack = "$tmp\a pack"; foreach ($d in $pack, "$pack\wide-tiles") { [void][IO.Directory]::CreateDirectory($d) }; [IO.File]::WriteAllText("$pack\render.pack", '')
+    Test 'which cards have the native renderer' { foreach ($g in 'AMD Radeon RX 6800', 'AMD Radeon RX 7900 XTX', 'AMD Radeon RX 9070 XT', 'AMD Radeon RX 5700 XT', 'AMD Radeon RX 580 Series', 'NVIDIA GeForce RTX 4070', 'Intel(R) Arc(TM) B580') { "$(Get-NativeCard $g)" } } 'rdna2', 'rdna3', 'rdna4', '', '', '', ''
+    Test 'half a pack is none' { Test-Pack $pack; [IO.File]::WriteAllText("$pack\render.runs", ''); Test-Pack $pack; Test-Pack '' } 'False', 'True', 'False'
+    Test 'our switches, native, through a path with a space' { $s = ConvertFrom-Switches (ConvertTo-Words (Get-OurSwitches $true $pack 'C:\b' 'C:\c d')); $s.LARP_DIRECT, ($s.LARP_PC_RENDER_PACK -eq "$pack\render.pack"), $s.LARP_DIRECT_CACHE, $s.Contains('LARP_JOBS_OWN'), $s.LARP_FSR_VERSION } '1', 'True', 'C:\c d\direct', 'False', '4.1'
+    Test 'our switches, usual' { (Get-OurSwitches $false '' 'C:\b' 'C:\c').Contains('LARP_DIRECT') } 'False'
+    Test 'our picture is FSR with XeSS frame generation' { $o = Read-Picture $ours; $o.upscaler, $o.upscaler_mode, $o.frame_generator, $o.frame_generation } 'fsr', 'performance', 'xess', '2x'
+    Test 'our picture goes in twice and comes out again' {
+        $i = "$tmp\s.ini"; $t = "; mine`r`nupscaler = off`r`nhud_scale = 150%`r`n"; [IO.File]::WriteAllText($i, $t); [bool]@(Compare-Picture $i); [void](Set-Picture $i ours); [void](Set-Picture $i ours)
+        @(Compare-Picture $i).Count; (Read-Picture $i).hud_scale; [void](Set-Picture $i before); [IO.File]::ReadAllText($i) -ceq $t } 'True', '0', '150%', 'True'
+    Test 'runs unlike ours are called so' {
+        [void][IO.Directory]::CreateDirectory("$tmp\settings\T"); Copy-Item -LiteralPath $ours "$tmp\settings\T\settings.ini"; $q = [pscustomobject]@{ base = 'LARP_DIRECT=1'; resolution = '3840x2160'; console = 'series-x'; track = 'lap-day'; clock = 'fixed'; work = $tmp; title = 'T' }
+        @(Get-Differences $q).Count; $q.base = ''; $q.resolution = '2560x1440'; $q.clock = 'free'; @(Get-Differences $q).Count } 0, 2
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 "$($script:done - $script:failed) of $script:done checks passed"; if ($script:failed) { exit 1 }

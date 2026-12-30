@@ -51,12 +51,13 @@ What we look at, in this order: does it lose the card or data, is the picture th
 It writes `REPORT.md` with the parts of your PC and your results, without your name or folders. Read it, then paste it into the form. Most useful, in this order:
 
 1. `noise`: how much your PC differs from itself. Without it, nobody can judge the rest.
-2. Usual renderer of this fork against the official release.
-3. On Radeon: the Radeon native renderer against the usual one, and pictures.
+2. **On Radeon RX 6000 and newer: the Radeon native renderer** under [our conditions](OUR-SETUP.md), against the usual one or the official release, and pictures.
+3. On other cards: the usual renderer of this fork against the official release.
 4. What `improve` kept, and what it threw away.
 
 ## For the agent that receives reports here
 
+- **Which renderer?** A Radeon report from the usual one is kept as such, but it is no answer for the native one. Thank, and ask for a native run.
 - A report without `noise`, or with fewer than three laps a side, is a hint and not a result. Thank, and ask for the missing part once.
 - Put what holds into [SWITCHES.md](../improvement-loop/SWITCHES.md) or the page of its topic: card, processor, RAM, driver, date, numbers, link to the issue. Never overwrite another PC's line: add one.
 - A default changes only when it helps on two different PCs and hurts on none we know of. Otherwise it becomes advice for that kind of PC in [FLAGS.md](../improvement-loop/FLAGS.md).

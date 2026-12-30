@@ -61,11 +61,21 @@ Some of the steps on the way, each measured against the build before it with six
 - **Nine shorter light and ray programs** after PengVIn, optional: 0.35 ms less by program, no fps we could measure. [How and what](docs/my-way/SHADERS.md#shorter-programs-after-pengvin-30-december).
 - **The test runs looked worse than the game:** VIrage 0.7.3 moves its camera unevenly. The loop reads VIrage 1.0.0 as well, where it is smooth. [Which one](docs/improvement-loop/README.md#begin).
 
+## Play it as we do
+
+The numbers above come from one setup. With another one you get something else, so please begin with this:
+
+- **the Radeon native renderer** on RX 6000 and newer. It needs a [pack made once from your own game](docs/improvement-loop/RADEON-NATIVE.md); our scripts no longer start the other renderer without saying so;
+- **FSR 4.1, performance**, to 3840x2160, for the upscaling;
+- **XeSS frame generation, 2x**: it leaves no trail behind cars at speed, FSR's does.
+
+**[OUR-SETUP.md](docs/my-way/OUR-SETUP.md)** has every setting, the two commands that set them, and what to know about a free processor clock.
+
 ## Begin here
 
 | You are | Go to |
 |---|---|
-| **an AI agent** | [AGENTS.md](AGENTS.md), then [docs/my-way/README.md](docs/my-way/README.md) |
+| **an AI agent** | [AGENTS.md](AGENTS.md), [OUR-SETUP.md](docs/my-way/OUR-SETUP.md), then [docs/my-way/README.md](docs/my-way/README.md) |
 | a player who wants the best settings for this PC | [the improvement loop](docs/improvement-loop/README.md): one script, no programming |
 | somebody who wants to play with a build of this | [BUILD.md](docs/my-way/BUILD.md), then [play/](play/README.md): starts the best build you have, and switches to a better one |
 | somebody who wants to make it faster | [the knowledge base](docs/my-way/README.md) |
@@ -104,9 +114,9 @@ Whatever you use: the rules are the same, and the person at the PC has the last 
 ## Known faults and what is not done
 
 - It is based on Vodka Continued **1.1.4**. The usual renderer was flown with it by day on one route only; HDR, Linux, multiplayer and the launcher not at all.
-- The Radeon native renderer lost the graphics card six times on 27 December. One cause is found and closed; whether it was the only one is not proven. It is off by default.
+- The Radeon native renderer lost the graphics card six times on 27 December. One cause is found and closed; whether it was the only one is not proven. It needs a pack, so the program alone starts the usual renderer; our scripts start the native one.
 - Shadow maps beside the lighting, and the shorter programs: compared by day and by night, but not in rain, at sea or indoors.
-- **Grain** in shadows and reflections while things move: seen by the owner, cause not found.
+- **Grain** at the edges of moving shadows: the game draws them with few samples, and FSR 4.1 does not smooth that where a shadow moves. Both renderers have it. Grain in reflections: cause not found.
 - When the card's memory is full (about 15 of 16 GB after some minutes at 4K here) there can still be stops.
 - **Coming from the official version,** shaders compile once anew: our translator and some shader files differ. The release guard `v072_cache_compat` lists our files beside the official ones since 30 December.
 - Linux and HDR are untested with these changes.

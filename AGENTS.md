@@ -2,6 +2,8 @@
 
 This is a fork of Vodka Continued about speed. Claude reads this same guide through CLAUDE.md. For a local checkout, read `AGENTS.local.md` if present and keep its contents private.
 
+**The conditions first.** We play and measure with the **Radeon native renderer**, FSR 4.1 performance to 3840x2160 and XeSS frame generation 2x: [docs/my-way/OUR-SETUP.md](docs/my-way/OUR-SETUP.md). On a Radeon RX 6000 or newer, numbers from the usual (translating) renderer are not numbers of this fork's main path. `loop.ps1 check` says which one you have and what differs from ours; read it before the first flight.
+
 **You start with weeks of research done. Use it before you do anything new:**
 
 1. [docs/my-way/LESSONS.md](docs/my-way/LESSONS.md): the mistakes already made, and what hangs an AMD card.
@@ -13,7 +15,7 @@ This is a fork of Vodka Continued about speed. Claude reads this same guide thro
 
 | They say | You do |
 |---|---|
-| "make it faster on my PC" | the loop: `check`, `setup`, `noise`, `improve`. No code needed. Any card |
+| "make it faster on my PC" | the loop: `setup` (with `-Pack` on a Radeon), `check`, `noise`, `improve`. No code needed. Any card |
 | "build it" | [BUILD.md](docs/my-way/BUILD.md). Check `clang-cl --version` first |
 | "let me play" | [play/README.md](play/README.md). `manual.ps1 -Show` first, and tell them what will start |
 | "switch to the best build" | [play/README.md](play/README.md#switch-to-a-better-build): numbers and a long drive first |
