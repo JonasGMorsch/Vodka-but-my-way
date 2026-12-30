@@ -1,4 +1,4 @@
-"""An older version that lost: use scripts/improve/direct/join_ps.py. Kept because other tools here load it."""
+"""An older version that lost: use scripts/improve/direct/make-pack.ps1. Kept because other tools here load it."""
 """12/27: the pixel half of joined draws. A pixel program's form that finds what is its draw's own (constants and raw buffers of the title's tables 1 and up, and root views) by a row
 of a run: the mesh program hands on where the row lies (RUN, a whole number, the same for a triangle). What a frame has once stays bound.
 Row: 64 bytes, for each a pair of words: the place of a raw view, the same for all draws of a run, and the bytes from there. usage: as a module (join, mesh)"""

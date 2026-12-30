@@ -55,8 +55,8 @@ It makes the native renderer ready for everybody with your card. With what `play
 **People test, agents write.** Whether the picture is right, only a person in front of that screen can say. The form keeps the two apart:
 
 ```powershell
-python scripts/improve/direct/cards.py form rdna3 > form.json      # rdna4 for RX 9000
-python scripts/improve/direct/cards.py accept rdna3 form.json      # checks it, and writes it into cards.json
+.\scripts\improve\direct\cards.ps1 form rdna3 form.json        # rdna4 for RX 9000
+.\scripts\improve\direct\cards.ps1 accept rdna3 form.json      # checks it, and writes it into cards.json
 ```
 
 It is accepted only when it is whole: native renderer, conditions as ours, three laps a side, not slower, ten minutes without an error, and **what the person saw by day and by night, in their words**. An agent asks for those two answers and copies them; without them it leaves them empty and says so. Never write `in use` into `cards.json` by hand: without whole proof it counts as a trial. If the trial does not hold, write `off` and why. That helps just as much.

@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 $OurFolder = $PSScriptRoot
 
-# The kind of Radeon that has the native renderer, as make_pack.py calls it, or nothing
+# The kind of Radeon that has the native renderer, as make-pack.ps1 calls it, or nothing
 function Get-NativeCard([string]$Gpu = '') {
     if (-not $Gpu) { $Gpu = (Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join '; ' }
     if ($Gpu -match 'Radeon.*\bRX (6[3-9]|7[3-9]|90)\d\d') { @{ '6' = 'rdna2'; '7' = 'rdna3'; '9' = 'rdna4' }[$Matches[1].Substring(0, 1)] }
 }
 
-# Is this the folder make_pack.py wrote? Without its wide-tiles shadows are striped, so half a pack is none
+# Is this the folder make-pack.ps1 wrote? Without its wide-tiles shadows are striped, so half a pack is none
 function Test-Pack([string]$Pack) { [bool]($Pack -and -not ('render.pack', 'render.runs', 'wide-tiles' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Pack $_)) })) }
 
 # switches.json for one renderer, with the folders of this PC in it

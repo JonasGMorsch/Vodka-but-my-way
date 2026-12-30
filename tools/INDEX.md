@@ -330,7 +330,7 @@ Made by a script from the first line of each tool. Read [README.md](README.md) f
 | `join_chain.py` | What each long wait of the title's main thread waits for (12/25): from its end back through who woke whom to its beginning, the time by the job (function |
 | `join_more.py` | 12/27: adds the forms of one .runs file to another. usage: join_more.py &lt;into.runs> &lt;from.runs> |
 | `join_ms.py` | 12/27: the joined form of mesh programs: many draws in one call (RUN_LOG 12/27 04:35). A draw's own values stand in a row; a group finds its draw by its number. |
-| `join_ps.py` | An older version that lost: use scripts/improve/direct/join_ps.py. Kept because other tools here load it. |
+| `join_ps.py` | An older version that lost: use scripts/improve/direct/make-pack.ps1. Kept because other tools here load it. |
 | `join_ps_try.py` | 12/27: what the joined form of the busiest pixel programs costs: both forms with their mesh programs through rga. usage: join_ps_try.py &lt;pack> &lt;list.txt> [pairs=12] |
 | `jumps.py` | 12/28: frames of a run over a route of hard scene changes (work/scenes.toml, 5.5 s a place): what each change costs. usage: jumps.py &lt;run folder> [seconds a place] |
 | `kern.py` | Time inside Windows and drivers: by the call of ours or the title's that asked, ms a frame (12/26). usage: kern.py &lt;pack> &lt;fps> [rows] |

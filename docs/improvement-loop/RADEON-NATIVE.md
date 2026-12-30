@@ -27,28 +27,28 @@ cd play
 .\make-native.ps1
 ```
 
-It finds your card (RX 6000: `rdna2`, RX 7000: `rdna3`, RX 9000: `rdna4`), builds the two pack makers, makes the files, compares them with ours and tells `play` about them. 10 to 40 minutes; cut off, it goes on where it stopped. It needs Rust, Python 3.9 or newer and the Windows SDK 10.0.26100 or newer, and says how to get what is missing.
+It finds your card (RX 6000: `rdna2`, RX 7000: `rdna3`, RX 9000: `rdna4`), builds the two pack makers, makes the files, compares them with ours and tells `play` about them. 10 to 40 minutes; cut off, it goes on where it stopped. It needs Rust, the Visual C++ build tools and the Windows SDK 10.0.26100 or newer; `-Install` fetches what is missing. No Python.
 
 **Which shaders come from whom?** You do not have to choose; the script takes for each program what was best for us:
 
 | Step | Whose | For which programs | Why |
 |---|---|---|---|
-| 1 | **Hustler AMD beta 7** (CoinTosser, Macko), in [tools/pack-base](../../tools/pack-base/README.md) | all, as the ground; in the end about 57 stay theirs | the only one that can make those that trace rays and look up the triangle they hit |
+| 1 | **Hustler AMD beta 7** (CoinTosser, Macko), in [tools/pack-base](../../tools/pack-base/README.md) | all, as the ground; in the end 52 stay theirs | the only one that can make those that trace rays and look up the triangle they hit |
 | 2 | **ours** (`crates/hustler-pack`), with the hand-written ones of `shaders/replace` | all the others, over them | our register work; the same translator as the usual renderer |
-| 3 | ours, `widen_tiles.py` | 14 readers of the lighting's tile list | both makers' programs then read one layout; without it shadows are striped |
+| 3 | ours | 14 readers of the lighting's tile list | both makers' programs then read one layout; without it shadows are striped |
 | 4 | ours, RX 6000 only | 7 programs that kept registers in memory | none does any more |
-| 5 | ours, `join_ps.py` | mesh and pixel programs | a third of the draw calls |
-| 6 | **after PengVIn** (Panzanella), written anew | 9 light and ray programs | RX 6000: in use, 0.35 ms less of the card. RX 7000 and 9000: **a trial**, made into a folder of its own (`wide-tiles-pengvin`); the script prints the command that compares the two. Nobody has done it yet. **One proven report gives it to everybody with that card from the start:** [how](../my-way/CONTRIBUTE-BACK.md#you-have-an-rx-7000-or-9000-the-pull-request-we-want-most) |
+| 5 | **after PengVIn** (Panzanella), written anew | 9 light and ray programs | RX 6000: in use, 0.35 ms less of the card. RX 7000 and 9000: **a trial**, made into a folder of its own (`wide-tiles-pengvin`); eight of the nine on RX 7000 (`a53a7977` binds its data in another way there and is left out); the script prints the command that compares the two. Nobody has done it yet. **One proven report gives it to everybody with that card from the start:** [how](../my-way/CONTRIBUTE-BACK.md#you-have-an-rx-7000-or-9000-the-pull-request-we-want-most) |
+| 6 | ours | mesh and pixel programs | a third of the draw calls |
 
 Vodka Continued's own `packtool` (in `native/`) only packs and unpacks finished programs; it translates none.
 
-**3. Is it what our PC makes?** The last step says so: `SAME`, `NEARLY` or `NOT THE SAME`, by hashes ([same_pack.py](../../scripts/improve/direct/same_pack.py)). Put that line into your report. With `NOT THE SAME` your numbers and ours are of two different things.
+**3. Is it what our PC makes?** The last step says so: `SAME`, `NEARLY` or `NOT THE SAME`, by hashes ([same-pack.ps1](../../scripts/improve/direct/same-pack.ps1)). Put that line into your report. With `NOT THE SAME` your numbers and ours are of two different things.
 
 **4. The first start compiles for your card,** 10 to 60 minutes. **Save your game first.**
 
 **5. Now and then: `.\make-native.ps1 -Missing`.** Some programs show up only in certain places. One that the pack does not have draws nothing; the renderer writes it down, and this adds it. We found 16 that way in three hours of play.
 
-The steps one by one, for other options: `python scripts/improve/direct/make_pack.py --help`.
+The steps one by one, for other options: [make-pack.ps1](../../scripts/improve/direct/make-pack.ps1). What it does with the programs is in [pack.cs](../../scripts/improve/direct/pack.cs); it took the place of our Python scripts on 30 December and writes the same files to the bit.
 
 Then tell the loop, and `play/config.local.json` as `pack`:
 

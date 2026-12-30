@@ -28,7 +28,7 @@ The tools name the folders of one PC. This writes yours in the place of `@WORK@`
 | Fly with frames written down and check them | `frame/fly_check.sh` |
 | Turn a switch on and off while standing, and read what it brought | `frame/live-turns.ps1`, `measure/turns_read.py`; pictures of both: `frame/shots_pair.py` |
 | Where does the card stand still? | `measure/gpu_gaps.py`, `measure/holes_async.py` |
-| Join draws, give pixel programs their rows | `scripts/improve/direct/join_ms.py` and `join_ps.py` (the ones to use) |
+| Join draws, give pixel programs their rows | `scripts/improve/direct/make-pack.ps1`, step 6, with `pack.cs` (the ones to use) |
 | Add missing programs to a pack | `packs/add_programs.py` |
 | Take another form of a program into a pack | `measure/splice_pack.py` |
 

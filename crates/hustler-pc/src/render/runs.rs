@@ -12,7 +12,7 @@
 //! after the recorder has closed it, so nobody has to know in advance how long a run gets. Whatever else goes into the list ends the run, and what may have
 //! written numbers of groups ends the stretch: the next draw has the sums made anew.
 //!
-//! Three of four runs used to end because the pixel program's own values were others. So it has a form too (`scripts/improve/direct/join_ps.py`, `.pixels` beside that
+//! Three of four runs used to end because the pixel program's own values were others. So it has a form too (`scripts/improve/direct/pack.cs`, `.pixels` beside that
 //! file): the mesh program hands on the draw's number, and what the pixel program reads for itself is in a second row, found by it. A wave can hold pixels of several
 //! draws; the program stands in a loop that takes one draw at a time, so its constants stay the same for all lanes at work. `LARP_PC_RUNS_PIXELS=0` (live): a run ends where
 //! those values change, as before (with the same programs, to compare).
@@ -32,7 +32,7 @@ use super::plan::StagePlan;
 use super::rays::own_buffer;
 use crate::d3d::err;
 
-/// Draws of a run at the most (`runs.hlsl`, `join_ms.py`).
+/// Draws of a run at the most (`runs.hlsl`, `pack.cs`).
 pub(super) const DRAWS: usize = 16;
 /// Runs of a stretch at the most.
 pub(super) const STRETCH: usize = 256;
@@ -141,7 +141,7 @@ struct Form {
 pub(super) struct File {
     map: Arc<Map>,
     all: HashMap<u64, Form>,
-    /// What pixel programs read of their tables, from the file beside it (`.reads`, `victory-cache/scripts/ps_reads.py`).
+    /// What pixel programs read of their tables, from the file beside it (`.reads`, `scripts/improve/direct/pack.cs`).
     reads: HashMap<u64, Box<[(u8, u32)]>>,
     /// The pixel programs' forms (`.pixels`).
     pixels: Option<Box<File>>,

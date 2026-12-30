@@ -51,7 +51,8 @@ Some of the steps on the way, each measured against the build before it with six
 
 ## New on 30 December
 
-- **The Radeon native renderer in one command:** [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md) makes its shader files from your own game, for RX 6000, 7000 and 9000. No second project to find any more: Hustler's pack maker, by CoinTosser and Macko, [is in here](tools/pack-base/README.md).
+- **The Radeon native renderer in one command:** [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md) makes its shader files from your own game, for RX 6000, 7000 and 9000. Windows' own PowerShell and nothing like Python; no second project to find any more: Hustler's pack maker, by CoinTosser and Macko, [is in here](tools/pack-base/README.md).
+- **clang is required now.** Without it Windows builds were slower and only a warning said so. [`play\build.ps1`](play/README.md) builds as ours is built and offers to fetch what is missing.
 - **Our exact conditions, for everybody:** [OUR-SETUP.md](docs/my-way/OUR-SETUP.md). The play script and the loop take them by themselves.
 - **Based on Vodka Continued 1.1.4** now, brought in by [thiagohille](https://github.com/JonasGMorsch/Vodka-but-my-way/pull/1). With the Radeon native renderer it did not start at first; that is mended.
 - **Fewer freezes when the card's memory is full** (Radeon native renderer): textures from files give way first. With 3 GB of the card taken by another program, the stops fell to about a third. Without that nothing changes.

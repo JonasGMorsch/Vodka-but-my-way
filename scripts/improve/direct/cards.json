@@ -1,5 +1,5 @@
 {
-  "about": "What play/make-native.ps1 gives each family of cards from the start. 'in use': into the folder that is played. 'trial': into a folder of its own, to be compared. 'off': not made. Do not write 'in use' by hand: cards.py accept does it when the form is whole, and 'in use' without whole proof counts as a trial. python scripts/improve/direct/cards.py explains.",
+  "about": "What play/make-native.ps1 gives each family of cards from the start. 'in use': into the folder that is played. 'trial': into a folder of its own, to be compared. 'off': not made. Do not write 'in use' by hand: cards.ps1 accept does it when the form is whole, and 'in use' without whole proof counts as a trial. scripts/improve/direct/cards.ps1 explains.",
   "rdna2": {
     "cards": "RX 6000",
     "pengvin": "in use",

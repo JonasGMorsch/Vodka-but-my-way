@@ -1,5 +1,5 @@
 //! Two forms of a compute program on the card, with the same memory: do they write the same? A tool for programs that were written anew by a script
-//! (`scripts/improve/direct/fewer_threads.py`). The scenes are made up by an interpreter that ran both forms (`dxil_run.py` with `MEM=<file>`): only
+//! (`scripts/improve/direct/pack.cs`). The scenes are made up by an interpreter that ran both forms (`dxil_run.py` with `MEM=<file>`): only
 //! what a program reads there is anything but nought, so that it does find something to do.
 use std::collections::BTreeMap;
 

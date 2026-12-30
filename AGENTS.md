@@ -37,7 +37,7 @@ This is a fork of Vodka Continued about speed. Claude reads this same guide thro
 
 **Write down what you find,** the failures above all, in the page of its topic: what, why you expected it, numbers, card, processor, driver, date. That is how the next agent starts further along than you did.
 
-**People test, agents write.** You may start the loop, read tables and fill in forms. Whether a picture is right, only the person in front of the screen can say: ask, and copy the answer. Never fill in for them what they saw, and never mark something as proven because the numbers are good. `cards.py` (which programs a family of cards gets from the start) refuses such entries.
+**People test, agents write.** You may start the loop, read tables and fill in forms. Whether a picture is right, only the person in front of the screen can say: ask, and copy the answer. Never fill in for them what they saw, and never mark something as proven because the numbers are good. `cards.ps1` (which programs a family of cards gets from the start) refuses such entries.
 
 ## Working on the code
 

@@ -88,14 +88,14 @@ Causes and details stand in [shader-register-pressure.md](../development/shader-
 | One row, not seven | `LARP_ONE_ROW` | a light's planes are read one at a time inside the loop | with the row above: 147 |
 | OR over a wave by lanes | `LARP_WAVE_OR_LOOP` | the driver's own way needs one register more, and just steps over a limit | `915ed81e`: 145 to 144, 6 to 7 waves |
 | 32 lanes for 64 | `LARP_NARROW` | see section 7 | two programs |
-| Fewer threads, more work each | `scripts/improve/direct/fewer_threads.py`, `fewer_threads_row.py` | see below | three programs to 0 bytes |
+| Fewer threads, more work each | `scripts/improve/direct/pack.cs` (`FewerThreads`, `FewerThreadsRow`) | see below | three programs to 0 bytes |
 | Hand-made form | `shaders/replace` | written by a person | not always better, see below |
 
 **The yes/no values (12/18, usual renderer).** The translator shared simple yes/no values between blocks. With that, one check of the light cache (`5a51983c7d66607b`) reported failures, and the game worked out far more light than needed. Both forms mean the same and compile cleanly, so we think AMD's compiler makes a mistake there. Night place, standing, 60 s: 24.8 fps and 15.9 ms a frame for the light cache with values shared; **42.1 fps and 0.29 ms** with `LARP_CSE_LOCAL=bools`, now the default on RX 6000.
 
 This was **not** spill. A dear shader may be dear because another one gives it too much work.
 
-**Groups of 1,024 and 512 threads.** The driver keeps a whole group on one compute unit. That leaves 64 registers for 1,024 threads and 128 for 512; no exception among 272 programs. The seven programs left were cured so (`make_pack.py`, step 4, RX 6000 only):
+**Groups of 1,024 and 512 threads.** The driver keeps a whole group on one compute unit. That leaves 64 registers for 1,024 threads and 128 for 512; no exception among 272 programs. The seven programs left were cured so (`make-pack.ps1`, step 4, RX 6000 only):
 - `b33d65393cc79e79` (768 B) and `eeed82b877b44b5f` (224 B): 256 threads that do four each. Now 0.
 - `6832a9da15c2e584` (48 B): profile `AggressiveRemat`, then 512 threads that do two each. Now 0.
 - `6b82bc7d22016cb5`: profile `AggressiveRemat`; `bc1eb8310f9259e8`, `ce9bffef35f184db`: `NoFixedRemat`. Now 0.
@@ -103,7 +103,7 @@ This was **not** spill. A dear shader may be dear because another one gives it t
 
 We expect no fps from these seven. None was ever among the dear ones.
 
-**Hand-written against translated (12/26).** Of 95 hand-written compute programs, 40 differ from the plain translation. Timed: six were **slower** than the plain form (0.05 ms a frame together), some were clearly better (`0908c3a8` would be 42% slower plain). The six are the list `PLAIN` in `make_pack.py`. Test yours the same way: `tools/measure/hand_or_not.py`.
+**Hand-written against translated (12/26).** Of 95 hand-written compute programs, 40 differ from the plain translation. Timed: six were **slower** than the plain form (0.05 ms a frame together), some were clearly better (`0908c3a8` would be 42% slower plain). The six are the list `$plain` in `make-pack.ps1`. Test yours the same way: `tools/measure/hand_or_not.py`.
 
 ### Fewer registers was mostly not faster
 On 12/26 we gave 26 compute programs more waves and timed them, old and new pack in turn, two laps each. The 115 programs we had not touched moved by 1.0%.
@@ -219,20 +219,17 @@ So neighbouring draws become **one** call. What differs from draw to draw stands
 
 | File | Holds | Made by |
 |---|---|---|
-| `<name>.runs` | mesh programs | `join_ms.py`, or `join_ps.py` (makes both) |
-| `<name>.pixels` | pixel programs, so that draws with other pixel values can join too | `join_ps.py` |
-| `<name>.reads` | which table entries a pixel program reads | `ps_reads.py` |
+| `<name>.runs` | mesh programs | `make-pack.ps1`, step 6 |
+| `<name>.pixels` | pixel programs, so that draws with other pixel values can join too | `make-pack.ps1`, step 6 |
+| `<name>.reads` | which table entries a pixel program reads | `make-pack.ps1`, step 6 |
 
-```powershell
-python scripts/improve/direct/join_ps.py  <packs>/render.pack <packs>/render-rows.runs      # 2.5 minutes, writes .pixels too
-python scripts/improve/direct/ps_reads.py <packs>/render.pack <packs>/render-rows.reads
-```
+`play\make-native.ps1` makes all three (step 6 of `make-pack.ps1`, the code is in `pack.cs`): `render.runs`, `render.pixels`, `render.reads`. To make them anew, delete them and run it again: 2 to 3 minutes.
 
-Then `LARP_PC_RUNS_FILE=<packs>/render-rows.runs`. The three files must have the same name.
+Then `LARP_PC_RUNS_FILE=<packs>/render.runs`. The three files must have the same name.
 
 **Three traps:**
-- **Use the scripts in `scripts/improve/direct`.** `tools/measure/join_ps.py` has the same name but is the older try of 12/27, the way that **lost**.
-- `make_pack.py` runs `join_ps.py`, which writes both `.runs` and `.pixels`. An older pack may have a `.runs` from `join_ms.py` and **no `.pixels`**: without that file you silently get about three times the calls. Run `join_ps.py` yourself. The log says how many pixel programs have a form.
+- **Use `scripts/improve/direct`.** `tools/measure/join_ps.py` is the older try of 12/27, the way that **lost**.
+- An older pack may have a `.runs` and **no `.pixels`**: without that file you silently get about three times the calls. The log says how many pixel programs have a form.
 - A changed pack needs new files.
 
 | | Before | After |
@@ -270,9 +267,7 @@ Remove-Item Env:LARP_SHADER_PROFILES     # else the next pack you make has it to
 ### Shorter programs after PengVIn (30 December)
 [PengVIn](https://git.gtahub.st/Panzanella/PengVIn) (Linux, GPL-3.0-or-later) has some of the title's light and ray programs written by hand. Its Linux driver takes the console's machine code nearly as it is; AMD's Windows driver takes DXIL only, so its files cannot be used here. Their **shape** can: nine programs are written anew in HLSL for our bindings, in `scripts/improve/direct/ported/`. We took the full forms only, never the ones of its "fast lighting", which cut rays short.
 
-```powershell
-python scripts/improve/direct/ported.py --pack <packs>/render.pack --out <the swap folder>
-```
+`play\make-native.ps1` makes them (step 5 of `make-pack.ps1`): in use on RX 6000, a trial in a folder of its own on newer cards ([cards.json](../../scripts/improve/direct/cards.json)).
 
 | Program | before | after | code of the card, before and after |
 |---|---|---|---|
@@ -294,7 +289,7 @@ Nothing to gain: `2dc364df` and `34fb51b8` (our forms do the same work already) 
 ### One layout for all: striped shadows
 The lighting writes a list of screen tiles, and 14 programs that trace rays read it. Our writer packs a tile's place in a newer way (column in 9 bits, for wide screens). The 14 readers came from the other pack maker with the old way (8 bits). They read every row number doubled. Result: all 9,658 entries lay in even rows, and **shadows on walls and trees were cut into stripes** (12/28).
 
-`scripts/improve/direct/widen_tiles.py <pack> <folder>` changes three instructions in each reader. `make_pack.py` does it as step 3. We saw no cost: 34.3 against 34.1 fps, the same card time (2 and 3 laps).
+Step 3 of `make-pack.ps1` changes three instructions in each reader (`WidenTiles` in `pack.cs`). We saw no cost: 34.3 against 34.1 fps, the same card time (2 and 3 laps).
 
 **The rule:** programs that share a buffer must be renewed together, or not at all.
 
@@ -335,7 +330,7 @@ A program that is not in the pack draws **nothing**: a decal, a blur, a person i
    ```
 
    It only reads the old pack, checks every program byte for byte, and refuses to write over a file. It needs about 900 MB. It links the old `.pipelines` file beside the new pack, so both must be on one drive.
-5. Set `LARP_PC_RENDER_PACK=<packs>/render2.pack`. The swap folder and the `.runs` file can stay: a new mesh program without a joined form draws as a call of its own. To give it one, run `join_ps.py` and `ps_reads.py` on the new pack.
+5. Set `LARP_PC_RENDER_PACK=<packs>/render2.pack`. The swap folder and the `.runs` file can stay: a new mesh program without a joined form draws as a call of its own. To give it one, delete the `.runs`, `.pixels` and `.reads` and run `make-native.ps1` again.
 6. Start. The first start compiles the new pipelines. Go to the place where something was missing and **look**.
 
 **Our result of 12/29:** 16 programs, 23 rows, and all could be translated. The pack grew from 27,834 to 27,857 rows. What they draw, by name:
@@ -390,10 +385,10 @@ If you have one: first repeat the two small benches (`what_an_empty_dispatch_cos
 Scripts by job, all in `tools/measure/` unless noted:
 - What costs what: `card_rank.py`, `pack_lap.py`, `turns_read.py`.
 - Registers and spill: `regs.py`, `spill_all.py`, `spill_cache.py`, `spill_who.py`, `sweep_regs.py`, `ps_profiles.py`.
-- Change a program's text: `one_row.py`, `less_waiting.py`, `dxopt.py`; `fewer_threads*.py` in `scripts/improve/direct/`.
-- Same result: `dxil_run.py`, `dxsim_set.py`. Packs: `splice_pack.py`, `tools/packs/add_programs.py`, all of `scripts/improve/direct/`.
+- Change a program's text: `one_row.py`, `less_waiting.py`, `dxopt.py`; `FewerThreads` in `scripts/improve/direct/pack.cs`.
+- Same result: `dxil_run.py`, `dxsim_set.py`. Packs: `splice_pack.py`, `tools/packs/add_programs.py`; all of `scripts/improve/direct/` (PowerShell and C#, nothing to install).
 
-`regs.py` exists twice: the one in `tools/measure/` compiles with the driver, the one in `scripts/improve/direct/` only reads packs. Many scripts have fixed paths at the top. Set yours before the first run.
+`tools/measure/regs.py` compiles with the driver. The class `Pack` in `scripts/improve/direct/pack.cs` only reads packs. Many scripts have fixed paths at the top. Set yours before the first run.
 
 Two warnings:
 - **AMD's streamed hardware counters** (GPUPerfAPI): begun in one command list and ended in another they lost the card. In the same minute as a repeat outside the game the whole PC went down (12/29). Cause not proven. Do not do it. Use timestamps and turns.
