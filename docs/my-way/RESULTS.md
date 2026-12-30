@@ -88,7 +88,27 @@ One report, 30 December 2026: RX 7900 XTX 24 GB (driver 26.12.1), Ryzen 7 9800X3
 | card's own memory | 12.7 GB | 12.7 GB |
 | processor clock | 5.18 GHz | 5.18 GHz |
 
-Noise of this PC: four equal starts (`loop.ps1 noise`) gave 34.6, 34.6, 34.6 and 34.7 fps: **nothing smaller than 0.1 fps is a result there**. The card's drawing queue was 93 to 94% busy and compute 14%. `LARP_THIN_THREADS=4` was **worse** than the default in a second A/B (3 laps each): fps 35.0 to 34.9, 1% low 30.2 to 28.4, 0.1% low 27.1 to 21.1, longest frame 37 (worst 39) to 50 (worst 61) ms, frames over 50 ms 0.0 to 0.7. The Radeon native renderer, the register switches and pictures were not tried in this report.
+Noise of this PC: four equal starts (`loop.ps1 noise`) gave 34.6, 34.6, 34.6 and 34.7 fps: **nothing smaller than 0.1 fps is a result there**. The card's drawing queue was 93 to 94% busy and compute 14%.
+
+More switches, same PC and route, 3 laps each side against the usual build (unless it says otherwise), 30 December:
+
+| Switch | Loop verdict | fps | 1% low | 0.1% low | frames over 50 ms | processor ms a frame |
+|---|---|---|---|---|---|---|
+| `LARP_TILE_QUEUE=1` | kept | 34.8 to **35.4** | 28.9 to **29.3** | 21.5 to **22.9** | 0.3 to 0.7 | 225.3 to **220.5** |
+| `LARP_DEFER_LISTS=0 LARP_TILE_QUEUE=1` (both) | kept | 34.9 to **35.4** | 29.5 to **30.8** | 24.8 to **27.9** | 0.0 to 0.0 | 220.1 to **215.2** |
+| `LARP_TILE_QUEUE=1` on top of `LARP_DEFER_LISTS=0` | kept | 35.0 to **35.4** | 29.3 to **30.4** | 25.3 to **26.5** | 0.0 to 0.0 | 214.8 to 214.6 |
+| `LARP_RT_SLAB_HEAPS=0` | small | 34.8 to 35.0 | 27.8 to **29.5** | 19.3 to **24.6** | 1.0 to 0.3 | 219.3 to 222.3 |
+| `LARP_SEND_AS_PREPARED_PARTS=4 LARP_SEND_AS_PREPARED_MIN_WEIGHT=64` | kept (RAM only: 13.9 to **12.5 GB**) | 35.1 to 35.0 | 28.7 to 28.2 | 20.2 to 19.6 | 0.3 to 0.7 | 220.4 to 221.4 |
+| `LARP_SUBRENDER_WORKERS=6` | no change | 35.0 to 34.9 | 27.9 to 28.7 | 19.2 to 23.3 | 0.7 to 0.0 | 220.7 to 218.7 |
+| `LARP_SUBRENDER_WORKERS=7` | no change | 35.0 to 34.9 | 29.8 to 29.7 | 27.5 to 26.6 | 0.0 to 0.0 | 220.8 to 222.8 |
+| `LARP_ASYNC_COMPUTE=0` | no change (clock 7.3% apart) | 35.0 to 34.9 | 29.7 to 30.1 | 24.7 to 28.9 | 0.0 to 0.0 | 220.8 to 222.1 |
+| `LARP_DESCRIPTOR_SINGLE_PASS=1 LARP_OPT_VIEW_MIRROR=1` | no change | 34.9 to 35.0 | 29.1 to 29.6 | 26.2 to 26.0 | 0.0 to 0.0 | 222.0 to 220.3 |
+| `LARP_JOB_SPREAD=30` | worse | 34.9 to 35.1 | 29.6 to 29.1 | 26.1 to 22.9 | 0.0 to 0.3 | 224.3 to 224.1 |
+| `LARP_THIN_SPIN_US=100` | worse | 35.1 to 35.0 | 28.6 to 29.6 | 19.9 to 26.0 | 0.3 to 0.0 | 222.3 to 222.9 |
+| `LARP_INFLATE_CACHE_MB=2048` | worse | 35.0 to 34.8 | 29.2 to 23.6 | 24.2 to 8.4 | 0.3 to 2.0 | 222 to 222 |
+| `LARP_THIN_THREADS=4` | worse | 35.0 to 34.9 | 30.2 to 28.4 | 27.1 to 21.1 | 0.0 to 0.7 | 220 to 216 |
+
+The pair kept together gave the best laps of the session: **35.4 fps, 1% low 30.8**, with the card's drawing queue 96% busy. The CPU clock varied 7.3 to 7.8% between laps in two of the runs (free clock). The Radeon native renderer, the register switches and pictures were not tried in this report.
 
 ## What is missing here
 

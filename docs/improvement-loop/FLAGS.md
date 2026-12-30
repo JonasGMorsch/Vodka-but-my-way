@@ -40,7 +40,14 @@ For the largest step, the [Radeon native renderer](RADEON-NATIVE.md).
 
 ## RX 7000 and 9000 (RDNA 3 and 4)
 
-**One RX 7900 XTX report** (30 December 2026; usual renderer; Ryzen 7 9800X3D with 16 threads, 32 GB, driver 26.12.1): 3840x2160, FSR 4.1 Quality + XeSS 2x, night lap: 34.6 fps, 1% low 29.1, 220 to 226 ms of processor time a frame; the card's drawing queue 93 to 94% busy. **`LARP_DEFER_LISTS=0` was kept** on this 16-thread PC: 34.6 to 34.8 fps, 1% low 29.1 to 29.3, 225.7 to 215.5 ms of processor time a frame (3 laps each, noise 0.1 fps; picture not compared yet; [RESULTS.md](../my-way/RESULTS.md)). `LARP_THIN_THREADS=4` was **worse** than the default there (1% low 30.2 to 28.4, 0.1% low 27.1 to 21.1, frames over 50 ms 0.0 to 0.7): leave the default. The other switches of that group were not tried.
+**One RX 7900 XTX report** (30 December 2026; usual renderer; Ryzen 7 9800X3D with 16 threads, 32 GB, driver 26.12.1): 3840x2160, FSR 4.1 Quality + XeSS 2x, night lap, noise 0.1 fps. Baseline 34.6 fps, 1% low 29.1, 220 to 226 ms of processor time a frame; the card's drawing queue 93 to 94% busy.
+
+- **Kept:** `LARP_DEFER_LISTS=0` (34.6 to 34.8 fps, 1% low 29.1 to 29.3, 225.7 to 215.5 ms of processor time) and `LARP_TILE_QUEUE=1` (34.8 to 35.4 fps, 1% low 28.9 to 29.3, 225.3 to 220.5 ms). Together **35.4 fps, 1% low 30.8**, 215.2 ms (3 laps each; pictures not compared yet).
+- **Small, on stutter:** `LARP_RT_SLAB_HEAPS=0` (1% low 27.8 to 29.5, 0.1% low 19.3 to 24.6, longest frame 59 to 42 ms, frames over 50 ms 1.0 to 0.3).
+- **No change:** `LARP_SUBRENDER_WORKERS=6` and `7`, `LARP_ASYNC_COMPUTE=0`, `LARP_DESCRIPTOR_SINGLE_PASS=1 LARP_OPT_VIEW_MIRROR=1`.
+- **Worse:** `LARP_THIN_THREADS=4` (1% low 30.2 to 28.4, frames over 50 ms 0.0 to 0.7), `LARP_THIN_SPIN_US=100`, `LARP_INFLATE_CACHE_MB=2048` (1% low 29.2 to 23.6, longest frame 44 to 129 ms), `LARP_JOB_SPREAD=30`. `LARP_SEND_AS_PREPARED_PARTS=4 LARP_SEND_AS_PREPARED_MIN_WEIGHT=64` was kept only by RAM (13.9 to 12.5 GB), its frame figures were flat or slightly worse.
+
+Tables in [RESULTS.md](../my-way/RESULTS.md).
 
 *RX 9000, and most of the rest on RX 7000, still not measured.* Most of the register work is **off** by default for you, because these cards have more registers and other rules. The way to find out what your card needs is there: [how to count registers offline](../development/shader-register-pressure.md), on your PC, with your driver, without starting the game. This is where one owner with patience can help everybody who has the same card.
 
