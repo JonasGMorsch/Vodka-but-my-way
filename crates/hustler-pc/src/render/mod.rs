@@ -126,6 +126,8 @@ mod draws_cost;
 #[cfg(test)]
 mod dispatch_cost;
 #[cfg(test)]
+mod probe_rays_cost;
+#[cfg(test)]
 mod queues_side;
 #[cfg(test)]
 mod unmapped_side;
