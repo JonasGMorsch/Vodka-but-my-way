@@ -21,7 +21,7 @@ Two C libraries (Opus for sound, libdeflate for unpacking files) are faster when
 
 ```powershell
 cd play
-.\build.ps1 -Install              # Rust, Visual C++ build tools and clang, if they are missing
+.\build.ps1 -Install              # Rust, Visual C++ build tools, clang and the Windows SDK, if they are missing
 .\build.ps1 -Name v1              # the full build, as ours. -Quick: to judge a change
 ```
 

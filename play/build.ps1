@@ -2,17 +2,17 @@
 #   .\build.ps1 -Name first           the full build, to play: one piece (fat LTO), clang for the C and C++ parts, for this processor. 10 to 40 minutes
 #   .\build.ps1 -Name try1 -Quick     to judge a change by: 1 to 5 minutes. Compare quick with quick, and full with full
 #   .\build.ps1 -Show                 builds nothing: what is here, what is missing
-#   .\build.ps1 -Install              fetches the tools that are missing (Rust, Visual C++ build tools, clang) with Windows' own installer
+#   .\build.ps1 -Install              fetches the tools that are missing (Rust, Visual C++ build tools, clang, Windows SDK) with Windows' own installer
 # clang is not optional: without it the program works, is slower, and the code gets the blame. The build itself stops without it too.
 # A new build is not the best one yet: promote.ps1 decides that, but for the very first. More: docs\my-way\BUILD.md
 # SPDX-License-Identifier: GPL-3.0-or-later
 param([string]$Name = '', [switch]$Quick, [switch]$Install, [switch]$Show, [string]$To = '')
 $ErrorActionPreference = 'Stop'; . (Join-Path $PSScriptRoot 'tools.ps1')
 $checkout = Split-Path $PSScriptRoot; $own = Join-Path $PSScriptRoot 'config.local.json'; $c = $(if (Test-Path -LiteralPath $own) { [IO.File]::ReadAllText($own) | ConvertFrom-Json })
-$keys = 'rust', 'msvc', 'clang'; $missing = @(Get-MissingTools $keys)
+$keys = 'rust', 'msvc', 'clang', 'sdk'; $missing = @(Get-MissingTools $keys)
 if ($missing -and -not $Install -and -not $Show -and -not [Console]::IsInputRedirected) { Show-MissingTools $missing '.\build.ps1'; $Install = (Read-Host 'Fetch them now? [Y/n]') -notmatch '^[nN]' }
 if ($missing -and $Install) { $missing = @(Get-MissingTools $keys -Install) }
-foreach ($k in 'rust', 'msvc', 'clang') { '{0,-24} {1}' -f $Tools[$k].name, $(if ($f = Find-Tool $k) { $f } else { 'missing' }) }
+foreach ($k in $keys) { '{0,-34} {1}' -f $Tools[$k].name, $(if ($f = Find-Tool $k) { $f } else { 'missing' }) }
 if ($missing) { ''; Show-MissingTools $missing '.\build.ps1' }; if ($Show) { return }; if ($missing) { exit 1 }; if ($Install -and -not $Name) { 'All there.'; return }
 if (-not $Name) { throw 'give the build a name: -Name first' }; if ($Name -notmatch '^[A-Za-z0-9._-]+$') { throw 'the name: letters, digits, . _ -' }
 if (-not $To) { $To = "$($c.bin)" }; if (-not $To) { $To = Join-Path $checkout 'builds' }; [void][IO.Directory]::CreateDirectory($To)
@@ -32,7 +32,7 @@ Pop-Location; $ErrorActionPreference = 'Stop'
 if ($code) { Select-String -LiteralPath $log -Pattern '^error' -Context 0, 8 | Select-Object -First 4 | ForEach-Object { "$_" }; throw "the build failed: $log" }
 $slow = @(Select-String -LiteralPath $log -Pattern 'WITHOUT clang'); if ($slow) { throw "clang was not used although it is here: $($slow[0].Line)" }
 $made = Join-Path $env:CARGO_TARGET_DIR 'release'; Copy-Item (Join-Path $made 'vodka.exe') (Join-Path $To "$Name.exe"); if (Test-Path (Join-Path $made 'vodka.pdb')) { Copy-Item (Join-Path $made 'vodka.pdb') (Join-Path $To 'vodka.pdb') -Force }
-$sr = Join-Path $To 'shader-replace'; [void][IO.Directory]::CreateDirectory($sr); Copy-Item (Join-Path $made 'shader-replace\*') $sr -Recurse -Force      # our hand-written shaders, compiled by the same build
+$sr = Join-Path $To 'shader-replace'; [void][IO.Directory]::CreateDirectory($sr); Copy-Item (Join-Path $checkout 'target\shader-replace\*') $sr -Recurse -Force      # our hand-written shaders, compiled by the same build
 '{0}.exe ({1}) after {2:0} minutes, with clang' -f $Name, (Get-FileHash -LiteralPath (Join-Path $To "$Name.exe")).Hash.Substring(0, 8), $w.Elapsed.TotalMinutes
 if (-not (Test-Path -LiteralPath (Join-Path $To 'D3D12'))) { "Beside it the program needs Microsoft's, AMD's and Intel's files, once: ..\scripts\get-runtimes.ps1 -Destination `"$To`" -Components D3D12,FSR,XeSS,SDL3   (NVIDIA: leave -Components out)" }
 if ($c -and -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'builds.local.json'))) { & (Join-Path $PSScriptRoot 'promote.ps1') -File (Join-Path $To "$Name.exe") -Name $Name -What "$kind build of $commit" -Force; 'It is your first one: .\manual.ps1 starts it.' }

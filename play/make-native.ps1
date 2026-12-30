@@ -20,8 +20,8 @@ $tools = @(Get-MissingTools 'rust', 'msvc', 'sdk' -Install:$Install); $env:PATH 
 $caches = @(@($c.cache, $l.cache, "$env:LOCALAPPDATA\larp\cache") | Where-Object { $_ })
 if (-not $Lists) { $Lists = $caches | ForEach-Object { Join-Path $_ 'pipelines' } | Where-Object { (Test-Path -LiteralPath "$_\created-pipelines.bin") -and (Test-Path -LiteralPath "$_\created-shaders.bin") -and (Get-Item -LiteralPath "$_\created-shaders.bin").Length -gt 150MB } | Select-Object -First 1 }
 if (-not $Lists) { Need "the list of the game's shaders: play once with the usual renderer until you stand in the world (play\manual.ps1 -Usual), or let the loop drive (loop.ps1 setup -Usual, then loop.ps1 noise)" }
-if (-not $Shaders) { $Shaders = @($(if ($c.bin) { Join-Path $c.bin 'shader-replace' }), $l.shaders, (Join-Path $checkout 'target\release\shader-replace')) | Where-Object { $_ -and (Get-ChildItem -LiteralPath $_ -Filter *.dxil -ErrorAction SilentlyContinue | Select-Object -First 1) } | Select-Object -First 1 }
-if (-not $Shaders) { Need 'the folder shader-replace beside your build (a build makes it: target\release\shader-replace), or -Shaders' }
+if (-not $Shaders) { $Shaders = @($(if ($c.bin) { Join-Path $c.bin 'shader-replace' }), $l.shaders, (Join-Path $checkout 'target\shader-replace')) | Where-Object { $_ -and (Get-ChildItem -LiteralPath $_ -Filter *.dxil -ErrorAction SilentlyContinue | Select-Object -First 1) } | Select-Object -First 1 }
+if (-not $Shaders) { Need 'the folder shader-replace beside your build (a build makes it: target\shader-replace), or -Shaders' }
 if (-not $Out) { $Out = $(if ($c.pack) { $c.pack } elseif ($caches) { Join-Path $caches[0] "native-$Card" }) }; if (-not $Out) { Need '-Out, a folder for the files (or run play\manual.ps1 once: it asks for your folders)' }
 if (-not $Threads) { $Threads = [math]::Max(1, [Environment]::ProcessorCount - 2) }
 
