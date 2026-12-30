@@ -61,6 +61,30 @@ fn spares_wanted(kind: usize, short: bool) -> usize {
         true => 0,
     }
 }
+/// `LARP_PC_HOLD_MIB=<n>`, to test with: so much of the card's memory is taken at the start and never used or given back, as if another program had it. What
+/// a full card does to the game cannot be seen otherwise where it is not full (a browser is enough for that on a card of 16 GB).
+fn hold(device: &ID3D12Device) {
+    let Some(mib) = std::env::var("LARP_PC_HOLD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) else { return };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: 64 << 20,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        ..Default::default()
+    };
+    let mut held = 0;
+    for _ in 0..mib.div_ceil(64) {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a plain creation.
+        if unsafe { device.CreateHeap(&desc, &mut heap) }.is_err() {
+            break;
+        }
+        let Some(heap) = heap else { break };
+        super::card::stays(device, &heap, true);
+        std::mem::forget(heap);
+        held += 64;
+    }
+    tracing::warn!("PC renderer: {held} MiB of the card's memory are held for a test (LARP_PC_HOLD_MIB)");
+}
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
 /// Textures that move at a time, and their bytes; the same when the card is short of memory.
@@ -580,6 +604,7 @@ impl Card {
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
+            hold(device);
             Ok(Arc::new(Card {
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
