@@ -17,13 +17,14 @@ It holds all the code, the tools, the test results, the dead ends and the instru
 
 ## What it brought
 
-![Real fps, 1% low and 0.1% low of the official 1.1.4 and both renderers here](docs/my-way/charts/whole.svg)
+![Real and presented fps, 1% low and 0.1% low of the official 1.1.4 and both renderers here](docs/my-way/charts/whole.svg)
 
-The same drive through the city on the same PC, real frames only (generated ones left out), processor held at 2.3 GHz on purpose, 1920x1088 to 3840x2160, FSR 4.1 on all sides, 30 December:
+The same drive through the city on the same PC, processor held at 2.3 GHz on purpose, 1080p to 4K with FSR 4.1 performance and XeSS 2x on all sides, 30 December. All numbers are of real frames, but for the line of presented ones:
 
 | | official 1.1.4 | here, usual renderer | here, Radeon native renderer |
 |---|---|---|---|
 | real fps | 22.8 | **30.4** | **35.4** |
+| presented fps, with XeSS 2x | 45.7 | 60.7 | **70.8** |
 | 1% low | 13.7 | 24.9 | **30.2** |
 | 0.1% low | 10.9 | 20.0 | **27.9** |
 | frames over 50 ms in a lap of 45 s | 90 | 0 to 1 | **0** |

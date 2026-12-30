@@ -1,16 +1,17 @@
 # Results: before and after
 
-All on **one PC**: Radeon RX 6800 16 GB, Xeon E5-2696 v3 (18 cores, 36 threads), 64 GB DDR4-2133, Windows 11, driver 32.0.21045.35002. The processor's turbo is off and its clock held at 2.3 GHz **on purpose, for all sides**, so that small differences can be seen. Expect higher fps on a newer processor, and perhaps a smaller difference. Generated frames are never counted.
+All on **one PC**: Radeon RX 6800 16 GB, Xeon E5-2696 v3 (18 cores, 36 threads), 64 GB DDR4-2133, Windows 11, driver 32.0.21045.35002. The processor's turbo is off and its clock held at 2.3 GHz **on purpose, for all sides**, so that small differences can be seen. Expect higher fps on a newer processor, and perhaps a smaller difference. Generated frames are never counted, but for the one line that says "presented".
 
 ## The whole, against the official release
 
-![Real fps, 1% low and 0.1% low of the official 1.1.4 and both renderers here](charts/whole.svg)
+![Real and presented fps, 1% low and 0.1% low of the official 1.1.4 and both renderers here](charts/whole.svg)
 
-VIrage 0.7.3.post1, the last 45 s of `fast-drive` by day, 1920x1088 to 3840x2160, FSR 4.1.2 and XeSS 2x on all sides, warm caches, 30 December. Official 1.1.4 as downloaded: four starts, 22.7 to 22.9 fps. Ours, on the same 1.1.4, by turns: two starts each, 30.3 and 30.4, 35.3 and 35.5.
+VIrage 0.7.3.post1, the last 45 s of `fast-drive` by day, to 3840x2160, FSR 4.1.2 performance and XeSS 2x on all sides, warm caches, 30 December. Official 1.1.4 as downloaded: four starts, 22.7 to 22.9 fps. Ours, on the same 1.1.4, by turns: two starts each, 30.3 and 30.4, 35.3 and 35.5.
 
 | | official 1.1.4 | here, usual renderer | here, Radeon native renderer | native against official |
 |---|---|---|---|---|
 | real fps | 22.8 | 30.4 | **35.4** | +55% |
+| presented fps, with XeSS 2x | 45.7 | 60.7 | **70.8** | +55% |
 | 1% low | 13.7 | 24.9 | **30.2** | 2.2 times |
 | 0.1% low | 10.9 | 20.0 | **27.9** | 2.6 times |
 | longest frame, worst of all laps | 157 ms | 55 ms | **36 ms** | a quarter |
@@ -21,6 +22,12 @@ VIrage 0.7.3.post1, the last 45 s of `fast-drive` by day, 1920x1088 to 3840x2160
 | RAM the start adds on the PC | 15.4 GB | 20.7 GB | **14.2 GB** | -1.2 GB |
 
 (The card's power limit was 15% higher than on 28 December, for all three.)
+
+**What was not the same on all sides:**
+- **Size drawn:** the native renderer draws 1920x1080, exactly half of 4K. The official release and our usual renderer draw 1920x1088, because they round up to whole tiles of 16 pixels. That is 0.7% more pixels for them.
+- **XeSS:** here it runs on a compute queue of its own, beside the drawing (async). The official 1.1.4 has no switch for that and runs it on the graphics queue.
+
+Presented frames were counted where the program hands them to Windows, generated ones included. A 60 Hz screen cannot show 70 of them.
 
 ### The same two days before, on 1.1.3
 
