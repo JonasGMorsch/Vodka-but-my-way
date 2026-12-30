@@ -41,6 +41,7 @@ pub(crate) fn told(by: Told) {
 /// Passes on what the player changed.
 fn look() {
     let Some(t) = TOLD.get() else { return };
+    crate::render::frames::panel(crate::system::window::refresh());
     let now = (t.wishes)();
     let before = LAST.lock().unwrap_or_else(PoisonError::into_inner).replace(now);
     if before == Some(now) {

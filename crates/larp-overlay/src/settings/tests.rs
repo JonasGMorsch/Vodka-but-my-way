@@ -26,7 +26,7 @@ fn page() -> SettingsView {
     rows.extend(vec![setting("Sun shadows", Control::Switch(true)); 12]);
     SettingsView {
         version: "0.7.8".into(),
-        tabs: ["Graphics", "Display", "Controls", "Key bindings", "Controller", "DualSense", "Advanced", "Path tracing"].map(String::from).into(),
+        tabs: ["Graphics", "Display", "Controls", "Key bindings", "Controller", "DualSense", "Advanced", "Exit", "Path tracing"].map(String::from).into(),
         tab: 0,
         limiter: None,
         fps: None,

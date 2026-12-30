@@ -21,6 +21,7 @@ memchr.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
 windows-sys = { workspace = true, features = [
+    "Win32_Devices_Display",
     "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Globalization",
@@ -36,6 +37,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

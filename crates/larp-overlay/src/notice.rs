@@ -11,6 +11,8 @@ use crate::{CORNER, KeyHint, Limiter, count, widgets};
 pub enum Notice {
     /// Something hurts the frame rate, and what helps.
     Warning { headline: String, detail: String, keys: Vec<KeyHint> },
+    /// Asked in the middle of the picture: what a press does stands below.
+    Question { headline: String, detail: String, keys: Vec<KeyHint> },
     /// What limits the frame rate, on one line.
     Limiter(Limiter),
     /// Work before or during play, with a bar while its length is known.
@@ -57,6 +59,7 @@ impl Notice {
         let most = most.max(1.0);
         match self {
             Self::Warning { headline, detail, keys } => warning(headline, detail, keys, most),
+            Self::Question { headline, detail, keys } => question(headline, detail, keys, most),
             Self::Limiter(limit) => limiter(limit, most),
             Self::Progress { headline, detail, done, warning } => {
                 progress(headline, detail.as_deref(), *done, warning.as_deref())
@@ -144,6 +147,24 @@ fn warning<'a>(headline: &str, detail: &str, keys: &'a [KeyHint], most: f32) -> 
         x += w + GAP;
     }
     layout.size = Size::new(width.min(most), height);
+    layout
+}
+
+fn question<'a>(headline: &str, detail: &str, keys: &'a [KeyHint], most: f32) -> Layout<'a> {
+    const TITLE: TextStyle = TextStyle::new(Face::Heading, 24.0);
+    const SIDE: f32 = 30.0;
+    const GAP: f32 = 26.0;
+    let hints = keys.iter().map(widgets::key_hint_width).sum::<f32>() + GAP * keys.len().saturating_sub(1) as f32;
+    let inner = text::measure(headline, TITLE).max(text::measure(detail, BODY)).max(hints).min((most - 2.0 * SIDE).max(0.0));
+    let mut layout = Layout::default();
+    layout.line(SIDE, 38.0, text::fit(headline, TITLE, inner), TITLE, Tone::Normal);
+    layout.line(SIDE, 68.0, text::fit(detail, BODY, inner), BODY, Tone::Muted);
+    let mut x = SIDE;
+    for key in keys {
+        layout.hints.push((Point::new(x, 108.0), key));
+        x += widgets::key_hint_width(key) + GAP;
+    }
+    layout.size = Size::new(inner + 2.0 * SIDE, if keys.is_empty() { 92.0 } else { 136.0 });
     layout
 }
 

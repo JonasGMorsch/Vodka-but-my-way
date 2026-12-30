@@ -1304,6 +1304,54 @@ fn losing_focus_disarms_the_keyboard_reset_and_refreshes_its_prompt() {
     assert_eq!(prompt(&s), Control::Button("Reset".into()));
 }
 
+/// "Quit game" in the pause menu: one more press ends the game. Going back, moving on and waiting do not, and the settings stay closed.
+#[test]
+fn the_pause_menus_quit_asks_once_more() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    let began = Instant::now();
+    for (next, late, taken, ended) in [(BACK, 1, true, 0), (UP, 1, false, 0), (0, 7, false, 0), (CONFIRM, 5, true, 1)] {
+        s.menu.open = false;
+        s.menu.swallow = None;
+        // (The press that chose the row is still down.)
+        s.menu.held = CONFIRM;
+        input::ask_to_quit(&mut s, began);
+        let at = |n| began + Duration::from_secs(n);
+        assert!(input::poll_at(&mut s, CONFIRM, true, &[], began));
+        assert!(input::poll_at(&mut s, 0, false, &[], began));
+        assert_eq!(change::ENDED.load(Relaxed), 0);
+        assert_eq!(input::poll_at(&mut s, next, next != 0, &[], at(late)), taken, "{next:#x}");
+        assert_eq!((s.menu.open, s.menu.asking, change::ENDED.load(Relaxed)), (false, None, ended), "{next:#x}");
+    }
+}
+
+/// From the first tab with a controller: LB, A, A. One press alone, or a press after moving away, ends nothing.
+#[test]
+fn the_game_closes_at_the_second_press() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.menu.shown = Some(view::build(&mut s));
+    press(&mut s, PREV_PAGE);
+    assert_eq!((Tab::ALL[s.menu.page], s.menu.selected()), (Tab::Exit, Some(Item::CloseGame)));
+    for not in [LEFT, RIGHT, RESET] {
+        press(&mut s, not);
+        assert!(!s.menu.armed);
+    }
+    press(&mut s, CONFIRM);
+    assert!(s.menu.armed);
+    press(&mut s, NEXT_PAGE);
+    press(&mut s, PREV_PAGE);
+    press(&mut s, CONFIRM);
+    input::suspend_at(&mut s, Instant::now());
+    press(&mut s, 0);
+    press(&mut s, CONFIRM);
+    assert_eq!(change::ENDED.load(Relaxed), 0);
+    press(&mut s, CONFIRM);
+    assert_eq!(change::ENDED.load(Relaxed), 1);
+}
+
 #[test]
 fn losing_focus_ends_a_rebind_and_ignores_what_is_still_held_on_return() {
     if !isolated(&[]) { return }
@@ -1833,7 +1881,7 @@ fn path_tracing_has_no_tab_in_a_run_without_it() {
     if !isolated(&[]) { return }
     let mut s = menu_with_options();
     let view = view::build(&mut s);
-    assert_eq!(view.tabs, ["Graphics", "Display", "Controls", "Key bindings", "Controller", "DualSense", "Advanced"]);
+    assert_eq!(view.tabs, ["Graphics", "Display", "Controls", "Key bindings", "Controller", "DualSense", "Advanced", "Exit"]);
     assert!(larp_gpu::path_tracing::takes("ray_reconstruction").is_none());
 }
 

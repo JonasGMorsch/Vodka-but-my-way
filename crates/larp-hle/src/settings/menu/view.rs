@@ -224,6 +224,10 @@ fn setting(s: &State, item: Item) -> Setting {
             let control = Control::Pad { buttons: layout.pressing(&a), look, listening };
             Setting { label, control, tag: None, changed: layout.moved(&a) }
         }
+        Item::CloseGame => {
+            let text = if s.menu.armed { "Press again to close" } else { "Close" };
+            Setting { label: catalog::CLOSE_GAME.label.into(), control: Control::Button(text.into()), tag: None, changed: false }
+        }
     }
 }
 
@@ -239,7 +243,7 @@ fn info(s: &State, item: Item) -> Info {
     let report = match item {
         Item::Option(key) => framegen::report(s, key),
         Item::Tracing(line) => return tracing_tab::info(s, line),
-        Item::Control(_) | Item::Pad(_) => Default::default(),
+        Item::Control(_) | Item::Pad(_) | Item::CloseGame => Default::default(),
     };
     let mut facts = Vec::new();
     let (title, about, applies, default, reset) = match item {
@@ -293,6 +297,10 @@ fn info(s: &State, item: Item) -> Info {
             let default = crate::modules::gameinput::remap::name(a.button).to_owned();
             (words.label, words.about.to_owned(), "Now", default, change::Layout::read(s).moved(&a))
         }
+        Item::CloseGame => {
+            let words = catalog::CLOSE_GAME;
+            return Info { title: words.label.into(), about: words.about.into(), ..Info::default() };
+        }
     };
     facts.insert(0, ("Applies".into(), applies.into()));
     facts.push(("Default".into(), default));
@@ -308,7 +316,7 @@ pub(super) fn status(s: &State, item: Item) -> Option<Status> {
         Item::Pad(_) if !crate::mouselook::pad_screens_supported() => {
             "Button remapping is not active on this game version. Your choices are saved.".into()
         }
-        Item::Pad(_) => return None,
+        Item::Pad(_) | Item::CloseGame => return None,
         Item::Option(key) => {
             let opt = option(s, key)?;
             if s.menu.unconfirmed() == Some(item) {

@@ -191,6 +191,7 @@ impl Job {
                 });
                 fit::perf(size, view.size(), self.output.percent, self.output.position, safe_top)
             }
+            Scene::Notice(view @ Notice::Question { .. }) => fit::question(size, view),
             Scene::Notice(view) => fit::notice(size, self.room, view),
         }
     }
@@ -289,6 +290,11 @@ pub fn show_settings(view: SettingsView) {
 
 pub fn show_path_tracing(view: PathTracingView) {
     Place::Middle.show(Scene::PathTracing(view));
+}
+
+/// Asks something in the middle of the picture, in place of the settings; [`hide`] takes it away.
+pub fn ask(headline: &str, detail: &str, keys: Vec<larp_overlay::KeyHint>) {
+    Place::Middle.show(Scene::Notice(Notice::Question { headline: headline.into(), detail: detail.into(), keys }));
 }
 
 /// A drag can retain the transform from its press even as F10 resizes.

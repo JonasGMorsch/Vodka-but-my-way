@@ -472,7 +472,7 @@ fn intels_chain_shows_a_picture_between_two() {
             }
             engine.fly(n, &gpu.queue).unwrap();
             let step = std::time::Duration::from_millis(10);
-            paced.give(paced::Frame { patches: None, set, both: false, made: engine.n, step, inputs: Some(inputs.clone()) }).unwrap();
+            paced.give(paced::Frame { patches: None, set, both: false, made: engine.n, step, inputs: Some(inputs.clone()), input: None }).unwrap();
         }
         // (Until all are shown.)
         paced.change(SIZE, format).unwrap();

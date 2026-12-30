@@ -30,7 +30,7 @@ use super::submit::lock;
 use super::fidelityfx::{Between, Generator, Library};
 use super::textures::{Tex, Textures};
 use super::xess::{self, Intel};
-use super::{between, frames, pictures};
+use super::{between, frames, late, pictures};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -118,6 +118,8 @@ struct State {
     chain: Option<Chain>,
     /// In the place of the chain while the player wants generated pictures.
     evenly: Option<Evenly>,
+    /// When the tick of the last picture began ([`late`]).
+    input: Option<Instant>,
     /// Why there are none although the player wants them: nobody tries again until they were off.
     refused: bool,
     generated: u64,
@@ -153,6 +155,7 @@ impl Screen {
             air: Air::new(device, D3D12_COMMAND_LIST_TYPE_DIRECT)?,
             chain: None,
             evenly: None,
+            input: None,
             refused: false,
             generated: 0,
             lost: false,
@@ -249,10 +252,15 @@ impl State {
     fn show(&mut self, planes: &[Plane], end: Option<(ID3D12CommandQueue, &dyn Fn())>) -> Result<(), String> {
         self.queue = self.main.clone();
         // (`n` is the last picture's number: this one is the next.)
+        let asks = Instant::now();
         if let Some(n) = in_step().and_then(|ahead| (self.air.n + 1).checked_sub(ahead)) {
             self.air.wait(n)?;
         }
         let came = Instant::now();
+        late::waited(came - asks);
+        // (Without frame generation the last picture went to the window by itself, when the card had made it.)
+        late::seen(self.input.take());
+        self.input = late::shows();
         let frame = frames::so_far() + 1;
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
         let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
@@ -582,7 +590,10 @@ impl State {
             self.shots.take(frame, Shot { size: [size[0], height], format, pitch, rows, white: 0.0 });
         }
         let sent = Instant::now();
-        let told = e.paced.give(paced::Frame { set, patches, both, made, step, inputs: inputs.filter(|_| intels) }).map(|waited| e.waited = waited);
+        let told = e.paced.give(paced::Frame { set, patches, both, made, step, inputs: inputs.filter(|_| intels), input: self.input.take() }).map(|waited| {
+            late::waited(waited);
+            e.waited = waited;
+        });
         // (Intel's window shows nothing any more when that went wrong.)
         self.refused |= intels && told.is_err();
         Shown::tell(&self.air, [came, sent, Instant::now()]);

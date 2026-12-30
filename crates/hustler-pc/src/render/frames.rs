@@ -29,6 +29,28 @@ pub(super) fn most() -> Option<u32> {
     Some(MOST.load(Relaxed)).filter(|&n| n > 0)
 }
 
+/// Microseconds between two pictures of the screen the game is on (0: nobody knows).
+static PANEL: AtomicU32 = AtomicU32::new(0);
+
+/// How many pictures a second the screen shows. No more than that are made: the others would be thrown away one here, one there, and those that stay
+/// were uneven, while the card and the processor worked for all of them. `LARP_PC_BY_PANEL=0`: as many as the player's limit says.
+pub fn panel(rate: Option<f64>) {
+    static BY_IT: super::live::Live = super::live::Live::new("LARP_PC_BY_PANEL");
+    let step = rate.filter(|r| (20.0..1000.0).contains(r) && BY_IT.get() != Some(0)).map_or(0, |r| (1e6 / r).round() as u32);
+    if PANEL.swap(step, Relaxed) != step {
+        tracing::info!("frames: a picture of the screen's every {step} microseconds");
+    }
+}
+
+/// The shortest frame of the engine's whose pictures the screen can all show: with one generated between two, the time of two.
+pub(super) fn shortest() -> Duration {
+    shows(PANEL.load(Relaxed), super::screen::rate().is_some())
+}
+
+fn shows(step: u32, generated: bool) -> Duration {
+    Duration::from_micros(u64::from(step) * if generated { 2 } else { 1 })
+}
+
 /// Whether pictures are shown in even steps where the game cannot keep its rate ([`super::framepace`]).
 pub fn evenly(on: bool) {
     super::framepace::set(on);
@@ -396,6 +418,11 @@ mod tests {
         SHOWN.one(Duration::from_millis(16));
         assert_eq!(waits.join().unwrap(), Some(shown + 1));
         assert_eq!(next(shown, Duration::ZERO), Some(shown + 1));
+    }
+
+    #[test]
+    fn no_more_pictures_than_the_screen_shows() {
+        assert_eq!([(16_667, true), (16_667, false), (5_556, true), (0, true)].map(|(step, g)| shows(step, g).as_micros()), [33_334, 16_667, 11_112, 0]);
     }
 
     #[test]

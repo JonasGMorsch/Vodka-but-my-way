@@ -158,6 +158,9 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
     if let Item::Tracing(line) = item {
         return tracing_tab::edit(s, line, action, now);
     }
+    if item == Item::CloseGame {
+        return close_game(s, action);
+    }
     if let Item::Control(id) = item {
         if controls::fixed(id).is_some() {
             return false;
@@ -192,7 +195,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
             s.menu.status = None;
             return true;
         }
-        Item::Pad(_) | Item::Tracing(_) => return false,
+        Item::Pad(_) | Item::Tracing(_) | Item::CloseGame => return false,
         Item::Control(id) => {
             let at = s.menu.shown_index(item).unwrap_or_else(|| controls::index(id));
             let switch = matches!(controls::control(id, Some(at), false), Control::Switch(_));
@@ -226,6 +229,38 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
     s.menu.pending = Some(Pending { item, index, due: Some(now + PAUSE) });
     s.menu.status = None;
     true
+}
+
+/// Pressed twice, as a reset is. The game then ends as it does when its window is closed.
+fn close_game(s: &mut State, action: Action) -> bool {
+    if action != Action::Press {
+        return false;
+    }
+    if s.menu.armed {
+        s.menu.report(Ok(()), "The game is closing.");
+        end_game();
+    }
+    s.menu.armed = !s.menu.armed;
+    true
+}
+
+/// The second press in the pause menu.
+pub(super) fn close_now() {
+    overlay::ask("The game is closing", "One moment.", Vec::new());
+    end_game();
+}
+
+/// (Returns at once: threads of their own do it.)
+#[cfg(not(test))]
+fn end_game() {
+    crate::modules::lifecycle::end_for("closed from the menu");
+}
+
+#[cfg(test)]
+pub(super) static ENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(test)]
+fn end_game() {
+    ENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// An action row is bound by pressing the button, as a key is: no steps. The
@@ -492,7 +527,7 @@ fn commit(s: &mut State, item: Item, index: Pick) {
                 tracing_tab::commit(s, line, index);
             }
         }
-        Item::Pad(_) => {}
+        Item::Pad(_) | Item::CloseGame => {}
     }
 }
 

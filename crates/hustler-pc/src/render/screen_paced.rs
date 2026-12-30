@@ -85,6 +85,8 @@ pub(super) struct Frame {
     pub(super) step: Duration,
     /// What Intel's library is told of it. (None: nothing is known, or the library is AMD's.)
     pub(super) inputs: Option<between::Inputs>,
+    /// When its tick began ([`late`]).
+    pub(super) input: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -337,6 +339,7 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
                 }
                 Err(why) => lock(&shared.line).failed = Some(why),
             }
+            late::seen(frame.input);
             drop(frame);
             line = lock(&shared.line);
             continue;
@@ -372,6 +375,7 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
             last = Some(at);
             gaps.one(Instant::now(), i == 0, ready);
         }
+        late::seen(frame.input);
         // (Whoever wants the set again finds it free.)
         drop(frame);
         line = lock(&shared.line);
@@ -627,7 +631,7 @@ mod tests {
                 made += 1;
                 // SAFETY: the queue that made them.
                 unsafe { gpu.queue.Signal(&fence, made) }.unwrap();
-                paced.give(Frame { set, patches: None, both, made, step: MS * 8, inputs: None }).unwrap();
+                paced.give(Frame { set, patches: None, both, made, step: MS * 8, inputs: None, input: None }).unwrap();
                 std::thread::sleep(MS * 16);
             }
             std::thread::sleep(MS * 60);
