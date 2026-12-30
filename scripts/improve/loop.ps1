@@ -339,17 +339,33 @@ function Complete-Flight($s) {
 function Get-Mean($Values) { $v = @($Values | Where-Object { $null -ne $_ }); if ($v.Count) { ($v | Measure-Object -Average).Average } }
 function Get-Spread($Values) { $m = Get-Mean $Values; [math]::Sqrt((@($Values) | ForEach-Object { ($_ - $m) * ($_ - $m) } | Measure-Object -Sum).Sum / (@($Values).Count - 1)) }
 
+# VIrage from 1.0 on: when each lap began and ended is in run.json, and the engine's own frame times are in a file of each lap (generated pictures are not among them)
+function Read-Passes([string]$D) {
+    if (-not (Test-Path -LiteralPath "$D\run.json")) { return }; $hz = [double][Diagnostics.Stopwatch]::Frequency
+    foreach ($p in @((Read-Json "$D\run.json").passes)) {
+        if (-not $p.document -or -not $p.capture_start_qpc_ns -or -not $p.capture_end_qpc_ns -or $p.status -eq 'failed') { continue }
+        $f = [IO.Path]::ChangeExtension((Join-Path $D $p.document), 'csv'); if (-not (Test-Path -LiteralPath $f)) { continue }
+        $v = [double[]]@([IO.File]::ReadAllLines($f) | Select-Object -Skip 1 | Where-Object { $_ } | ForEach-Object { [double]$_.Split(',')[2] })
+        @{ from = [long]([double]$p.capture_start_qpc_ns / 1e9 * $hz); to = [long]([double]$p.capture_end_qpc_ns / 1e9 * $hz); hz = $hz; frames = $v }
+    }
+}
+
 # -> the laps of a run, each a table of numbers
 function Read-Run($c, [string]$Run, [string]$Label) {
-    $D = "$($c.runs)\$Run"; if (-not $Run -or -not (Test-Path -LiteralPath "$D\scenario.jsonl") -or -not (Test-Path -LiteralPath "$D\presents.csv")) { return }
-    $ev = @([IO.File]::ReadAllLines("$D\scenario.jsonl") | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }); $hz = [double]$ev[0].qpc_hz; $b = $null; $bounds = @()
-    foreach ($x in $ev) { if ($x.event -eq 'phase' -and $x.name -eq 'flight') { $b = [long]$x.qpc_ticks } elseif ($x.event -eq 'finish' -and $x.name -eq 'flyover' -and $b) { $bounds += , @($b, [long]$x.qpc_ticks); $b = $null } }
+    $D = "$($c.runs)\$Run"; if (-not $Run) { return }; $own = @(); $P = $null
+    if (-not (Test-Path -LiteralPath "$D\scenario.jsonl") -or -not (Test-Path -LiteralPath "$D\presents.csv")) {
+        $own = @(Read-Passes $D); if (-not $own) { return }; $hz = $own[0].hz; $bounds = @($own | ForEach-Object { , @($_.from, $_.to) })
+    } else {
+        $ev = @([IO.File]::ReadAllLines("$D\scenario.jsonl") | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }); $hz = [double]$ev[0].qpc_hz; $b = $null; $bounds = @()
+        foreach ($x in $ev) { if ($x.event -eq 'phase' -and $x.name -eq 'flight') { $b = [long]$x.qpc_ticks } elseif ($x.event -eq 'finish' -and $x.name -eq 'flyover' -and $b) { $bounds += , @($b, [long]$x.qpc_ticks); $b = $null } }
+        $P = New-Object ImproveLoop.Presents "$D\presents.csv"
+    }
     if (-not $bounds) { return }
-    $P = New-Object ImproveLoop.Presents "$D\presents.csv"; $lines = if (Test-Path -LiteralPath "$D\victory.log") { [IO.File]::ReadAllLines("$D\victory.log") } else { @() }
+    $lines = if (Test-Path -LiteralPath "$D\victory.log") { [IO.File]::ReadAllLines("$D\victory.log") } else { @() }
     $gen = [int](@($lines | Where-Object { $_.Contains(' generated') } | ForEach-Object { if ($_ -match 'frames shown, (\d+) generated') { [int]$Matches[1] } } | Select-Object -Last 1)[0] -gt 100)
     $loads = @(if (Test-Path -LiteralPath "$($c.logs)\load-$Label.csv") { Import-Csv -LiteralPath "$($c.logs)\load-$Label.csv" }); $n = 0
     foreach ($l in $bounds) {
-        $n++; $v = [ImproveLoop.Presents]::Real($P.Between($l[0], $l[1], $hz), $gen); if ($v.Length -lt 50) { continue }
+        $n++; $v = if ($P) { [ImproveLoop.Presents]::Real($P.Between($l[0], $l[1], $hz), $gen) } else { $own[$n - 1].frames }; if ($v.Length -lt 50) { continue }
         $sum = ($v | Measure-Object -Sum).Sum; $r = @{ label = $Label; run = $Run; lap = $n; fps = 1000 * $v.Length / $sum; low1 = [ImproveLoop.Presents]::Low($v, .01); low01 = [ImproveLoop.Presents]::Low($v, .001)
             longest = ($v | Measure-Object -Maximum).Maximum; over50 = @($v | Where-Object { $_ -gt 50 }).Count; under30 = 100 * ($v | Where-Object { $_ -gt 33.4 } | Measure-Object -Sum).Sum / $sum }
         $near = @($loads | Where-Object { [long]$_.qpc -ge $l[0] - 5 * $hz -and [long]$_.qpc -le $l[1] + 5 * $hz } | Group-Object process | Sort-Object Count | Select-Object -Last 1 | ForEach-Object Group)
