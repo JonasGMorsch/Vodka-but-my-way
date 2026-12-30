@@ -241,6 +241,12 @@ fn close_game(s: &mut State, action: Action) -> bool {
     true
 }
 
+/// The second press in the pause menu.
+pub(super) fn close_now() {
+    overlay::ask("The game is closing", "One moment.", Vec::new());
+    end_game();
+}
+
 /// (Returns at once: threads of their own do it.)
 #[cfg(not(test))]
 fn end_game() {

@@ -101,6 +101,18 @@ impl Room {
     }
 }
 
+/// In the middle, as large as the text of the settings.
+pub(super) fn question((width, height): (u32, u32), view: &Notice) -> Option<Fit> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let scale = (width as f32 / 1600.0).min(height as f32 / 900.0);
+    let most = width as f32 * 0.9 / scale;
+    let size = view.size(most);
+    let [w, h] = [size.width, size.height].map(|n| (n * scale).round().max(1.0) as u32);
+    Some(Fit { x: width.checked_sub(w)? / 2, y: height.checked_sub(h)? / 2, scale, most })
+}
+
 pub(super) fn notice((width, height): (u32, u32), room: Room, view: &Notice) -> Option<Fit> {
     let unit = height as f32 / 720.0;
     let pad = (13.0 * unit).round().max(1.0) as u32;

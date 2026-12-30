@@ -58,7 +58,11 @@ pub(crate) fn input_with_pad_ids(
 /// takes no input. False if it is closed.
 pub(crate) fn suspend() -> bool {
     let mut guard = state();
-    let Some(s) = guard.as_mut().filter(|s| s.menu.open) else { return false };
+    let Some(s) = guard.as_mut() else { return false };
+    unasked(s);
+    if !s.menu.open {
+        return false;
+    }
     suspend_at(s, Instant::now());
     true
 }
@@ -108,6 +112,24 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     }
     s.menu.held = held;
 
+    if let Some(until) = s.menu.asking {
+        if pressed & CONFIRM != 0 {
+            s.menu.asking = None;
+            change::close_now();
+            return true;
+        }
+        let back = pressed & BACK != 0;
+        if pressed == 0 && now < until {
+            return true;
+        }
+        unasked(s);
+        if back {
+            // (The title is not to go back as well.)
+            s.menu.swallow = Some(CloseHold { sources: held & BACK_SOURCES, deadline: now + SWALLOW_MAX });
+            return true;
+        }
+    }
+
     // F10 always wins, even during the release wait or a simultaneous click.
     if pressed & TOGGLE != 0 {
         if s.menu.open {
@@ -138,8 +160,14 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     if !s.menu.open && s.menu.swallow.is_none() && pressed & CONFIRM != 0
         && let Some(entry) = crate::pausemenu::confirm()
     {
-        open_from_pause(s, entry);
-        view::refresh(s, now, true);
+        match entry {
+            crate::pausemenu::Entry::Settings => {
+                s.menu.open = true;
+                pointer::set_open(true);
+                view::refresh(s, now, true);
+            }
+            crate::pausemenu::Entry::Quit => ask_to_quit(s, now),
+        }
         return true;
     }
 
@@ -187,15 +215,20 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     true
 }
 
-/// As F10 opens it; for "Quit game" at the last tab, with the first of its two presses done.
-pub(super) fn open_from_pause(s: &mut State, entry: crate::pausemenu::Entry) {
-    s.menu.open = true;
-    pointer::set_open(true);
-    if entry == crate::pausemenu::Entry::Quit {
-        s.menu.leave();
-        s.menu.page = Tab::ALL.len() - 1;
-        s.menu.positions[s.menu.page].item = Some(Item::CloseGame);
-        s.menu.armed = true;
+/// How long "Quit game" waits for its second press.
+const ASKING: Duration = Duration::from_secs(6);
+
+/// "Quit game" in the pause menu: the next press ends the game, unless it is another button or comes too late.
+pub(super) fn ask_to_quit(s: &mut State, now: Instant) {
+    s.menu.asking = Some(now + ASKING);
+    let [yes, no] = if s.menu.pad_look_ps { ["Cross", "Circle"] } else { ["A", "B"] };
+    let hint = |keys: [&str; 2], action: &str| larp_overlay::KeyHint { keys: keys.map(str::to_owned).into(), action: action.into() };
+    overlay::ask("Quit the game?", "What is not saved is lost.", vec![hint([yes, "Enter"], "Quit"), hint([no, "Esc"], "Stay")]);
+}
+
+fn unasked(s: &mut State) {
+    if s.menu.asking.take().is_some() {
+        overlay::hide();
     }
 }
 

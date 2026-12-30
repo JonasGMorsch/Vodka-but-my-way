@@ -216,6 +216,7 @@ impl Job {
         let fit = match &*self.scene {
             Scene::Settings(_) => fit::settings(size, self.output.percent),
             Scene::Perf(view) => fit::corner(size, view.size(), self.output.percent, self.output.position),
+            Scene::Notice(view @ Notice::Question { .. }) => fit::question(size, view),
             Scene::Notice(view) => fit::notice(size, self.room, view),
         };
         let fit = fit?;
@@ -265,6 +266,11 @@ fn draw_panels(requests: Receiver<()>) {
 
 pub fn show_settings(view: SettingsView) {
     Place::Middle.show(Scene::Settings(view));
+}
+
+/// Asks something in the middle of the picture, in place of the settings; [`hide`] takes it away.
+pub fn ask(headline: &str, detail: &str, keys: Vec<larp_overlay::KeyHint>) {
+    Place::Middle.show(Scene::Notice(Notice::Question { headline: headline.into(), detail: detail.into(), keys }));
 }
 
 /// A drag can retain the transform from its press even as F10 resizes.

@@ -35,6 +35,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     save("warning", warning.draw(&theme, scale, 1280.0))?;
     save("warning-narrow", warning.draw(&theme, scale, 400.0))?;
+    let quit = Notice::Question {
+        headline: "Quit the game?".into(),
+        detail: "What is not saved is lost.".into(),
+        keys: vec![hint(&["A", "Enter"], "Quit"), hint(&["B", "Esc"], "Stay")],
+    };
+    save("question", quit.draw(&theme, scale, 1440.0))?;
     save("limiter", Notice::Limiter(limiter()).draw(&theme, scale, 1280.0))?;
     let progress = Notice::Progress {
         headline: "Preparing shaders".into(),

@@ -1300,24 +1300,25 @@ fn losing_focus_disarms_the_keyboard_reset_and_refreshes_its_prompt() {
     assert_eq!(prompt(&s), Control::Button("Reset".into()));
 }
 
-/// "Quit game" in the pause menu: one more press ends the game, going back does not.
+/// "Quit game" in the pause menu: one more press ends the game. Going back, moving on and waiting do not, and the settings stay closed.
 #[test]
 fn the_pause_menus_quit_asks_once_more() {
     use std::sync::atomic::Ordering::Relaxed;
     if !isolated(&[]) { return }
     let mut s = menu_with_options();
-    for back in [true, false] {
+    let began = Instant::now();
+    for (next, late, taken, ended) in [(BACK, 1, true, 0), (UP, 1, false, 0), (0, 7, false, 0), (CONFIRM, 5, true, 1)] {
         s.menu.open = false;
         s.menu.swallow = None;
         // (The press that chose the row is still down.)
         s.menu.held = CONFIRM;
-        input::open_from_pause(&mut s, crate::pausemenu::Entry::Quit);
-        assert!(s.menu.open && s.menu.armed);
-        input::poll(&mut s, CONFIRM, true, &[]);
+        input::ask_to_quit(&mut s, began);
+        let at = |n| began + Duration::from_secs(n);
+        assert!(input::poll_at(&mut s, CONFIRM, true, &[], began));
+        assert!(input::poll_at(&mut s, 0, false, &[], began));
         assert_eq!(change::ENDED.load(Relaxed), 0);
-        input::poll(&mut s, 0, false, &[]);
-        input::poll(&mut s, if back { BACK } else { CONFIRM }, true, &[]);
-        assert_eq!((s.menu.open, change::ENDED.load(Relaxed)), if back { (false, 0) } else { (true, 1) });
+        assert_eq!(input::poll_at(&mut s, next, next != 0, &[], at(late)), taken, "{next:#x}");
+        assert_eq!((s.menu.open, s.menu.asking, change::ENDED.load(Relaxed)), (false, None, ended), "{next:#x}");
     }
 }
 

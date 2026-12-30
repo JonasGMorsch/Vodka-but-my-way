@@ -121,6 +121,8 @@ pub(super) struct Menu {
     /// button prompts show them.
     pad_look_ps: bool,
     armed: bool,
+    /// "Quit game" was chosen in the pause menu: until then one more press ends the game.
+    asking: Option<Instant>,
     held: u32,
     back_ids: [u64; BACK_PADS],
     repeat: Option<(u32, Instant)>,

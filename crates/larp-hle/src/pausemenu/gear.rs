@@ -127,9 +127,12 @@ fn pixels(filled: bool) -> &'static Pixels {
     Box::leak(px)
 }
 
-/// The guest view records' base; a record is 32 bytes tagged `vVIE`.
+/// What the records of views begin with: the renderer that translates writes the one, the one for Radeon cards the other.
+const VIEW_TAGS: [[u8; 4]; 2] = [*b"vVIE", *b"vwPC"];
+
+/// Whether a record of a view is at `p`: 32 bytes each from `view_base` on, with a tag of ours.
 fn view_ok(view_base: usize, p: usize) -> bool {
-    view_base >= 0x10000 && p >= view_base && (p - view_base) % 32 == 0 && read::<4>(p) == Some(*b"vVIE")
+    view_base >= 0x10000 && p >= view_base && (p - view_base) % 32 == 0 && read::<4>(p).is_some_and(|tag| VIEW_TAGS.contains(&tag))
 }
 
 /// The stock dictionary as this build has it: its 46 keys in order, its textures,
@@ -501,6 +504,18 @@ mod tests {
         }
         // Between hole and rim: metal, or only the outline of it.
         assert_eq!((at(line, 32, 19), at(full, 32, 19)), (0, 255));
+    }
+
+    #[test]
+    fn a_view_of_either_renderer_is_one() {
+        let mut all = vec![0u64; 0x3000];
+        let base = all.as_mut_ptr() as usize;
+        let mut is = |tag: &[u8; 4], at: usize| {
+            all[at / 8] = u32::from_le_bytes(*tag).into();
+            super::view_ok(base, base + at)
+        };
+        assert!(is(b"vVIE", 64) && is(b"vwPC", 96));
+        assert!(!is(b"vwPC", 72) && !is(b"none", 128));
     }
 
     #[test]
