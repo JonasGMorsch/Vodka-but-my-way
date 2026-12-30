@@ -108,7 +108,7 @@ Whatever you use: the rules are the same, and the person at the PC has the last 
 - Shadow maps beside the lighting, and the shorter programs: compared by day and by night, but not in rain, at sea or indoors.
 - **Grain** in shadows and reflections while things move: seen by the owner, cause not found.
 - When the card's memory is full (about 15 of 16 GB after some minutes at 4K here) there can still be stops.
-- **Tests that fail:** the release guard `v072_cache_compat` (4 of 5), since our shader changes; the untouched 1.1.4 passes its source checks. It means that shaders compile once anew when you come from the official version, and its list must be renewed before a packaged release. And `rrraw_finish_reports_serial_when_the_list_drops_after_signal_hooks` fails now and then when tests run side by side; alone it passes.
+- **Coming from the official version,** shaders compile once anew: our translator and some shader files differ. The release guard `v072_cache_compat` lists our files beside the official ones since 30 December.
 - Linux and HDR are untested with these changes.
 
 ## Take it: every project may port this

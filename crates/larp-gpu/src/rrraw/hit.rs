@@ -822,6 +822,10 @@ pub(super) mod tests {
 
     #[test]
     fn rrraw_finish_reports_serial_when_the_list_drops_after_signal_hooks() {
+        // The ring is the process's own: a neighbour's stamp was read here now and then.
+        if !crate::rrraw::state::tests::alone("LARP_TEST_RR_RAW_DROPPED_STAMP", &[]) {
+            return;
+        }
         let host = crate::host::host().unwrap();
         let ring = mismatch_ring().unwrap();
         let before = gpu_stamp_mismatches();
