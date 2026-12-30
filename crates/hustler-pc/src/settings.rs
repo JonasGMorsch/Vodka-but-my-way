@@ -10,8 +10,6 @@ pub(crate) const GIVEN_UP: u64 = 512 << 20;
 pub struct Wishes {
     /// The part of the output's width and height that is drawn.
     pub drawn_part: Option<f32>,
-    /// `upscaler = off`: the engine keeps its own. Taken at the start.
-    pub own_upscaler: bool,
     pub sharpening: Option<f32>,
     /// Pictures between the engine's, and whether Intel's library is to make them (else AMD's).
     pub between: bool,
@@ -83,7 +81,7 @@ pub(crate) fn drawn_part() -> Option<f32> {
     TOLD.get().and_then(|t| (t.wishes)().drawn_part)
 }
 
-/// AMD's upscaler, the only one of ours that this renderer has, unless the player wants the engine's (`upscaler = off`, `LARP_UPSCALER=off`).
+/// AMD's upscaler, always: it is the only one of V7's that this renderer has.
 pub(crate) fn amds_upscaler() -> Option<bool> {
-    Some(!TOLD.get().is_some_and(|t| (t.wishes)().own_upscaler))
+    Some(true)
 }
