@@ -88,7 +88,7 @@ One report, 30 December 2026: RX 7900 XTX 24 GB (driver 26.12.1), Ryzen 7 9800X3
 | card's own memory | 12.7 GB | 12.7 GB |
 | processor clock | 5.18 GHz | 5.18 GHz |
 
-Noise of this PC: four equal starts (`loop.ps1 noise`) gave 34.6, 34.6, 34.6 and 34.7 fps: **nothing smaller than 0.1 fps is a result there**. The card's drawing queue was 93 to 94% busy and compute 14%. The Radeon native renderer, the register switches and pictures were not tried in this report.
+Noise of this PC: four equal starts (`loop.ps1 noise`) gave 34.6, 34.6, 34.6 and 34.7 fps: **nothing smaller than 0.1 fps is a result there**. The card's drawing queue was 93 to 94% busy and compute 14%. `LARP_THIN_THREADS=4` was **worse** than the default in a second A/B (3 laps each): fps 35.0 to 34.9, 1% low 30.2 to 28.4, 0.1% low 27.1 to 21.1, longest frame 37 (worst 39) to 50 (worst 61) ms, frames over 50 ms 0.0 to 0.7. The Radeon native renderer, the register switches and pictures were not tried in this report.
 
 ## What is missing here
 
