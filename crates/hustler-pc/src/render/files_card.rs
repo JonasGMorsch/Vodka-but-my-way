@@ -1779,7 +1779,8 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         let mut worker = Worker::default();
-        let k = described(3, 2048, 2048, 1, 12, 98);
+        // (11 MiB each: two in a heap of 32, and 10 free that take none. Those of 2,048 by 2,048 lie six in a heap here and leave nothing.)
+        let k = described(3, 3072, 2816, 1, 12, 98);
         let l = tiles::layout(&k).expect("a layout");
         let all: Vec<_> = (0..20).map(|_| Tex::new(&card, &k, &l, 0)).collect();
         for (n, t) in all.iter().enumerate() {
