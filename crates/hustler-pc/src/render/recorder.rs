@@ -2012,7 +2012,8 @@ impl Recorder {
 
     /// Writes down what is neither a draw nor a dispatch.
     fn note(&mut self, what: impl FnOnce() -> String) {
-        if listing::on() {
+        // (A build or an unpacking can be told of before its list is open: written down without one, it broke that very build.)
+        if listing::on() && self.open.is_some() {
             let list = self.list();
             // SAFETY: the list that is open.
             unsafe { listing::say(self.number, self.calls, format!("- {:x} {}", self.ctx, what()), &list, None, None) };
