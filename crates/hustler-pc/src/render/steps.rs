@@ -130,6 +130,20 @@ pub(crate) extern "system" fn timer() {
 }
 
 
+/// The engine's own, and what stands before it: writes down the camera a frame is drawn with. (`camFrame`: three rows at 0, 10h and 20h, the place at 30h.)
+pub(crate) static COMMITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) extern "system" fn camera(frame: usize) -> usize {
+    // SAFETY: the function whose place this took; it takes the frame's camera and may still change it.
+    let engine: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(COMMITS.load(Acquire)) };
+    if frame != 0 {
+        // SAFETY: the engine's own argument, a structure longer than this, aligned to 16.
+        let at = |bytes: usize| unsafe { ((frame + bytes) as *const f32).read_unaligned() };
+        super::late::note_camera(counter().0, [0x30, 0x34, 0x38, 0, 4, 8, 0x10, 0x14, 0x18, 0x20, 0x24, 0x28].map(at));
+    }
+    engine(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

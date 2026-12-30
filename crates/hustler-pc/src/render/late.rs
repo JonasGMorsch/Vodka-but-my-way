@@ -132,7 +132,7 @@ fn to() -> Option<&'static Mutex<std::fs::File>> {
     TO.get_or_init(|| std::fs::File::create(std::env::var_os(FILE)?).ok().map(Mutex::new)).as_ref()
 }
 
-pub(super) fn noting() -> bool {
+pub(crate) fn noting() -> bool {
     to().is_some()
 }
 
@@ -141,6 +141,15 @@ pub(super) fn note_step(now: i64, ms: f64) {
     use std::io::Write;
     if let Some(to) = to() {
         let _ = writeln!(to.lock().unwrap_or_else(PoisonError::into_inner), "s,{now},{:.0}", ms * 1e3);
+    }
+}
+
+/// The camera of a frame, where it stands and where it looks: `c,<counter>,<x>,<y>,<z>,<nine numbers of its three rows>`.
+pub(super) fn note_camera(now: i64, n: [f32; 12]) {
+    use std::io::Write;
+    if let Some(to) = to() {
+        let words: Vec<String> = n.iter().map(|n| format!("{n:.5}")).collect();
+        let _ = writeln!(to.lock().unwrap_or_else(PoisonError::into_inner), "c,{now},{}", words.join(","));
     }
 }
 

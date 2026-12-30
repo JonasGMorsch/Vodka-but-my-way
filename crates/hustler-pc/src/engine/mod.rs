@@ -11,6 +11,7 @@ pub(crate) mod bones;
 pub(crate) mod jobs;
 #[cfg(test)]
 mod mapped;
+mod camera;
 mod late;
 mod steps;
 mod phase_room;
@@ -91,6 +92,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("its watchdog", watchdog::install(base)),
             ("the beginning of its tick", late::install(base, hooks)),
             ("the time of its frame", steps::install(base, hooks)),
+            ("the camera of its frame", camera::install(base, hooks)),
             ("a list of work that goes on after its end", uploads::install(base)),
         ] {
             if let Err(why) = done {
