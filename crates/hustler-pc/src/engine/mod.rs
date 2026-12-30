@@ -12,6 +12,7 @@ pub(crate) mod jobs;
 #[cfg(test)]
 mod mapped;
 mod late;
+mod steps;
 mod phase_room;
 mod queue_put;
 mod ranges;
@@ -89,6 +90,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("the room for recording jobs", phase_room::install(base)),
             ("its watchdog", watchdog::install(base)),
             ("the beginning of its tick", late::install(base, hooks)),
+            ("the time of its frame", steps::install(base, hooks)),
             ("a list of work that goes on after its end", uploads::install(base)),
         ] {
             if let Err(why) = done {

@@ -119,7 +119,7 @@ fn left() -> Option<f32> {
 /// Whether frames are followed at all.
 fn on() -> bool {
     static SAID: OnceLock<bool> = OnceLock::new();
-    left().is_some() || *SAID.get_or_init(|| std::env::var("LARP_DELAY_STATS").is_ok_and(|v| v.trim() == "1") || std::env::var_os(FILE).is_some())
+    left().is_some() || super::steps::on() || *SAID.get_or_init(|| std::env::var("LARP_DELAY_STATS").is_ok_and(|v| v.trim() == "1") || std::env::var_os(FILE).is_some())
 }
 
 /// `LARP_PC_TICKS_FILE=<file>`: a line for each frame, when its tick began and when its picture went to the window, in the counts of
@@ -127,10 +127,26 @@ fn on() -> bool {
 /// seen moves by the time between pictures: where the two are unlike, movement is uneven though the pictures come evenly.
 const FILE: &str = "LARP_PC_TICKS_FILE";
 
+fn to() -> Option<&'static Mutex<std::fs::File>> {
+    static TO: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    TO.get_or_init(|| std::fs::File::create(std::env::var_os(FILE)?).ok().map(Mutex::new)).as_ref()
+}
+
+pub(super) fn noting() -> bool {
+    to().is_some()
+}
+
+/// The step the game is given at `now`, in microseconds: a line of its own, `s,<counter>,<step>`.
+pub(super) fn note_step(now: i64, ms: f64) {
+    use std::io::Write;
+    if let Some(to) = to() {
+        let _ = writeln!(to.lock().unwrap_or_else(PoisonError::into_inner), "s,{now},{:.0}", ms * 1e3);
+    }
+}
+
 fn noted(ago: Duration) {
     use std::io::Write;
-    static TO: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
-    let Some(to) = TO.get_or_init(|| std::fs::File::create(std::env::var_os(FILE)?).ok().map(Mutex::new)) else { return };
+    let Some(to) = to() else { return };
     let (mut now, mut a_second) = (0i64, 0i64);
     // SAFETY: both write one number.
     if unsafe { QueryPerformanceCounter(&mut now) != 0 && QueryPerformanceFrequency(&mut a_second) != 0 } {
@@ -203,6 +219,7 @@ pub(super) fn shows() -> Option<Instant> {
 
 /// The picture of the frame whose tick began `of` is made, and goes to the window.
 pub(super) fn seen(of: Option<Instant>) {
+    super::steps::picture();
     let Some(of) = of else { return };
     noted(of.elapsed());
     if let Some(line) = way().aged(of.elapsed().as_secs_f32() * 1e3) {

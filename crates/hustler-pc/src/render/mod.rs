@@ -64,6 +64,7 @@ pub(crate) mod hooks;
 pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod late;
+pub(crate) mod steps;
 mod layouts;
 pub mod live;
 pub(crate) mod libraries;
