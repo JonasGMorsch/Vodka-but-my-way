@@ -17,24 +17,25 @@ It holds all the code, the tools, the test results, the dead ends and the instru
 
 ## What it brought
 
-![Real fps, 1% low and 0.1% low of the official 1.1.3 and both renderers here](docs/my-way/charts/whole.svg)
+![Real fps, 1% low and 0.1% low of the official 1.1.4 and both renderers here](docs/my-way/charts/whole.svg)
 
-*(Chart and table are from 28 December. The builds of the 29th are faster and need less RAM; both are renewed after the next full round of runs.)*
+The same drive through the city on the same PC, real frames only (generated ones left out), processor held at 2.3 GHz on purpose, 1920x1088 to 3840x2160, FSR 4.1 on all sides, 30 December:
 
-The same drive through the city on the same PC, real frames only (generated ones left out), processor held at 2.3 GHz on purpose, 1920x1088 to 3840x2160, 28 December:
-
-| | official 1.1.3 | here, usual renderer | here, Radeon native renderer |
+| | official 1.1.4 | here, usual renderer | here, Radeon native renderer |
 |---|---|---|---|
-| real fps | 22.5 | **32.6** | **34.4** |
-| 1% low | 13.3 | 26.5 | **28.9** |
-| 0.1% low | 10.9 | 21.2 | **26.1** |
-| frames over 50 ms in three laps | 326 | 1 | **0** |
-| processor time a frame | 591 ms | 468 ms | **365 ms** |
-| RAM the start takes from the PC | 17.2 GB | 20.7 GB | 19.6 GB; **14.3 GB** on 29 December |
+| real fps | 22.8 | **30.4** | **35.4** |
+| 1% low | 13.7 | 24.9 | **30.2** |
+| 0.1% low | 10.9 | 20.0 | **27.9** |
+| frames over 50 ms in a lap of 45 s | 90 | 0 to 1 | **0** |
+| longest frame | 157 ms | 55 ms | **36 ms** |
+| processor time a frame | 561 ms | 461 ms | **342 ms** |
+| RAM the start takes from the PC | 15.4 GB | 20.7 GB | **14.2 GB** |
 
-**RAM is counted for the whole PC,** before and after the start, because Task Manager's list of programs leaves large pages out. The Radeon native renderer now takes about 3 GB less than the official release; the usual renderer still takes more, which is a weak spot of ours. **16 GB PCs: close, not there yet.** 14.3 GB and Windows itself do not fit into 16 without the page file, and nobody has tried it. [If you have such a PC, please do](docs/my-way/CONTRIBUTE-BACK.md).
+(Four laps of the official release, two of each renderer here.)
 
-After that came FSR 4.1 (a better picture that costs more), and then, each measured against the build before it with six laps:
+**RAM is counted for the whole PC,** before and after the start, because Task Manager's list of programs leaves large pages out. The Radeon native renderer now takes about 1 GB less than the official release; the usual renderer still takes more, which is a weak spot of ours. **16 GB PCs: close, not there yet.** 14.2 GB and Windows itself do not fit into 16 without the page file, and nobody has tried it. [If you have such a PC, please do](docs/my-way/CONTRIBUTE-BACK.md).
+
+Some of the steps on the way, each measured against the build before it with six laps:
 
 | 29 December | real fps | 1% low | card |
 |---|---|---|---|
@@ -42,9 +43,23 @@ After that came FSR 4.1 (a better picture that costs more), and then, each measu
 | FSR runs beside the next frame | 33.6 -> 34.3 | 28.1 -> 29.0 | 182 -> 187 W |
 | shadow maps drawn beside the lighting | 34.2 -> 34.6 | 29.1 -> 30.0 | 186 -> 188 W |
 
+30 December, on 1.1.4: a long drive of seven laps gave **37.3 real fps, 1% low 24.4, no error**, the card at 195 W on average (its limit raised by the owner to 230 W). A longer and lighter route than the one of the tables: do not compare the two.
+
 **All comparisons, with the processor side and the AMD side apart: [RESULTS.md](docs/my-way/RESULTS.md).**
 
 (The last two with quick builds. Lines do not add up exactly: laps of different sessions differ a little.) **One PC, one route.** Your numbers will be others; please [send them](docs/my-way/CONTRIBUTE-BACK.md).
+
+## New on 30 December
+
+- **Based on Vodka Continued 1.1.4** now, brought in by [thiagohille](https://github.com/JonasGMorsch/Vodka-but-my-way/pull/1). With the Radeon native renderer it did not start at first; that is mended.
+- **Fewer freezes when the card's memory is full** (Radeon native renderer): textures from files give way first. With 3 GB of the card taken by another program, the stops fell to about a third. Without that nothing changes.
+- **Pause menu:** *PC settings* with a gear, and *Quit game* (asks once). Works with a controller.
+- **Film scenes:** the strip of old picture under the top black bar is gone.
+- **No more pictures than your screen can show** when frame generation is on.
+- **"Full-detail reflections" of 1.1.4 did nothing in our build of it,** it failed with one line in the log. Mended; costs about 0.5 fps, off by default.
+- **Low global illumination** no longer throws away the light of the frames before, which made it flicker: 14 and 29% calmer in two places. (After PengVIn. In the usual renderer; for the native one it needs a program made anew.)
+- **Nine shorter light and ray programs** after PengVIn, optional: 0.35 ms less by program, no fps we could measure. [How and what](docs/my-way/SHADERS.md#shorter-programs-after-pengvin-30-december).
+- **The test runs looked worse than the game:** VIrage 0.7.3 moves its camera unevenly. The loop reads VIrage 1.0.0 as well, where it is smooth. [Which one](docs/improvement-loop/README.md#begin).
 
 ## Begin here
 
@@ -88,9 +103,11 @@ Whatever you use: the rules are the same, and the person at the PC has the last 
 
 ## Known faults and what is not done
 
-- It is based on Vodka Continued **1.1.4** (merged 29 December; the new renderer, Multiplayer page and other 1.1.4 changes are in, while the speed work here remains as measured).
+- It is based on Vodka Continued **1.1.4**. The usual renderer was flown with it by day on one route only; HDR, Linux, multiplayer and the launcher not at all.
 - The Radeon native renderer lost the graphics card six times on 27 December. One cause is found and closed; whether it was the only one is not proven. It is off by default.
-- The newest change (shadow maps beside the lighting) is a few hours old. By day and by night the order was checked command by command, but rain and indoors were not.
+- Shadow maps beside the lighting, and the shorter programs: compared by day and by night, but not in rain, at sea or indoors.
+- **Grain** in shadows and reflections while things move: seen by the owner, cause not found.
+- When the card's memory is full (about 15 of 16 GB after some minutes at 4K here) there can still be stops.
 - Linux and HDR are untested with these changes.
 
 ## Take it: every project may port this
@@ -103,7 +120,7 @@ For code the licence counts, GPL-3.0-or-later: keep the notices, and pass the so
 
 ## Whose work this is
 
-Most of the program is **not ours**. It is VODKA by skuzadev and contributors, larp which it comes from, Vodka Continued by ClemEsBot1 and contributors, and for the Radeon native renderer Hustler by CoinTosser and contributors in its AMD version by Macko. Open pull requests of others are in here as well. All names are in [MAP.md](docs/improvement-loop/MAP.md#not-ours) and in [the README of Vodka Continued](docs/VODKA-CONTINUED.md#credits). If yours is missing or wrong, open an issue and it is corrected.
+Most of the program is **not ours**. It is VODKA by skuzadev and contributors, larp which it comes from, Vodka Continued by ClemEsBot1 and contributors, and for the Radeon native renderer Hustler by CoinTosser and contributors in its AMD version by Macko. Some shaders have the shape of those of PengVIn by Panzanella and contributors. Open pull requests of others are in here as well. All names are in [MAP.md](docs/improvement-loop/MAP.md#not-ours) and in [the README of Vodka Continued](docs/VODKA-CONTINUED.md#credits). If yours is missing or wrong, open an issue and it is corrected.
 
 This is a **modified version**, changed by jonasgmorsch and AI agents between November and December 2026, and it is not supported by those projects: send problems of this fork here, not to them. The licence is **GPL-3.0-or-later**, as for the original: [LICENSE](LICENSE). Whoever passes it on, changed or not, passes on the source under the same licence.
 
