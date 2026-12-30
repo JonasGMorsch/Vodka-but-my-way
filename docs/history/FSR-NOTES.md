@@ -1,0 +1,12 @@
+- 12/29 before 10:00: rounding in whole numbers: 4.13 -> 3.93 ms, picture the same bits (fsr/q1)
+- 12/29 before 10:00: the last pass (6353783b, 1.00 ms) is held up by its 12 textureStores: with every other kind of work taken away it still takes 0.97; half the logarithms gains nothing.
+- 12/29 before 10:00: the 12 writes of the last pass alone: 0.96 ms as AMD has them (one instruction of a wave writes every other pixel both ways), 0.73 with 2x2 blocks, 0.56 with whole 8x8 blocks.
+- 12/29 before 10:00: **FSR's textures carry ALLOW_RENDER_TARGET and are never drawn into: without it the last pass goes from 1.04 to 0.74 ms, all from 4.19 to 3.86, the same bits.** (Compression of drawn pictures does not like partial writes.) TO LOOK AT NEXT: the engine's own textures that are both drawn into and written by compute programs.
+- 12/29 10:05: q1 + p2 + plain textures: least 4.079 -> 3.562 ms, the same bits (fsr/all)
+- 12/29: wave64 for the network passes: -3 to -5% more, 9d8df396 -22%; the last pass stays wave32
+- 12/29 10:15 First pass: its 36 depth reads are 4 different texels a pixel; one gather in their place gives the same bits but is SLOWER (1.02 against 0.96): not held up by reads. Dropped (scripts/fsr_gather.py kept).
+- Last pass: texels shared between its four pixels (108 -> 27..48 logarithms) gains nothing while its writes hold it up. Dropped (scripts/fsr_share.py kept). Open: whole blocks written (through group memory), then sharing: perhaps 0.1 ms.
+- 12/29 10:22: **the set (fsr/best): 4.09 -> 3.54 ms, the same bits; 3.66 with the output still a drawing target.** 9844b6e4 stays wave32.
+- 12/29 10:22: all 30 programs and the weight table (at 23299168, 130976 bytes) lie in amd_fidelityfx_upscaler_dx12.dll as they are: the faster forms can be made on any PC from its own DLL, nothing of AMD's has to be handed out.
+- Census in the game (LARP_PC_BOTH_CENSUS=1): engine textures marked for drawing AND writing that only ever do one: 1920x1080 f42 6 of 9 only written, f26 3 of 5, 960x540 f26 5 of 7; only drawn: f24 1920x1080 2, 4K f10/f24/f28. FSR's output (4K f67) is both.
+- 12/29 10:40 Whole blocks in the last pass, upper limit (right work, wrong places): 0.747 -> 0.744 ms. Closed: the plain textures have cured that already.
