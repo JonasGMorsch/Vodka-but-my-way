@@ -5,7 +5,7 @@ cd play
 .\manual.ps1 -Show            # asks for your folders, once; starts nothing
 .\build.ps1 -Name first       # builds the program as ours is built, with clang; offers to fetch what is missing
 .\manual.ps1 -Usual           # the first start, with the usual renderer: go until you stand in the world, then close
-.\make-native.ps1             # Radeon RX 6000 and newer: the shader files of our renderer, from your own game
+.\make-native.ps1             # the shader files of our renderer, from your own game (RX 6000, RTX 30, Arc A and newer)
 .\manual.ps1 -Picture ours    # play, with our picture settings
 ```
 
@@ -35,7 +35,7 @@ It refuses without numbers and a long drive. `-Force` does it all the same, and 
 
 ## The two renderers
 
-**On an RX 6000 and newer, play the Radeon native renderer:** 35.4 against 30.4 real fps on our RX 6800, and 6 GB less RAM. It needs a pack made once from your own game: **`.\make-native.ps1`** does it all and tells you what it is missing ([what it does](../docs/improvement-loop/RADEON-NATIVE.md)). Without one the script stops on such a card and says so. `-Usual` starts the **usual renderer**, which translates the console's commands: for the drive the pack is made from, and for comparing. On all other cards it is the one you get.
+**Play the native renderer, on every card that can run it** ([which](../docs/improvement-loop/RADEON-NATIVE.md#which-card)): 35.4 against 30.4 real fps on our RX 6800, and 6 GB less RAM. It needs a pack made once from your own game: **`.\make-native.ps1`** does it all and tells you what it is missing ([what it does](../docs/improvement-loop/RADEON-NATIVE.md)). Without one the script stops on such a card and says so. `-Usual` starts the **usual renderer**, which translates the console's commands: for the drive the pack is made from, and for comparing. On all other cards it is the one you get.
 
 `switches.json` is what we play with on an RX 6800, 64 GB and 36 threads. On another PC let the loop find yours. With 16 GB of RAM begin with `-Set LARP_LARGE_HEAP_MB=0,LARP_INFLATE_CACHE_MB=512` (a guess, not measured).
 

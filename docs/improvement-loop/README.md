@@ -9,7 +9,7 @@ One script starts the game, flies the same route again and again, tries one chan
 | **everybody, first** | [OUR-SETUP.md](../my-way/OUR-SETUP.md): the conditions all our numbers come from. `setup` sets them |
 | a player who wants the best settings for this PC | this page, then [FLAGS.md](FLAGS.md) |
 | an agent, or somebody who gives this to one | [AGENT-GUIDE.md](AGENT-GUIDE.md) |
-| on an RX 6000 or newer | [RADEON-NATIVE.md](RADEON-NATIVE.md): make the pack, then `setup -Pack <folder>`. Without it `setup` stops, unless you say `-Usual` |
+| **on a Radeon RX 6000, GeForce RTX 30, Intel Arc A or newer** | [RADEON-NATIVE.md](RADEON-NATIVE.md): make the native renderer's pack, then `setup -Pack <folder>`. Without it `setup` stops, unless you say `-Usual` |
 | **looking for what holds a frame** | [WAIT-CHAIN.md](WAIT-CHAIN.md): the way most of our gains were found, step by step |
 | looking for one switch, or about to test one | [SWITCHES.md](SWITCHES.md): some 150 we tried, their defaults, and what came of it |
 | curious what helped, what did not and how we know | [FINDINGS.md](FINDINGS.md) |

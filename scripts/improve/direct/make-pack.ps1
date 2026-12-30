@@ -7,7 +7,7 @@
 #   -FastMaths, -KillsGoOn   how our maker translates (LARP_AMD_FAST_FP, LARP_KILLS_GO_ON). Tuned on RX 6000 and on there; other cards keep the usual renderer's choices
 #   -NotJoined               without the forms for joined draws
 # Each step is left out if its result is there. SPDX-License-Identifier: GPL-3.0-or-later
-param([Parameter(Mandatory)][string]$Lists, [Parameter(Mandatory)][ValidateSet('rdna2', 'rdna3', 'rdna4')][string]$Card, [Parameter(Mandatory)][string]$BaseMaker, [string]$BaseChoice = '', [Parameter(Mandatory)][string]$Maker,
+param([Parameter(Mandatory)][string]$Lists, [Parameter(Mandatory)][ValidateSet('rdna2', 'rdna3', 'rdna4', 'nvidia', 'intel')][string]$Card, [Parameter(Mandatory)][string]$BaseMaker, [string]$BaseChoice = '', [Parameter(Mandatory)][string]$Maker,
     [Parameter(Mandatory)][string]$Shaders, [Parameter(Mandatory)][string]$Dxc, [Parameter(Mandatory)][string]$Out, [int]$Threads = [math]::Max(1, [Environment]::ProcessorCount - 2), [string]$FastMaths = '', [string]$KillsGoOn = '', [switch]$NotJoined)
 $ErrorActionPreference = 'Stop'; $here = $PSScriptRoot; $utf8 = New-Object Text.UTF8Encoding $false
 if (-not $BaseChoice) { $BaseChoice = Join-Path $here '..\..\..\tools\pack-base\amd-choice.txt' }
@@ -27,6 +27,9 @@ $pengvin = [ordered]@{
 }
 if (-not $FastMaths -and $Card -eq 'rdna2') { $FastMaths = '1' }; if (-not $KillsGoOn -and $Card -eq 'rdna2') { $KillsGoOn = 'all' }
 
+# What the pack makers call the card. Intel's: they know no Arc; NVIDIA's form asks for groups of 32 lanes at the most, which is what an Arc has too
+$kind = $(if ($Card -eq 'intel') { 'nvidia' } else { $Card })
+
 function Step([int]$N, [string]$What, [string[]]$Results, [scriptblock]$Do) {
     if (-not ($Results | Where-Object { -not (Test-Path -LiteralPath $_) })) { "[$N of 6] ${What}: there already"; return }
     Write-Host "[$N of 6] $What ..."; $w = [Diagnostics.Stopwatch]::StartNew(); & $Do | ForEach-Object { "         $_" } | Tee-Object -Variable said | Out-Host; [IO.File]::AppendAllText((Join-Path $Out 'steps.log'), "[$N] $What`r`n$($said -join "`r`n")`r`n")
@@ -40,8 +43,8 @@ function Invoke-Maker([string]$Exe, [string]$Log, [Collections.IDictionary]$Swit
 }
 $pack = Join-Path $Out 'render.pack'; $base = Join-Path $Out 'base.pack'; $how = [ordered]@{ MAKE_PACK_NOT_WRITTEN = $plain }; if ($FastMaths) { $how.LARP_AMD_FAST_FP = $FastMaths }; if ($KillsGoOn) { $how.LARP_KILLS_GO_ON = $KillsGoOn }; $strip = 'depth_of_field,vignette'
 if (-not (Test-Path -LiteralPath $pack)) {
-    Step 1 'all programs, by the pack maker of Hustler AMD' $base { Invoke-Maker $BaseMaker (Join-Path $Out 'step-1.log') $how ('--card', $Card, '--threads', $Threads, '--choice', $BaseChoice, $Lists, $base) }
-    Step 2 'all that ours translates, over them' $pack { Invoke-Maker $Maker (Join-Path $Out 'step-2.log') $how ('--card', $Card, '--threads', $Threads, '--over', $base, '--choice', (Join-Path $here 'choice.txt'), '--written', $Shaders, '--without', $strip, $list, $pack) }
+    Step 1 'all programs, by the pack maker of Hustler AMD' $base { Invoke-Maker $BaseMaker (Join-Path $Out 'step-1.log') $how ('--card', $kind, '--threads', $Threads, '--choice', $BaseChoice, $Lists, $base) }
+    Step 2 'all that ours translates, over them' $pack { Invoke-Maker $Maker (Join-Path $Out 'step-2.log') $how ('--card', $kind, '--threads', $Threads, '--over', $base, '--choice', (Join-Path $here 'choice.txt'), '--written', $Shaders, '--without', $strip, $list, $pack) }
     foreach ($n in 'base.pack', 'base.pipelines') { Remove-Item -LiteralPath (Join-Path $Out $n) -ErrorAction SilentlyContinue }
 }
 $p = New-Object VodkaPack.Pack $pack
@@ -78,6 +81,7 @@ try {
             [IO.File]::WriteAllText($mark, "$state`: $($did -join ' ')`r`n", $utf8); "$($did.Count) made"
         }
     }
+    if ($kind -eq 'nvidia') { $w = @([VodkaPack.Steps]::TooWide($p, $wide)); if ($w) { throw "these programs ask for 64 lanes, which this card does not have: $($w -join ' ')" }; '         no program asks for more than 32 lanes' }
     if (-not $NotJoined) {
         $runs, $pixels, $reads = 'render.runs', 'render.pixels', 'render.reads' | ForEach-Object { Join-Path $Out $_ }
         Step 6 'the forms for joined draws, and what their pixel programs read' ($runs, $pixels, $reads) { [VodkaPack.Steps]::JoinDraws($p, $runs, $pixels, $Threads); [VodkaPack.Steps]::TableReads($p, $reads, $Threads) }

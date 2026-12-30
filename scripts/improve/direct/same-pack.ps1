@@ -3,11 +3,11 @@
 #   .\same-pack.ps1 <folder> -Card rdna2 -Write   make the fingerprints (for us)
 # The programs are counted in 256 parts, so that one more or less spoils one part and not all. A pack from another drive may have a few programs more or less; that is no fault.
 # SPDX-License-Identifier: GPL-3.0-or-later
-param([Parameter(Mandatory, Position = 0)][string]$Folder, [Parameter(Mandatory)][ValidateSet('rdna2', 'rdna3', 'rdna4')][string]$Card, [switch]$Write)
+param([Parameter(Mandatory, Position = 0)][string]$Folder, [Parameter(Mandatory)][ValidateSet('rdna2', 'rdna3', 'rdna4', 'nvidia', 'intel')][string]$Card, [switch]$Write)
 $ErrorActionPreference = 'Stop'; if (-not ('VodkaPack.Steps' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'pack.cs') -ReferencedAssemblies System.Core }
 $p = New-Object VodkaPack.Pack (Join-Path $Folder 'render.pack'); try { $n = $p.Rows.Count; $parts = [VodkaPack.Steps]::Parts($p) } finally { $p.Close() }
 $swap = [ordered]@{}; Get-ChildItem -LiteralPath (Join-Path $Folder 'wide-tiles') -File | Sort-Object Name | ForEach-Object { $swap[$_.Name] = [VodkaPack.Steps]::Sha([IO.File]::ReadAllBytes($_.FullName)).Substring(0, 16) }
-$file = Join-Path $PSScriptRoot "expected\$Card.json"
+$file = Join-Path $PSScriptRoot "expected\$(if ($Card -eq 'intel') { 'nvidia' } else { $Card }).json"      # (an Arc gets the same files)
 if ($Write) { [void][IO.Directory]::CreateDirectory((Split-Path $file)); [IO.File]::WriteAllText($file, (([ordered]@{ programs = $n; parts = $parts; swap = $swap } | ConvertTo-Json) -replace "`r", '') + "`n"); "written: $n programs, $($swap.Count) files beside"; return }
 if (-not (Test-Path -LiteralPath $file)) { "no fingerprints for $Card yet"; return }
 $o = [IO.File]::ReadAllText($file) | ConvertFrom-Json; $same = 0; for ($i = 0; $i -lt 256; $i++) { if ($parts[$i] -eq $o.parts[$i]) { $same++ } }

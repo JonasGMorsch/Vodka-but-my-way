@@ -6,9 +6,10 @@
 # PEOPLE TEST, AGENTS WRITE. The numbers come from the loop's table. The answers under `person` are given by the person who sat in front of that PC and looked; an agent asks
 # for them and copies the answer, and leaves them empty if it has none. An empty one is not accepted, and that is meant so.
 # SPDX-License-Identifier: GPL-3.0-or-later
-param([Parameter(Position = 0)][ValidateSet('check', 'state', 'form', 'accept')][string]$What = 'check', [Parameter(Position = 1)][ValidateSet('', 'rdna2', 'rdna3', 'rdna4')][string]$Card = '', [Parameter(Position = 2)][string]$Form = '')
+param([Parameter(Position = 0)][ValidateSet('check', 'state', 'form', 'accept')][string]$What = 'check', [Parameter(Position = 1)][ValidateSet('', 'rdna2', 'rdna3', 'rdna4', 'nvidia', 'intel')][string]$Card = '', [Parameter(Position = 2)][string]$Form = '')
 $ErrorActionPreference = 'Stop'; $file = Join-Path $PSScriptRoot 'cards.json'; $all = [IO.File]::ReadAllText($file) | ConvertFrom-Json; $utf8 = New-Object Text.UTF8Encoding $false
 $family = @{ rdna2 = 'RX 6[3-9]\d\d'; rdna3 = 'RX 7[3-9]\d\d'; rdna4 = 'RX 90\d\d' }; if ($What -ne 'check' -and -not $Card) { throw 'which card: rdna2, rdna3 or rdna4' }
+if ($Card -and -not $all.$Card) { if ($What -eq 'state') { 'off'; return }; throw "there are no trial programs for $Card yet. How the native renderer itself does there is what we want to know: docs\my-way\CONTRIBUTE-BACK.md" }
 $empty = '{
   "card": "", "driver": "", "date": "YYYY-MM-DD", "renderer": "Radeon native renderer", "conditions": "as ours", "clock": "free or fixed",
   "laps": { "without": 0, "with": 0 }, "noise_fps": null,

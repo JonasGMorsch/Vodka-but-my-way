@@ -13,7 +13,7 @@ You are asked to make the game run better on this PC. This is the way that worke
 
 ## Look first, 5 minutes
 
-1. `.\scripts\improve\loop.ps1 check`. If it is not set up: `setup`, with the folders from the person. **Read its lines `renderer` and `conditions`.** On a Radeon RX 6000 or newer it has to say *Radeon native renderer* and *as ours* ([OUR-SETUP.md](../my-way/OUR-SETUP.md)); if not, make the pack before you measure anything.
+1. `.\scripts\improve\loop.ps1 check`. If it is not set up: `setup`, with the folders from the person. **Read its lines `renderer` and `conditions`.** On a card that can run it ([which](RADEON-NATIVE.md#which-card)) it has to say *Radeon native renderer* and *as ours* ([OUR-SETUP.md](../my-way/OUR-SETUP.md)); if not, make the pack before you measure anything.
 2. What is the PC? Cores, RAM, card, driver. [FLAGS.md](FLAGS.md) says where such a PC usually has its limit, and what nobody has measured yet.
 3. What is known? [FINDINGS.md](FINDINGS.md) has what was tried and **what did not help**, [SWITCHES.md](SWITCHES.md) every switch we tested with its default and verdict. Then the open pull requests and issues: somebody may have done it last night.
 

@@ -4,18 +4,18 @@
 #   .\make-native.ps1 -Install      fetches the tools that are missing with Windows' own installer, then goes on
 #   .\make-native.ps1 -Missing     adds the programs the game asked for in play and the files did not have (run it now and then)
 #   .\make-native.ps1 -Again       makes the files anew, for instance after the source changed
-#   -Card rdna2|rdna3|rdna4        for another card than the one in this PC;  -Lists <folder>  the lists of another cache;  -Out <folder>
+#   -Card rdna2|rdna3|rdna4|nvidia|intel   for another card than the one in this PC;  -Lists <folder>  the lists of another cache;  -Out <folder>
 # It needs: Rust, the Visual C++ build tools, the Windows SDK 10.0.26100 or newer (dxc), 6 GB free, and one drive with the usual renderer before. It says which is missing.
 # The files hold the game's programs: they are yours alone. Never share or commit them. What each step does: docs\improvement-loop\RADEON-NATIVE.md
 # SPDX-License-Identifier: GPL-3.0-or-later
-param([ValidateSet('', 'rdna2', 'rdna3', 'rdna4')][string]$Card = '', [string]$Lists = '', [string]$Out = '', [string]$Shaders = '', [int]$Threads = 0, [switch]$Again, [switch]$Missing, [switch]$Install, [switch]$Show)
+param([ValidateSet('', 'rdna2', 'rdna3', 'rdna4', 'nvidia', 'intel')][string]$Card = '', [string]$Lists = '', [string]$Out = '', [string]$Shaders = '', [int]$Threads = 0, [switch]$Again, [switch]$Missing, [switch]$Install, [switch]$Show)
 $ErrorActionPreference = 'Stop'; . (Join-Path $PSScriptRoot 'ours.ps1'); . (Join-Path $PSScriptRoot 'tools.ps1')
 $checkout = Split-Path $PSScriptRoot; $direct = Join-Path $checkout 'scripts\improve\direct'; $own = Join-Path $PSScriptRoot 'config.local.json'
 $c = $(if (Test-Path -LiteralPath $own) { [IO.File]::ReadAllText($own) | ConvertFrom-Json }); $loop = Join-Path $checkout 'scripts\improve\config.local.json'; $l = $(if (Test-Path -LiteralPath $loop) { [IO.File]::ReadAllText($loop) | ConvertFrom-Json })
 $need = @(); function Need([string]$What) { $script:need += $What }
 
 # --- what is here
-if (-not $Card) { $Card = Get-NativeCard; if (-not $Card) { Need 'an RX 6000, 7000 or 9000 card (or -Card for another PC)' } }
+if (-not $Card) { $Card = Get-NativeCard; if (-not $Card) { Need 'a Radeon RX 6000 or newer, a GeForce RTX 30 or newer or an Arc A or B card (or name it: -Card)' } }
 $tools = @(Get-MissingTools 'rust', 'msvc', 'sdk' -Install:$Install); $env:PATH = "$(Find-Tool 'rust');$env:PATH"; $dxc = Find-Tool 'sdk'
 $caches = @(@($c.cache, $l.cache, "$env:LOCALAPPDATA\larp\cache") | Where-Object { $_ })
 if (-not $Lists) { $Lists = $caches | ForEach-Object { Join-Path $_ 'pipelines' } | Where-Object { (Test-Path -LiteralPath "$_\created-pipelines.bin") -and (Test-Path -LiteralPath "$_\created-shaders.bin") -and (Get-Item -LiteralPath "$_\created-shaders.bin").Length -gt 150MB } | Select-Object -First 1 }
@@ -44,7 +44,7 @@ if ($Missing) {
     $pc = @($caches | ForEach-Object { "$_\direct\pipelines\pc" }) | Where-Object { Test-Path -LiteralPath "$_\programs-wanted.bin" } | Select-Object -First 1; if (-not $pc) { 'Nothing was missing in play.'; return }
     $in = Join-Path $Out 'missing'; [void][IO.Directory]::CreateDirectory("$in\in"); Copy-Item "$pc\created.bin" "$in\in\created-pipelines.bin" -Force; Copy-Item "$pc\programs-wanted.bin" "$in\in\created-shaders.bin" -Force
     if ($Card -eq 'rdna2') { $env:LARP_AMD_FAST_FP = '1'; $env:LARP_KILLS_GO_ON = 'all' }
-    & $ours --card $Card --without 'depth_of_field,vignette' "$in\in" "$in\small.pack" | Select-Object -Last 4; Remove-Item env:LARP_AMD_FAST_FP, env:LARP_KILLS_GO_ON -ErrorAction SilentlyContinue
+    & $ours --card $(if ($Card -eq 'intel') { 'nvidia' } else { $Card }) --without 'depth_of_field,vignette' "$in\in" "$in\small.pack" | Select-Object -Last 4; Remove-Item env:LARP_AMD_FAST_FP, env:LARP_KILLS_GO_ON -ErrorAction SilentlyContinue
     if (-not (Test-Path -LiteralPath "$in\small.pack")) { throw 'none of them could be made: send the hashes above in an issue' }
     Add-Type -Path "$direct\pack.cs" -ReferencedAssemblies System.Core; $new = Join-Path $Out 'render.new.pack'; $a = New-Object VodkaPack.Pack "$Out\render.pack"; $b = New-Object VodkaPack.Pack "$in\small.pack"
     try { $said = [VodkaPack.Steps]::Add($a, $b, $new) } finally { $a.Close(); $b.Close() }; if (-not $said) { 'The files have all of them already.'; return }; $said

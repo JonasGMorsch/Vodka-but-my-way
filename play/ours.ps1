@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 $OurFolder = $PSScriptRoot
 
-# The kind of Radeon that has the native renderer, as make-pack.ps1 calls it, or nothing
+# The card in this PC as make-pack.ps1 calls it, or nothing: a card the native renderer cannot run on yet, or one we do not know by name (then: make-native.ps1 -Card).
+# It needs mesh shaders, ray tracing out of ordinary programs and Resizable BAR. RX 5000 and older and GTX lack the first two, RTX 20 the last.
 function Get-NativeCard([string]$Gpu = '') {
     if (-not $Gpu) { $Gpu = (Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join '; ' }
     if ($Gpu -match 'Radeon.*\bRX (6[3-9]|7[3-9]|90)\d\d') { @{ '6' = 'rdna2'; '7' = 'rdna3'; '9' = 'rdna4' }[$Matches[1].Substring(0, 1)] }
+    elseif ($Gpu -match '\bRTX (3|4|5)0\d\d') { 'nvidia' } elseif ($Gpu -match '\bArc\b.*\b[AB]\d{3}') { 'intel' }
 }
 
 # Is this the folder make-pack.ps1 wrote? Without its wide-tiles shadows are striped, so half a pack is none

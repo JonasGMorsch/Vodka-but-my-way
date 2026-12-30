@@ -20,7 +20,7 @@ body:
     validations: { required: true }
   - type: input
     id: conditions
-    attributes: { label: "Renderer and conditions", description: "The lines `renderer` and `conditions` of loop.ps1 check. On a Radeon RX 6000 or newer we hope for the native renderer: docs/my-way/OUR-SETUP.md", placeholder: "Radeon native renderer, as ours, free clock" }
+    attributes: { label: "Renderer and conditions", description: "The lines `renderer` and `conditions` of loop.ps1 check. On every card that can run it we hope for the native renderer: docs/my-way/OUR-SETUP.md", placeholder: "Radeon native renderer, as ours, free clock" }
     validations: { required: true }
   - type: input
     id: noise

@@ -27,7 +27,8 @@ What we know about making this fast, by topic. Each page says how to do it, what
 
 | Job | Needs | Why |
 |---|---|---|
-| **The Radeon native renderer on RX 7000 and 9000** | such a card | never reported; the packs can be made (`--card rdna3`, `rdna4`) |
+| **The native renderer on RX 7000 and 9000, on RTX 30 and newer, on Intel Arc** | such a card | the aim is that everybody gets it. The files can be made for all of them (`play\make-native.ps1`), nobody has reported a run |
+| **The native renderer without Resizable BAR** (RTX 20) and without mesh shaders or DXR 1.1 (RX 5000, GTX) | patience, such a card | what still shuts these cards out: [which card](../improvement-loop/RADEON-NATIVE.md#which-card) |
 | Run the loop on an **Intel Arc** card | an Arc card | nobody ever did; most to find |
 | Run the loop on an **RTX**; is async compute worth it there? | an RTX card | the processor work should help at once, the queue work is unknown |
 | Register choices for **RDNA 3 and 4** | RX 7000 or 9000 | the tools are there ([shader-register-pressure](../development/shader-register-pressure.md)), the card is missing |

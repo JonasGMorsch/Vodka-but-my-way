@@ -42,6 +42,14 @@ New behaviour comes behind a switch, off by default, unless it is a plain cure. 
 
 What we look at, in this order: does it lose the card or data, is the picture the same, frames over 50 ms, 1% low, fps, processor time, RAM.
 
+## You have an RTX 30 or newer, or an Intel Arc
+
+Nobody has run our native renderer on one, as far as we know. The first report is worth a lot, also if it is "it stops after ten seconds": the log says why.
+
+1. Save. `play\make-native.ps1`, then `play\manual.ps1 -Picture ours`.
+2. Does it start? Send the log's lines about the card and every line with `ERROR`; pictures if there is a picture.
+3. If it plays: `loop.ps1 setup -Pack <folder>`, `check`, `noise`, then the native renderer against the usual one, as below.
+
 ## You have an RX 7000 or 9000: the pull request we want most
 
 It makes the native renderer ready for everybody with your card. With what `play\make-native.ps1` made:
@@ -70,8 +78,8 @@ It is accepted only when it is whole: native renderer, conditions as ours, three
 It writes `REPORT.md` with the parts of your PC and your results, without your name or folders. Read it, then paste it into the form. Most useful, in this order:
 
 1. `noise`: how much your PC differs from itself. Without it, nobody can judge the rest.
-2. **On Radeon RX 6000 and newer: the Radeon native renderer** under [our conditions](OUR-SETUP.md), against the usual one or the official release, and pictures.
-3. On other cards: the usual renderer of this fork against the official release.
+2. **The native renderer** under [our conditions](OUR-SETUP.md), against the usual one or the official release, and pictures.
+3. On cards it cannot run on: the usual renderer of this fork against the official release.
 4. What `improve` kept, and what it threw away.
 
 ## For the agent that receives reports here

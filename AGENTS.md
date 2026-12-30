@@ -2,7 +2,7 @@
 
 This is a fork of Vodka Continued about speed. Claude reads this same guide through CLAUDE.md. For a local checkout, read `AGENTS.local.md` if present and keep its contents private.
 
-**The conditions first.** We play and measure with the **Radeon native renderer**, FSR 4.1 performance to 3840x2160 and XeSS frame generation 2x: [docs/my-way/OUR-SETUP.md](docs/my-way/OUR-SETUP.md). On a Radeon RX 6000 or newer, numbers from the usual (translating) renderer are not numbers of this fork's main path. `loop.ps1 check` says which one you have and what differs from ours; read it before the first flight.
+**The conditions first.** We play and measure with the **Radeon native renderer**, FSR 4.1 performance to 3840x2160 and XeSS frame generation 2x: [docs/my-way/OUR-SETUP.md](docs/my-way/OUR-SETUP.md). **It is meant for every card that can run it** ([which](docs/improvement-loop/RADEON-NATIVE.md#which-card)): numbers from the usual (translating) renderer are not numbers of this fork's main path. `loop.ps1 check` says which one you have and what differs from ours; read it before the first flight.
 
 **Building: with clang, always.** Parts of the program are C and C++. Without clang they get a slower compiler, the program still works, and people blame the code for what is a compiler problem. So:
 
@@ -22,16 +22,16 @@ This is a fork of Vodka Continued about speed. Claude reads this same guide thro
 
 | They say | You do |
 |---|---|
-| "make it faster on my PC" | the loop: `setup` (with `-Pack` on a Radeon), `check`, `noise`, `improve`. No code needed. Any card |
+| "make it faster on my PC" | the loop: `setup` (with `-Pack`, the native renderer's files), `check`, `noise`, `improve`. No code needed. Any card |
 | "build it" | `play\build.ps1 -Show`, then `-Name <name>`. Always with clang (above). Details: [BUILD.md](docs/my-way/BUILD.md) |
-| "use the native renderer", or a Radeon without a pack | `play\make-native.ps1 -Show`, then without `-Show`: [RADEON-NATIVE.md](docs/improvement-loop/RADEON-NATIVE.md) |
+| "use the native renderer", or a card that can and has no pack | `play\make-native.ps1 -Show`, then without `-Show`: [RADEON-NATIVE.md](docs/improvement-loop/RADEON-NATIVE.md) |
 | "let me play" | [play/README.md](play/README.md). `manual.ps1 -Show` first, and tell them what will start |
 | "switch to the best build" | [play/README.md](play/README.md#switch-to-a-better-build): numbers and a long drive first |
 | "things are missing in the picture" | search the log for `a pipeline that will not draw`, then [SHADERS.md](docs/my-way/SHADERS.md) |
 | "it stutters" | [WAIT-CHAIN.md](docs/improvement-loop/WAIT-CHAIN.md) |
 | "send it to the project" | [CONTRIBUTE-BACK.md](docs/my-way/CONTRIBUTE-BACK.md): search, prepare, show, wait for their yes |
 
-**What fits which card:** the processor work is for everybody. The graphics work was made and measured on AMD (RX 6800). On NVIDIA the way of looking carries over, the settings may not: measure each. On Intel Arc nothing is known: begin with the usual renderer and the loop, and report whatever comes out.
+**What fits which card:** the processor work is for everybody. The graphics work was made and measured on AMD (RX 6800). **The native renderer is meant for everybody:** on an RTX 30 or newer and on Intel Arc begin with it too (`play\make-native.ps1` makes the files), tell the person that they may be the first there and to save, and report whatever comes out. Our settings may not fit another maker's card: measure each. Only cards it cannot run on (RX 5000 and older, RTX 20, GTX: [why](docs/improvement-loop/RADEON-NATIVE.md#which-card)) begin with the usual renderer.
 
 **Which model:** the owner recommends Claude Opus 5.6 for development, and finds DeepSeek Flash 4.1 1214 enough for flag tuning and test runs. If you run tests only: follow the loop, write results down, and leave code alone. If a result surprises you, say so in place of explaining it away.
 

@@ -505,8 +505,10 @@ namespace VodkaPack
         // ---- which entries of its tables a pixel program reads -------------------------------------------------------------------------------------------
         // Through a table's word (t252, space 1). A table written anew changes nothing for a program that reads none of what is new in it.
         // File: 'READS1\0\0', count, 0; each: hash u64, n u32 (0xffffffff: anything), 0; then n words slot<<24|entry
+        const uint ZERO = 272;                                                           // `root_code` of the renderer's translated.rs: 6 + USER_ZERO
         struct Value { public int Kind; public long Word, Right, Left, Plus; }          // Kind 0: a number (Plus), 1: ((word >> Right) << Left) + Plus, 2: cannot be told
-        static SortedSet<long> Reads(string t, Dictionary<long, long> words)            // null: cannot be told
+        // zeros: the words that always hold nought. For NVIDIA the translator adds one to each place in the constants (its `USER_ZERO`, against a fault of that driver)
+        static SortedSet<long> Reads(string t, Dictionary<long, long> words, HashSet<long> zeros)            // null: cannot be told
         {
             var h = new HashSet<string>(); var cb = new HashSet<string>(); var R = new Dictionary<string, long>(); var V = new Dictionary<string, Value>(); var res = new SortedSet<long>(); var lines = t.Split('\n');
             Func<string, Value> val = x => { Value v; if (V.TryGetValue(x, out v)) return v; return X.In(x, @"^-?\d+$").Success ? new Value { Plus = long.Parse(x) } : new Value { Kind = 2 }; };
@@ -518,11 +520,12 @@ namespace VodkaPack
                     var q = X.In(b, @"ResBind \{ i32 (\d+), i32 (\d+), i32 (\d+), i8 (\d) \}"); if (q.Success && q.G(1) == "252" && q.G(3) == "1" && q.G(4) == "0") h.Add(d); else if (b.Has("zeroinitializer") || q.Success && q.G(1) == "0" && q.G(3) == "0" && q.G(4) == "2") cb.Add(d);
                 }
                 else if (b.Has("annotateHandle")) { string o = X.In(b, @"Handle (%[\w.]+)").G(1); if (h.Contains(o)) h.Add(d); if (cb.Contains(o)) cb.Add(d); }
-                else if (b.Has("cbufferLoadLegacy.i32")) { s = X.In(b, @"Handle (%[\w.]+), i32 (\S+)\)"); if (s.Success && cb.Contains(s.G(1))) { if (!X.In(s.G(2), @"^\d+$").Success) return null; R[d] = long.Parse(s.G(2)) * 4; } }
-                else if (b.StartsWith("extractvalue %dx.types.CBufRet.i32", StringComparison.Ordinal)) { s = X.In(b, @"CBufRet.i32 (%[\w.]+), (\d)"); if (s.Success && R.ContainsKey(s.G(1))) V[d] = new Value { Kind = 1, Word = R[s.G(1)] + s.N(2) }; }
+                else if (b.Has("cbufferLoadLegacy.i32")) { s = X.In(b, @"Handle (%[\w.]+), i32 (\S+)\)"); if (s.Success && cb.Contains(s.G(1))) { var at = val(s.G(2)); if (at.Kind != 0 || at.Plus < 0) return null; R[d] = at.Plus * 4; } }
+                else if (b.StartsWith("extractvalue %dx.types.CBufRet.i32", StringComparison.Ordinal)) { s = X.In(b, @"CBufRet.i32 (%[\w.]+), (\d)"); if (s.Success && R.ContainsKey(s.G(1))) { long w = R[s.G(1)] + s.N(2); V[d] = zeros.Contains(w) ? new Value() : new Value { Kind = 1, Word = w }; } }
                 else if (X.At(b, @"(lshr|shl|and|or|add)\b").Success && (s = X.At(b.Split(new[] { "  ;" }, StringSplitOptions.None)[0], @"(\w+)(?: \w+)* i32 (\S+), (\S+)")).Success)
                 {
                     string o = s.G(1); Value x = val(s.G(2)), y = val(s.G(3)); if (x.Kind == 0 && y.Kind == 1) { var z = x; x = y; y = z; }
+                    if (x.Kind == 0 && y.Kind == 0 && zeros.Count > 0 && (o == "add" || o == "or")) V[d] = new Value { Plus = o == "add" ? x.Plus + y.Plus : x.Plus | y.Plus };
                     if (x.Kind == 1 && y.Kind == 0)
                     {
                         long k = y.Plus; if (o == "lshr" && x.Left == 0 && x.Plus == 0) { x.Right += k; V[d] = x; x.Right -= k; } else if (o == "shl") V[d] = new Value { Kind = 1, Word = x.Word, Right = x.Right, Left = x.Left + k, Plus = x.Plus << (int)k };
@@ -540,13 +543,13 @@ namespace VodkaPack
             foreach (var l in lines) if (!l.Has("ufferLoad") && any.IsMatch(l) && !X.Cut(l.Substring(l.LastIndexOf('=') + 1), 60).Has("Handle")) return null;
             return res;
         }
-        static Dictionary<long, long> Words(byte[] b)     // the words of a program's table that name a table
+        static Dictionary<long, long> Words(byte[] b, uint kind = 2)     // the words of a program's table that name a table; or those of another kind
         {
-            int p = 8; p += 4 + BitConverter.ToInt32(b, p); int n = BitConverter.ToInt32(b, p); p += 4; var w = new Dictionary<long, long>(); for (int i = 0; i < n; i++, p += 16) if (BitConverter.ToUInt32(b, p + 8) == 2) w[BitConverter.ToUInt32(b, p)] = BitConverter.ToUInt32(b, p + 4); return w;
+            int p = 8; p += 4 + BitConverter.ToInt32(b, p); int n = BitConverter.ToInt32(b, p); p += 4; var w = new Dictionary<long, long>(); for (int i = 0; i < n; i++, p += 16) if (BitConverter.ToUInt32(b, p + 8) == kind) w[BitConverter.ToUInt32(b, p)] = BitConverter.ToUInt32(b, p + 4); return w;
         }
         public static string TableReads(Pack pack, string file, int threads)
         {
-            var J = pack.Rows.Where(r => r.Stage == PIXEL && r.Form == 0).ToArray(); var Z = new SortedSet<long>[J.Length]; Parallel.For(0, J.Length, Many(threads), i => { Z[i] = Reads(Dxc.Text(pack.Program(J[i])), Words(pack.Bindings(J[i]))); });
+            var J = pack.Rows.Where(r => r.Stage == PIXEL && r.Form == 0).ToArray(); var Z = new SortedSet<long>[J.Length]; Parallel.For(0, J.Length, Many(threads), i => { var b = pack.Bindings(J[i]); Z[i] = Reads(Dxc.Text(pack.Program(J[i])), Words(b), new HashSet<long>(Words(b, ZERO).Keys)); });
             using (var w = new BinaryWriter(new FileStream(file, FileMode.Create))) { w.Write(Encoding.ASCII.GetBytes("READS1\0\0")); w.Write(J.Length); w.Write(0); for (int i = 0; i < J.Length; i++) { w.Write(J[i].Hash); w.Write(Z[i] == null ? 0xffffffffu : (uint)Z[i].Count); w.Write(0); if (Z[i] != null) foreach (long x in Z[i]) w.Write((uint)x); } }
             return J.Length + " pixel programs, " + Z.Count(z => z == null) + " whose reads cannot be told";
         }
@@ -565,6 +568,17 @@ namespace VodkaPack
             }
             var made = new Pack(part); try { for (int i = 0; i < all.Count; i++) { var r = all[i].Item1; var q = made.Rows[i]; if (q.Hash != r.Hash || !made.Read(q.At, q.Code + q.Data).SequenceEqual(all[i].Item2.Read(r.At, r.Code + r.Data))) throw new InvalidDataException(r.Name + " is not what it was"); } } finally { made.Close(); }
             File.Move(part, to); return fresh.Count + " programs added to " + old.Rows.Count;
+        }
+
+        // ---- does it fit a card with 32 lanes at the most? -------------------------------------------------------------------------------------------------
+        // The least size of a wave a program asks for stands in its part PSV0. NVIDIA's cards have 32 lanes, an Arc up to 32.
+        static uint LeastWave(byte[] b)
+        {
+            int n = BitConverter.ToInt32(b, 28); for (int i = 0; i < n; i++) { int at = BitConverter.ToInt32(b, 32 + 4 * i); if (Encoding.ASCII.GetString(b, at, 4) == "PSV0") return BitConverter.ToInt32(b, at + 8) >= 24 ? BitConverter.ToUInt32(b, at + 12 + 16) : 0; } return 0;
+        }
+        public static string[] TooWide(Pack pack, string folder)
+        {
+            var bad = pack.Rows.Where(r => LeastWave(pack.Program(r)) > 32).Select(r => r.Name).ToList(); bad.AddRange(Directory.GetFiles(folder, "*.dxil").Where(f => LeastWave(File.ReadAllBytes(f)) > 32).Select(Path.GetFileName)); return bad.Distinct().ToArray();
         }
 
         // ---- the same as ours? ---------------------------------------------------------------------------------------------------------------------------

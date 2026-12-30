@@ -11,7 +11,8 @@ It holds all the code, the tools, the test results, the dead ends and the instru
 | Part | For whom | State |
 |---|---|---|
 | **Processor work:** fewer waits, less work a frame, cheaper sound, faster loading, less RAM moved | **everybody**, any card | measured on one Intel Xeon with 36 threads |
-| **Graphics work:** our renderer, register spill, the order of the frame | **made for AMD Radeon.** Measured on an RX 6800 (RX 6000 family) | RX 7000 and 9000: made with them in mind, never run on one |
+| **Our native renderer** | **meant for everybody:** Radeon RX 6000 and newer, GeForce RTX 30 and newer, Intel Arc | played and measured on an RX 6800. Its files can be made for all of these; nobody has run it on the others yet, as far as we know. [Card by card](docs/improvement-loop/RADEON-NATIVE.md#which-card) |
+| **Graphics tuning:** register spill, shorter shaders, the order of the frame | **AMD Radeon** | measured on an RX 6800. RX 7000 and 9000: made with them in mind, never run on one |
 | **Ideas to carry over:** several queues at once, finding shaders that run out of registers, making shaders shorter, what may run beside what | **NVIDIA** too. The way of finding them is the same, the answers will not be: NVIDIA's compiler and queues behave differently | not tried. Somebody with an RTX is wanted |
 | **The improvement loop:** tries one change at a time by itself and keeps what helps | **every card. We are most curious about Intel Arc:** nobody has tuned this for it, so that is where the loop can probably find the most | not tried on Arc. Be the first |
 
@@ -52,7 +53,7 @@ Some of the steps on the way, each measured against the build before it with six
 
 ## New on 30 December
 
-- **The Radeon native renderer in one command:** [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md) makes its shader files from your own game, for RX 6000, 7000 and 9000. Windows' own PowerShell and nothing like Python; no second project to find any more: Hustler's pack maker, by CoinTosser and Macko, [is in here](tools/pack-base/README.md).
+- **The Radeon native renderer in one command:** [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md) makes its shader files from your own game, for Radeon RX 6000 and newer, GeForce RTX 30 and newer and Intel Arc. Windows' own PowerShell and nothing like Python; no second project to find any more: Hustler's pack maker, by CoinTosser and Macko, [is in here](tools/pack-base/README.md).
 - **clang is required now.** Without it Windows builds were slower and only a warning said so. [`play\build.ps1`](play/README.md) builds as ours is built and offers to fetch what is missing.
 - **Our exact conditions, for everybody:** [OUR-SETUP.md](docs/my-way/OUR-SETUP.md). The play script and the loop take them by themselves.
 - **Based on Vodka Continued 1.1.4** now, brought in by [thiagohille](https://github.com/JonasGMorsch/Vodka-but-my-way/pull/1). With the Radeon native renderer it did not start at first; that is mended.
@@ -69,7 +70,7 @@ Some of the steps on the way, each measured against the build before it with six
 
 The numbers above come from one setup. With another one you get something else, so please begin with this:
 
-- **the Radeon native renderer** on RX 6000 and newer. It needs shader files made once from your own game: [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md), one command, for RX 6000, 7000 and 9000. Our scripts no longer start the other renderer without saying so;
+- **the Radeon native renderer,** on RTX 30 and newer and Intel Arc as well; there you may be the first. It needs shader files made once from your own game: [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md), one command. Our scripts no longer start the other renderer without saying so;
 - **FSR 4.1, performance**, to 3840x2160, for the upscaling;
 - **XeSS frame generation, 2x**: it leaves no trail behind cars at speed, FSR's does.
 

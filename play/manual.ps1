@@ -3,7 +3,7 @@
 #   .\manual.ps1 -List        your builds, with what they brought
 #   .\manual.ps1 -Exe v8n     another one, for this time only
 #   .\manual.ps1 -Picture ours    our picture settings into yours: FSR performance, XeSS frame generation 2x (settings.ini here); -Picture before: yours again
-#   .\manual.ps1 -Usual       the usual (translating) renderer. On an RX 6000 and newer the Radeon native renderer is what we play and measure; it needs a pack
+#   .\manual.ps1 -Usual       the usual (translating) renderer. The native renderer is what we play and measure, on every card that can run it; it needs a pack
 #   .\manual.ps1 -Set LARP_PC_SORT=0,LARP_THIN_THREADS=8     switches of your own, for this time only
 #   .\manual.ps1 -Show        starts nothing: says what it would do
 # The first time it asks for your folders and keeps them in config.local.json, which stays on this PC. How to change the best build: README.md here.

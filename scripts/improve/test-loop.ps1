@@ -85,7 +85,7 @@ try {
         $o = 'x' | powershell -NoProfile -ExecutionPolicy Bypass -File $loop setup; $LASTEXITCODE, [bool]("$o" -match 'nobody is here to ask') } 1, 'True'
     # --- our setup: the same in play and in the loop
     $ours = Join-Path $OurFolder 'settings.ini'; $pack = "$tmp\a pack"; foreach ($d in $pack, "$pack\wide-tiles") { [void][IO.Directory]::CreateDirectory($d) }; [IO.File]::WriteAllText("$pack\render.pack", '')
-    Test 'which cards have the native renderer' { foreach ($g in 'AMD Radeon RX 6800', 'AMD Radeon RX 7900 XTX', 'AMD Radeon RX 9070 XT', 'AMD Radeon RX 5700 XT', 'AMD Radeon RX 580 Series', 'NVIDIA GeForce RTX 4070', 'Intel(R) Arc(TM) B580') { "$(Get-NativeCard $g)" } } 'rdna2', 'rdna3', 'rdna4', '', '', '', ''
+    Test 'which cards have the native renderer' { foreach ($g in 'AMD Radeon RX 6800', 'AMD Radeon RX 7900 XTX', 'AMD Radeon RX 9070 XT', 'AMD Radeon RX 5700 XT', 'AMD Radeon RX 580 Series', 'NVIDIA GeForce RTX 4070', 'Intel(R) Arc(TM) B580 Graphics', 'NVIDIA GeForce RTX 2080 Ti', 'Intel(R) UHD Graphics 770') { "$(Get-NativeCard $g)" } } 'rdna2', 'rdna3', 'rdna4', '', '', 'nvidia', 'intel', '', ''
     Test 'half a pack is none' { Test-Pack $pack; [IO.File]::WriteAllText("$pack\render.runs", ''); Test-Pack $pack; Test-Pack '' } 'False', 'True', 'False'
     Test 'our switches, native, through a path with a space' { $s = ConvertFrom-Switches (ConvertTo-Words (Get-OurSwitches $true $pack 'C:\b' 'C:\c d')); $s.LARP_DIRECT, ($s.LARP_PC_RENDER_PACK -eq "$pack\render.pack"), $s.LARP_DIRECT_CACHE, $s.Contains('LARP_JOBS_OWN'), $s.LARP_FSR_VERSION } '1', 'True', 'C:\c d\direct', 'False', '4.1'
     Test 'our switches, usual' { (Get-OurSwitches $false '' 'C:\b' 'C:\c').Contains('LARP_DIRECT') } 'False'
