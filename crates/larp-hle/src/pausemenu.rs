@@ -1,4 +1,4 @@
-//! Two rows of ours in the title's pause menu, before its Settings: **PC settings** (opens F10) and **Quit game** (opens F10 at its last tab, where one
+//! Two rows of ours in the title's pause menu, behind its Settings: **PC settings** (opens F10) and **Quit game** (opens F10 at its last tab, where one
 //! more press ends the game). `LARP_PAUSE_ENTRIES=0`: the menu stays as it is.
 //!
 //! One build of the title only. Each row is a copy the title's own widget code makes of the Settings row (its clone, init and insert functions), with
@@ -13,9 +13,12 @@
 //!
 //! From Bogdy's Darner 3.2 (GPL-3.0-or-later), which has it from Meritline by SumoNoir (<https://github.com/iamdopamine/Meritline>, commit 5659723; MIT,
 //! Copyright (c) 2026 SumoNoir): the addresses, the cloning with its checks, the text lookup and how a confirm is recognised. Ours: what the rows are
-//! and do.
+//! and do, and where they stand. The picture of the door on **Quit game** is the title's own; its key is from VISE by letilav0 (MIT,
+//! <https://github.com/letilav0/VISE>, `core/src/game_ui.cpp`).
 
 use std::collections::HashSet;
+
+mod gear;
 
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -101,6 +104,11 @@ const RESET_DTOR_CODE: &str = "56 57 48 83 EC 28 89 D7 48 89 CE E8 A0 93 FF FF 8
 const RESET_DIRECT_CODE: &str = "56 57 48 83 EC 28 89 D7 48 89 CE E8 50 F2 82 FF 85 FF 74 0D BA 90 00 00 00 48 89 F1 E8 AF E0 A5 02 48 89 F0 48 83 C4 28 5F 5E C3";
 const RESET_THUNK_CODE: &str = "E9 DB FE 83 FF";
 const RESET_LEAF_CODE: &str = "48 8D 05 D9 C9 63 04 48 8D 15 6A CA 63 04 4C 8D 05 73 CA 63 04 48 89 01 48 89 51 08 48 8D 15 75 CA 63 04 4C 89 41 10 4C 8D 05 7A CA 63 04 48 89 51 18 48 8D 15 7F CA 63 04 4C 89 41 20 48 89 51 28 C3";
+
+/// The dictionary of the title's pause pictures, and keys in it, for a row as it is and for the selected one: what Settings has, and a door.
+const ICON_BANK: usize = 0xF12C_8D5E_71C5_119B;
+const ICON_KEYS: [u32; 2] = [0xEEEF_2841, 0xB832_F9A3];
+const DOOR_KEYS: [u32; 2] = [0x0BC8_0642, 0xBD1D_2485];
 
 /// Our text keys (no text of the title's has them).
 const PC_LABEL: u32 = 0x4D52_4C41;
@@ -835,7 +843,23 @@ fn separate(base: usize, stock: &Tree, copy: &Tree) -> Result<usize, String> {
     Ok(edits.len())
 }
 
-/// Adds one copy of the Settings row, labelled `label`, before the Settings row.
+/// Has the pictures of a copy that is not initialised yet (`nodes`) show a door. Anything not as expected: they stay as they are.
+fn show_door(nodes: &[(usize, usize)]) {
+    let of = |key: u32| {
+        let mut its = nodes.iter().filter(|&&(p, k)| k == ICON && ptr(p, 0x188) == Some(ICON_BANK) && word(p, 0x190) == Some(key)).map(|n| n.0);
+        // (At +0x180 stands the key it has loaded, if it has.)
+        its.next().filter(|&p| its.next().is_none() && word(p, 0x180).is_some_and(|loaded| loaded == 0 || loaded == key))
+    };
+    let [Some(normal), Some(selected)] = ICON_KEYS.map(of) else {
+        tracing::info!("pause menu: the copy's pictures are not as expected: Quit game looks like Settings");
+        return;
+    };
+    for (at, i) in [(normal, 0), (selected, 1)] {
+        replace_u32(at + 0x190, ICON_KEYS[i], DOOR_KEYS[i]);
+    }
+}
+
+/// Adds one copy of the Settings row, labelled `label`, behind the last row.
 unsafe fn add_entry(base: usize, scene: &Scene, label: u32) -> Result<(), String> {
     if !helpers_ok(base) {
         return Err("helper code changed".into());
@@ -889,6 +913,11 @@ unsafe fn add_entry(base: usize, scene: &Scene, label: u32) -> Result<(), String
         if pre.iter().any(|&(p, _)| stock_tree.identities.contains(&p)) {
             return Err("copy shares a widget before init".into());
         }
+        if label == QUIT_LABEL {
+            show_door(&pre);
+        } else {
+            gear::retarget(base, &pre, &stock_tree.identities);
+        }
         init(clone);
         let copy_tree = inventory(base, c)?;
         let separated = separate(base, &stock_tree, &copy_tree)?;
@@ -926,7 +955,8 @@ unsafe fn add_entry(base: usize, scene: &Scene, label: u32) -> Result<(), String
         if before != after || count as usize != after.len() || after.contains(&c) || scene.rows.iter().any(|r| !row_is_live(base, scene, r)) {
             return Err("sidebar changed before the insert".into());
         }
-        let slot = stock.index;
+        // (The title's insert puts it at the end for a place past the last.)
+        let slot = scene.rows.iter().map(|r| r.index + 1).max().unwrap_or(before.len()).min(before.len());
         assign(scene.panel as *mut c_void, clone, count);
         let id = word(c, 0x134).ok_or("copy id unreadable")?;
         if id == 0 || scene.rows.iter().any(|r| word(r.node, 0x134) == Some(id)) {
@@ -1076,6 +1106,26 @@ fn the_pause_menu_entries_are_on_unless_switched_off() {
     assert!(entries_on(Some("1")));
     assert!(!entries_on(Some(" 0 ")));
     assert!(!entries_on(Some("off")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_copys_pictures_become_a_door_and_nothing_else_does() {
+    let icon = |bank: usize, key: u32, loaded: u32| {
+        let mut w = vec![0u64; 0x40];
+        (w[0x188 / 8], w[0x190 / 8], w[0x180 / 8]) = (bank as u64, u64::from(key), u64::from(loaded));
+        w
+    };
+    let run = |all: &[Vec<u64>]| {
+        show_door(&all.iter().map(|w| (w.as_ptr() as usize, ICON)).collect::<Vec<_>>());
+        all.iter().map(|w| word(w.as_ptr() as usize, 0x190).unwrap()).collect::<Vec<_>>()
+    };
+    let [a, b] = ICON_KEYS;
+    assert_eq!(run(&[icon(ICON_BANK, a, 0), icon(ICON_BANK, b, 0), icon(ICON_BANK, 7, 0)]), [DOOR_KEYS[0], DOOR_KEYS[1], 7]);
+    // One of them is missing, another is loaded, or one is there twice: as they were.
+    assert_eq!(run(&[icon(ICON_BANK, a, 0), icon(1, b, 0)]), [a, b]);
+    assert_eq!(run(&[icon(ICON_BANK, a, 9), icon(ICON_BANK, b, 0)]), [a, b]);
+    assert_eq!(run(&[icon(ICON_BANK, a, 0), icon(ICON_BANK, a, 0), icon(ICON_BANK, b, 0)]), [a, a, b]);
 }
 
 #[cfg(test)]
