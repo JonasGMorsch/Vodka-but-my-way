@@ -4,8 +4,9 @@ use larp_game::hooks::{Function, Hooks};
 
 use crate::render::{late, steps};
 
-/// `camManager::CommitRenderedFrame(camFrame*)`, once a frame. (Found by VIrage, `docs/ARCHITECTURE.md` of its 1.0.0.)
-const COMMITS: Function = Function { rva: 0xF5_1CB0, entry: &[0x56, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0, 0, 0], rip_relative: &[] };
+/// The copy of a camera, `(to, from)`. `camManager::CommitRenderedFrame` (+0xF51CB0) keeps the frame's with it, at [`steps::KEPT`]. (Not at the entry of that
+/// one: VIrage 1.0.0 puts its own there, and refuses to fly where somebody else did. What it wrote is in what is copied here.)
+const COPIES: Function = Function { rva: 0x53A_F8B0, entry: &[0x48, 0x83, 0xEC, 0x78, 0xC5, 0x78, 0x29, 0x64, 0x24, 0x60], rip_relative: &[] };
 
 /// # Safety
 /// See [`super::install`].
@@ -14,6 +15,7 @@ pub(super) unsafe fn install(base: usize, hooks: &Hooks) -> Result<(), String> {
     if !late::noting() {
         return Ok(());
     }
-    // SAFETY: the caller's; one pointer, and what it gives is handed on.
-    unsafe { super::before(base, &COMMITS, steps::camera as *const () as usize, &steps::COMMITS, "the frame's camera") }
+    steps::KEPT_AT.store(base + steps::KEPT, std::sync::atomic::Ordering::Release);
+    // SAFETY: the caller's; two pointers, and what it gives is handed on.
+    unsafe { super::before(base, &COPIES, steps::camera as *const () as usize, &steps::COPIES, "the frame's camera") }
 }
