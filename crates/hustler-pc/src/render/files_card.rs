@@ -691,7 +691,9 @@ impl Card {
         // SAFETY: a plain creation.
         unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a heap for textures"))?;
         slow::span(began, "a heap for textures", || format!(" of {} KB", size >> 10));
-        heap.ok_or("no heap for textures".into())
+        let heap = heap.ok_or("no heap for textures")?;
+        super::card::goes_first(&self.device, &heap);
+        Ok(heap)
     }
 
     /// Makes heaps before somebody wants them, until the process ends: Windows and the driver make one at a time, 32 MiB in about 6 ms, and whoever
