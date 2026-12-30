@@ -37,7 +37,7 @@ It finds your card (RX 6000: `rdna2`, RX 7000: `rdna3`, RX 9000: `rdna4`), build
 | 2 | **ours** (`crates/hustler-pack`), with the hand-written ones of `shaders/replace` | all the others, over them | our register work; the same translator as the usual renderer |
 | 3 | ours | 14 readers of the lighting's tile list | both makers' programs then read one layout; without it shadows are striped |
 | 4 | ours, RX 6000 only | 7 programs that kept registers in memory | none does any more |
-| 5 | **after PengVIn** (Panzanella), written anew | 9 light and ray programs | RX 6000: in use, 0.35 ms less of the card. RX 7000 and 9000: **a trial**, made into a folder of its own (`wide-tiles-pengvin`); eight of the nine on RX 7000 (`a53a7977` binds its data in another way there and is left out); the script prints the command that compares the two. Nobody has done it yet. **One proven report gives it to everybody with that card from the start:** [how](../my-way/CONTRIBUTE-BACK.md#you-have-an-rx-7000-or-9000-the-pull-request-we-want-most) |
+| 5 | **after PengVIn** (Panzanella), written anew | 9 light and ray programs | RX 6000: in use, 0.35 ms less of the card. RX 7000 and 9000: **a trial**, made into a folder of its own (`wide-tiles-pengvin`); eight of the nine there (`a53a7977` binds its data in another way on them and is left out); the script prints the command that compares the two. Nobody has done it yet. **One proven report gives it to everybody with that card from the start:** [how](../my-way/CONTRIBUTE-BACK.md#you-have-an-rx-7000-or-9000-the-pull-request-we-want-most) |
 | 6 | ours | mesh and pixel programs | a third of the draw calls |
 
 Vodka Continued's own `packtool` (in `native/`) only packs and unpacks finished programs; it translates none.
