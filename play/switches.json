@@ -1,0 +1,22 @@
+{
+  "about": "The switches we play with, on an RX 6800. 'both' is for either renderer, then the renderer's own. An empty text takes a switch away again. What each one does: docs/improvement-loop/SWITCHES.md. {bin}, {pack} and {cache} are your folders.",
+  "both": {
+    "LARP_CACHE_GC": "0", "LARP_CARD_TIMES": "0", "NO_COLOR": "1",
+    "LARP_PIPELINE_WORKERS": "32", "LARP_IN_WORLD_PIPELINE_WORKERS": "4",
+    "LARP_ASYNC_COMPUTE": "1", "LARP_XEFG_QUEUE": "own", "LARP_XEFG_PRESENT_THREAD": "1", "LARP_XEFG_SMOOTH_MS": "12",
+    "LARP_SEND_AS_PREPARED_PARTS": "6", "LARP_SEND_AS_PREPARED_MIN_WEIGHT": "64",
+    "LARP_NO_TEARING": "1", "LARP_DS_TRIGGERS": "1", "LARP_FSR_VERSION": "4.1", "LARP_CSE_LOCAL": "bools",
+    "LARP_DSTORAGE_STORE_ZLIB": "1", "LARP_DSTORAGE_ZLIB_CAP_MB": "20480", "LARP_DSTORAGE_ZLIB_ROTATE": "0", "LARP_INFLATE_CACHE_MB": "2048",
+    "LARP_CARRIERS": "1", "LARP_HEAP_PASS_AHEAD": "2", "LARP_JOBS_OWN": "0", "LARP_RT_SLAB_HEAPS": "0", "LARP_THIN_THREADS": "12", "LARP_SNAPSHOT_SCATTER": "0"
+  },
+  "usual": {
+    "LARP_LARGE_HEAP_MB": "6144", "LARP_TILE_QUEUE": "1", "LARP_DESCRIPTOR_SINGLE_PASS": "1", "LARP_OPT_VIEW_MIRROR": "1", "LARP_THIN_SPIN_US": "100"
+  },
+  "native": {
+    "LARP_DIRECT": "1", "LARP_LARGE_HEAP_MB": "1024", "LARP_JOBS_OWN": "",
+    "LARP_PC_RENDER_PACK": "{pack}\\render.pack", "LARP_PC_RENDER_SWAP": "{pack}\\wide-tiles", "LARP_PC_RUNS_FILE": "{pack}\\render.runs", "LARP_DIRECT_CACHE": "{cache}\\direct",
+    "LARP_PC_SORT": "64", "LARP_PC_ASLEEP": "2", "LARP_PC_UPSCALE_BESIDE": "1", "LARP_PC_SHADOWS_BESIDE": "1", "LARP_SAVE_PAGE_STILL": "1",
+    "LARP_DSTORAGE_SHIELD": "1", "LARP_DSTORAGE_BARRIER_PRIO": "1", "LARP_MARKS_PAGES": "1", "LARP_THIN_SUBMIT_HELP": "0", "LARP_SHAPE_SLIM": "1", "LARP_FORGET_QUIET": "1",
+    "LARP_INFLATE_STATS": "0", "LARP_OBJECT_CHANGED": "1", "LARP_PREP_PROF": "0", "LARP_LOG_HITCH_DETAIL": "0", "LARP_D3D12_DRED": "faults"
+  }
+}

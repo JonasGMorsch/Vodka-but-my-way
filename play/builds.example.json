@@ -1,0 +1,9 @@
+{
+  "about": "Copy to builds.local.json, or let promote.ps1 write it. 'best' is what manual.ps1 starts. 'switches' are the ones this build needs other than switches.json. These are the owner's builds, to show how a line looks: the programs are not in here, build your own.",
+  "best": "v8o",
+  "builds": [
+    { "name": "v8m", "file": "v8m.exe", "sha": "F3E3B8DE", "made": "2026-12-29", "what": "a third of the draw calls; empty reflection programs are not sent", "against": "v8l", "numbers": "33.6 against 32.5 real fps, 1% low 29.0 against 28.1, card 184 against 179 W", "long_drive": "passed", "switches": { "LARP_PC_UPSCALE_BESIDE": "0", "LARP_PC_SHADOWS_BESIDE": "0" } },
+    { "name": "v8n", "file": "v8n.exe", "sha": "4B521138", "made": "2026-12-29", "what": "FSR beside the next frame", "against": "v8m", "numbers": "34.3 against 33.6 real fps, 1% low 29.0 against 28.1, card 187 against 182 W (quick build)", "long_drive": "played for 3 hours without an error", "switches": { "LARP_PC_SHADOWS_BESIDE": "0" } },
+    { "name": "v8o", "file": "v8o.exe", "sha": "9193369A", "made": "2026-12-29", "what": "shadow maps beside the lighting; 16 programs that were missing", "against": "v8n", "numbers": "34.6 against 34.2 real fps, 1% low 30.0 against 29.1, 0.1% low 28.3 against 26.6, card 188 against 186 W (quick build)", "long_drive": "not yet", "switches": {} }
+  ]
+}

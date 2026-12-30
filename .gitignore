@@ -58,3 +58,7 @@ node_modules/
 # The improvement loop: paths of this PC.
 /scripts/improve/config.local.json
 __pycache__/
+
+# The play script: folders and builds of this PC.
+/play/*.local.json
+/play/logs/

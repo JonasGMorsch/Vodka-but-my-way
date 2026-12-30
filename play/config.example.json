@@ -1,0 +1,9 @@
+{
+  "game": "C:\\path\\to\\the\\game",
+  "start": "game_scarlett_master.exe",
+  "data": "C:\\path\\to\\vodka\\data",
+  "bin": "C:\\path\\to\\your\\builds",
+  "cache": "C:\\path\\to\\caches",
+  "pack": "",
+  "run_as": "vodka-play.exe"
+}
