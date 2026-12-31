@@ -814,6 +814,8 @@ fn what_writes_the_surface_of_hair_is_noted() {
         unsafe { d.rec.dispatch([1, 1, 1], None) };
         combed::noted().map(|all| all.map(|t| t.id))
     };
+    // (The calming of its movement asks for the same.)
+    let _still = crate::render::calmed::Calmed::want(0);
     let off = combed::Combed::want(0);
     assert_eq!(runs(hair), None, "it is not wanted");
     drop(off);
