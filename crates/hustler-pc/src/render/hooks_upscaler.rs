@@ -237,7 +237,11 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
         // Hair is combed in the engine's queue: the next frame writes what it reads again.
         let mut combs = std::mem::take(&mut upscaler.combed);
         let mut comb = |list: &_, camera: Option<&between::Camera>| {
-            let (eye, colour, hair) = (camera?.eye(wants.near_far, wants.angle)?, resources[0].as_ref()?, hair.as_ref()?);
+            let (colour, hair) = (resources[0].as_ref()?, hair.as_ref()?);
+            let Some(eye) = camera.and_then(|c| c.eye(wants.near_far, wants.angle)) else {
+                s.r.why("hair is not combed: nobody knows where the camera is");
+                return None;
+            };
             let sight = combed::Sight { eye, angle: wants.angle, aspect: wants.output[0] as f32 / wants.output[1].max(1) as f32 };
             // SAFETY: an open list in the engine's queue; the textures are at home in it and outlive it, as all do that lists use.
             unsafe { combs.before(&fsr.device, list, colour, hair.each_ref().map(|t| &t.resource), wants.render, sight) }

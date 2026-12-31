@@ -120,9 +120,10 @@ impl Scene {
 fn hair_is_blended_along_its_strands_and_nothing_else_is_touched() {
     let bad = (180 * SIZE[0] + 300) as usize;
     let Some(mut s) = scene(SIZE, HAIR, Some(bad)) else { return };
-    Combed::want(0);
+    let off = Combed::want(0);
     assert!(s.comb(SIZE, 1).is_none(), "it is not wanted");
-    Combed::want(1);
+    drop(off);
+    let _on = Combed::want(1);
     let made = s.comb(SIZE, 1).expect("a combed picture");
     let is = whole(&s.gpu, &made, SIZE);
     let texel = 8usize;
@@ -163,7 +164,7 @@ fn what_combing_takes() {
     const DRAWN: [u32; 2] = [1920, 1080];
     for (name, hair) in [("no hair", [0, 0, 8, 8]), ("a head as close as can be", [700, 200, 1140, 800]), ("hair everywhere", [0, 0, 1920, 1080])] {
         let Some(mut s) = scene(DRAWN, hair, None) else { return };
-        Combed::want(1);
+        let _on = Combed::want(1);
         let mut took = [f64::MAX; 2];
         for _ in 0..5 {
             for (n, took) in [100u32, 300].into_iter().zip(&mut took) {

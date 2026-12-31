@@ -772,6 +772,59 @@ fn a_dispatch_of_more_groups_than_a_pc_promises_runs_in_parts() {
     d.quiet();
 }
 
+/// What a program that writes the surface of hair works with is noted for the step before the upscaler, by the way the engine's own dispatch goes: its table
+/// is known only when the arguments are (12/31/2026: asked before that, the records were none, and the game was over with the first hair in the picture).
+#[test]
+fn what_writes_the_surface_of_hair_is_noted() {
+    let Some(picture) = compiled("cs_6_0", READS_PICTURE) else { return };
+    let table = u32::from(combed::TABLE);
+    let [strands, normals, directions] = combed::ENTRIES;
+    const WRITES_HAIR: u64 = 0x0c03_80d9_ec64_8626;
+    let data = || Data { srvs: vec![[0, table, strands, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written();
+    let programs = [(WRITES_HAIR, 3, 0, data(), picture.clone()), (0x54, 3, 0, data(), picture)];
+    let objects = [WRITES_HAIR, 0x54].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let Some(mut d) = Desk::new("hair", &programs, &objects) else { return };
+    let whole = d.layout(12, &[(6, strands)], &[(2, normals), (3, directions)], &[]);
+    let without = d.layout(12, &[(6, strands)], &[(2, normals)], &[]);
+    let [hair, other, half] = [(1usize, whole), (2, whole), (1, without)].map(|(object, layout)| {
+        let p = d.m.take(0x130);
+        put(p + 0xe8, layout);
+        put(p + 0x108, [combed::TABLE, 0xff, 0xff, 0xff]);
+        put(p + 0x112, [ROOT_UAV, 1]);
+        put(p + 0x120, object);
+        p
+    });
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 28, 1, 0, 0, UNORDERED, 0u32];
+    let made = [30, 31, 32].map(|record| {
+        let object = api::plain(shape, 0);
+        d.r.textures.of(object, &shape).expect("a texture");
+        d.r.views.own(record, object, &shape, None, record != 30);
+        // (And as the engine's device writes it.)
+        put(d.record(record), crate::render::records::of_object(record != 30, Name::of(object), None, record).expect("room"));
+        object
+    });
+    d.bind(0, 6, d.record(30));
+    d.bind(1, 2, d.record(31));
+    d.bind(1, 3, d.record(32));
+    let mut runs = |program: usize| {
+        d.set(at::PROGRAM, program);
+        d.raise(engine::table_bits(0));
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        combed::noted().map(|all| all.map(|t| t.id))
+    };
+    let off = combed::Combed::want(0);
+    assert_eq!(runs(hair), None, "it is not wanted");
+    drop(off);
+    let _on = combed::Combed::want(1);
+    assert_eq!(runs(half), None, "one of the three is not there");
+    assert_eq!(runs(other), None, "a program of something else");
+    let noted = runs(hair).expect("the three");
+    assert_eq!(noted, made.map(|object| d.r.textures.get(object).unwrap().id));
+    assert_eq!(d.results(1).len(), 1);
+}
+
 /// A pipeline of the test: the console's topology, the pixel program, whether depth is written (else tested: at least as near as what is
 /// there), whether it has bounds.
 fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {

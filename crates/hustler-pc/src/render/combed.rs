@@ -212,7 +212,11 @@ impl Combed {
         self.made = Some(slot);
     }
 
-    pub(super) fn want(how: u64) {
+    /// Turns it on or off for a test, which has it for itself as long as it keeps what this gives.
+    pub(super) fn want(how: u64) -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let alone = lock(&ONE);
         SET.set(how);
+        alone
     }
 }

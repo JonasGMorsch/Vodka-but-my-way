@@ -1680,6 +1680,9 @@ impl Recorder {
             let Some(i) = pipe.roots(self.ctx).and_then(|roots| roots.table_at(combed::TABLE)) else { return };
             let textures = combed::ENTRIES.map(|entry| {
                 let record = self.cell(1, i, entry).record;
+                if record == 0 {
+                    return None;
+                }
                 let (Says::Shader { resource, .. } | Says::Unordered { resource, .. }) = self.r.views.read(record)? else { return None };
                 self.r.textures.get(resource.object)
             });
@@ -1732,11 +1735,6 @@ impl Recorder {
                 r.why("a dispatch LARP_PC_RENDER_SKIP names");
                 return;
             }
-            if let Some(program) = self.program.as_ref().and_then(|(_, p)| p.compute())
-                && combed::wants(program)
-            {
-                self.note_hair(pipe);
-            }
             if pipe == Pipe::Compute && asleep::on() && self.sleeps(indirect, waits) {
                 return;
             }
@@ -1749,6 +1747,12 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
+            }
+            // (What is bound is known from here on.)
+            if let Some(program) = self.program.as_ref().and_then(|(_, p)| p.compute())
+                && combed::wants(program)
+            {
+                self.note_hair(pipe);
             }
             // More groups than a PC promises go in parts, if the program can tell them apart.
             let (most, whose) = self.program.as_ref().map_or((1, 0), |(_, p)| (p.parts, p.whose));
