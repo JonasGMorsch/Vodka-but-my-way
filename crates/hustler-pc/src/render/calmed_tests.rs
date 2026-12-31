@@ -58,7 +58,7 @@ fn a_lock_moves_as_one_and_nothing_else_is_touched() {
         let made = run().expect("a calmed movement");
         let now = whole(&gpu, &made, SIZE);
         let row = (SIZE[0] as usize * 4).next_multiple_of(256);
-        let (mut before, mut after, mut many) = (0.0f64, 0.0f64, 0u32);
+        let (mut before, mut after, mut many, mut worst) = (0.0f64, 0.0f64, 0u32, 0.0f64);
         for (y, x) in (0..SIZE[1] as i32).flat_map(|y| (0..SIZE[0] as i32).map(move |x| (y, x))) {
             let (now, was) = (&now[y as usize * row + x as usize * 4..][..4], &texels[(y as usize * SIZE[0] as usize + x as usize) * 4..][..4]);
             if !inside(x, y) {
@@ -69,6 +69,22 @@ fn a_lock_moves_as_one_and_nothing_else_is_touched() {
             assert!(v.into_iter().all(f32::is_finite), "{v:?} at {x}, {y}");
             let off = |v: [f32; 2]| v.into_iter().zip(MEAN).map(|(v, m)| f64::from(v - m).powi(2)).sum::<f64>();
             assert!(off(v) < 4.0 * 4.0 * 2.0, "{v:?} at {x}, {y}");
+            // The Gauss of all hair around it, as it is written down.
+            let reach = [2, 4, 6][how as usize - 1];
+            let mut sum = [0.0f64; 3];
+            for (b, a) in (-reach..=reach).flat_map(|b| (-reach..=reach).map(move |a| (b, a))) {
+                let (i, j) = (x + a, y + b);
+                if is(i, j) && (i, j) != bad {
+                    let texel = &texels[(j as usize * SIZE[0] as usize + i as usize) * 4..][..4];
+                    let w = (-2.0 / f64::from(reach * reach) * f64::from(a * a + b * b)).exp();
+                    for (sum, v) in sum.iter_mut().zip([number(texel), number(&texel[2..]), 1.0]) {
+                        *sum += w * f64::from(v);
+                    }
+                }
+            }
+            for (v, sum_of) in v.into_iter().zip(sum) {
+                worst = worst.max((f64::from(v) - sum_of / sum[2]).abs());
+            }
             if (x, y) != bad && (x, y) != (100, 100) {
                 before += off([number(was), number(&was[2..])]);
                 after += off(v);
@@ -76,7 +92,8 @@ fn a_lock_moves_as_one_and_nothing_else_is_touched() {
             }
         }
         let [before, after] = [before, after].map(|e| (e / f64::from(many)).sqrt());
-        println!("{how}: off the mean by {before:.2} -> {after:.2} pixels");
+        println!("{how}: off the mean by {before:.2} -> {after:.2} pixels; at most {worst:.4} off what is meant");
+        assert!(worst < 0.01, "{how}: {worst} pixels off the mean that is meant");
         spreads.push(after / before);
     }
     assert!(spreads[0] < 0.45 && spreads[1] < spreads[0] && spreads[2] < spreads[1] && spreads[2] < 0.15, "{spreads:?}");
