@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
 use super::super::between;
+use super::super::combed;
 use super::super::fidelityfx::{self as ffx, Dispatch, Library, Upscaler};
 use super::super::textures::Tex;
 use super::*;
@@ -231,7 +232,16 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
         }
         let Some(ctx) = recorded_by(s, wants.list as usize) else { return missed("nobody records the list it is to go to") };
         let resources = textures.each_ref().map(|t| t.as_ref().map(|t| t.resource.clone()));
-        let all: Vec<_> = textures.iter().flatten().cloned().collect();
+        let hair = combed::noted();
+        let all: Vec<_> = textures.iter().flatten().chain(hair.iter().flatten()).cloned().collect();
+        // Hair is combed in the engine's queue: the next frame writes what it reads again.
+        let mut combs = std::mem::take(&mut upscaler.combed);
+        let mut comb = |list: &_, camera: Option<&between::Camera>| {
+            let (eye, colour, hair) = (camera?.eye(wants.near_far, wants.angle)?, resources[0].as_ref()?, hair.as_ref()?);
+            let sight = combed::Sight { eye, angle: wants.angle, aspect: wants.output[0] as f32 / wants.output[1].max(1) as f32 };
+            // SAFETY: an open list in the engine's queue; the textures are at home in it and outlive it, as all do that lists use.
+            unsafe { combs.before(&fsr.device, list, colour, hair.each_ref().map(|t| &t.resource), wants.render, sight) }
+        };
         let mut answer = None;
         let generates = between::maker().is_some();
         if !generates {
@@ -250,6 +260,9 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
                         &lent,
                         |list| {
                             let camera = between::Camera::now(fsr.base);
+                            if let Some(picture) = comb(list, camera.as_ref()) {
+                                given.borrow_mut()[0] = Some(picture);
+                            }
                             match between::note(&fsr.device, &*s.r.lists, list, [depth, motion], &wants, k.made_with, camera) {
                                 Ok([depth, motion]) => {
                                     let mut own = given.borrow_mut();
@@ -276,7 +289,11 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
                 // SAFETY: the engine's call: this thread has the context. The textures outlive the list, as all do that lists use.
                 unsafe {
                     r.aside(&all, |list| {
-                        answer = Some(upscaler.record(&wants, list, &resources, f32::from_bits(SHARPNESS.load(Relaxed))));
+                        let mut given = resources.clone();
+                        if let Some(picture) = comb(list, between::Camera::now(fsr.base).as_ref()) {
+                            given[0] = Some(picture);
+                        }
+                        answer = Some(upscaler.record(&wants, list, &given, f32::from_bits(SHARPNESS.load(Relaxed))));
                         if let (true, Some(ffx::DONE), [_, Some(depth), Some(motion), ..]) = (generates, answer, &resources) {
                             let camera = between::Camera::now(fsr.base);
                             if let Err(why) = between::note(&fsr.device, &*s.r.lists, list, [depth, motion], &wants, k.made_with, camera) {
@@ -287,6 +304,7 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
                 };
             });
         }
+        upscaler.combed = combs;
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
             let of = |t: &Option<Arc<Tex>>| t.as_ref().map_or("-".into(), |t| format!("{}x{} f{}", t.title.width, t.title.height, t.format));

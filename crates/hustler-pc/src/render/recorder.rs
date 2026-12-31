@@ -31,6 +31,7 @@ use super::fast::Map;
 use super::asleep;
 use super::kept::Kept;
 use super::clock;
+use super::combed;
 use super::crash;
 use super::created;
 use super::live::Live;
@@ -1669,6 +1670,25 @@ impl Recorder {
         }
     }
 
+    /// Notes what a program that writes the surface of hair works with ([`combed`]).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn note_hair(&mut self, pipe: Pipe) {
+        // SAFETY: the caller's: the records are the engine's, bound now.
+        unsafe {
+            let Some(i) = pipe.roots(self.ctx).and_then(|roots| roots.table_at(combed::TABLE)) else { return };
+            let textures = combed::ENTRIES.map(|entry| {
+                let record = self.cell(1, i, entry).record;
+                let (Says::Shader { resource, .. } | Says::Unordered { resource, .. }) = self.r.views.read(record)? else { return None };
+                self.r.textures.get(resource.object)
+            });
+            if let [Some(strands), Some(normals), Some(directions)] = textures {
+                combed::note([strands, normals, directions]);
+            }
+        }
+    }
+
     /// See [`Self::dispatch`].
     ///
     /// # Safety
@@ -1711,6 +1731,11 @@ impl Recorder {
             if !skipped().is_empty() && self.program.as_ref().is_some_and(|(_, p)| skips(skipped(), &p.names())) {
                 r.why("a dispatch LARP_PC_RENDER_SKIP names");
                 return;
+            }
+            if let Some(program) = self.program.as_ref().and_then(|(_, p)| p.compute())
+                && combed::wants(program)
+            {
+                self.note_hair(pipe);
             }
             if pipe == Pipe::Compute && asleep::on() && self.sleeps(indirect, waits) {
                 return;

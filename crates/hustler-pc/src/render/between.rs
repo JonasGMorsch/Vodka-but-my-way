@@ -315,7 +315,7 @@ impl Camera {
     }
 
     /// Where the eye is, if this is the camera an upscaler was told of with these planes and this angle (radians).
-    fn eye(&self, near_far: [f32; 2], angle: f32) -> Option<Eye> {
+    pub(super) fn eye(&self, near_far: [f32; 2], angle: f32) -> Option<Eye> {
         let row = |i: usize| [self.rows[i][0], self.rows[i][1], self.rows[i][2]];
         let [right, up, back, at] = [0, 1, 2, 3].map(row);
         let dot = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();

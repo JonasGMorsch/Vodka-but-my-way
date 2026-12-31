@@ -2,116 +2,114 @@
 //
 //   dxc -T cs_6_6 -E main -O3 -Fo combed.dxil combed.hlsl
 //
-// The engine thins strands out by dice, pixel by pixel and frame by frame, and leaves the rest to its console's upscaler. Another has little of the frames before
-// while hair moves, and shows the dice. Here every pixel of hair (stencil & 7 == 5) is blended with its neighbours along the strand, in the small picture. The
-// direction is that in which the picture changes least, over 25 pixels around it: strands run straight for long, dice do not. What is no hair is as it was.
-#define ROOT "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants = 6, b0)"
+// The engine draws hair by numbers: which strand a pixel shows, by dice where a strand is thinner than a pixel. Programs behind that write each such pixel's
+// surface, with the direction of its strand, for the light on hair. Here each pixel of hair, and each beside one, takes the mean along that direction: of the
+// hair, of what is behind it, and of how much of the line is hair. So dice become strands one can see through. All else is copied.
+#define ROOT "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants = 20, b0), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_POINT, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP)"
 
 cbuffer C : register(b0) {
-    uint first;             // of four views: the picture, the marks, the motion, what is written
-    uint width, height;
-    uint moving;            // 1: only as far as it moves
-    float2 motion_scale;    // to pixels
+    uint first;             // of five views: the picture, the strands' numbers, the normals, the directions, what is written
+    uint width, height, unused;
+    float2 opens;           // how much wider than its distance the view is, turned around: across, up
+    float2 unused2;
+    float4 right, up, ahead;
 };
+SamplerState nearest : register(s0);
 
-static const int MARGIN = 12, SIDE = 32, CELLS = 15;
-groupshared float4 seen[SIDE * SIDE];       // the picture around the group; w: 1 where it is hair
-groupshared float3 changes[CELLS * CELLS];  // of cells of 4 x 4 pixels, two apart: across squared, down squared, both
-groupshared float3 across_them[CELLS * 8];  // those, gathered sideways for each column of the group
-groupshared uint any_hair;
+static const int REACH = 3;
+static const float ALONG = 1.5;
 
-// A Gauss of 4 pixels, half a pixel off the middle and on.
-static const float NEAR[13] = {
-    0.9922179, 0.9321025, 0.8225776, 0.6819408, 0.5310960, 0.3885581, 0.2670518, 0.1724216, 0.1045790, 0.0595873, 0.0318948, 0.0160377, 0.0075757
-};
-float near(int cell, int p) {
-    int n = abs(4 * cell + 3 - 2 * p) / 2;
-    return n < 13 ? NEAR[n] : 0;
+static Texture2D<float4> picture = ResourceDescriptorHeap[first];
+static Texture2D<uint2> strands = ResourceDescriptorHeap[first + 1];
+static Texture2D<float4> normals = ResourceDescriptorHeap[first + 2];
+static Texture2D<float4> directions = ResourceDescriptorHeap[first + 3];
+
+bool is_hair(int2 p) { return strands.Load(int3(p, 0)).x != 0; }
+
+// The direction of a strand in the picture. The normal: 24 bits, an octahedron of 12 and 12. The strand is across it: the smaller of its two parts along two axes
+// made of the normal, which of them that is, and their signs.
+float2 direction(int2 p) {
+    uint3 b = uint3(normals.Load(int3(p, 0)).yzw * 255 + 0.5);
+    uint bits = b.x | b.y << 8 | b.z << 16;
+    float2 o = float2(bits >> 12, bits & 4095) * (2.0 / 4095) - 1;
+    float3 n = float3(o, 1 - abs(o.x) - abs(o.y));
+    float fold = max(-n.z, 0);
+    n.xy += select(n.xy >= 0, -fold, fold);
+    n = normalize(n);
+    float2 packed = directions.Load(int3(p, 0)).xy;
+    uint says = uint(packed.y * 255 + 0.5) >> 4;
+    float small = packed.x * 0.70710678, large = sqrt(max(1 - small * small, 0));
+    float2 along = (says & 1) ? float2(small, large) : float2(large, small);
+    along = select(bool2(says & 4, says & 2), -along, along);
+    float s = n.z >= 0 ? 1 : -1, k = 1 / (s + n.z);
+    float3 t = along.x * float3(n.x * n.x * k - s, n.x * n.y * k, n.x) + along.y * float3(s * n.x * n.y * k, s * n.y * n.y * k - 1, s * n.y);
+    float3 seen = float3(dot(t, right.xyz), dot(t, up.xyz), -dot(t, ahead.xyz));
+    float2 at = (float2(p) + 0.5) / float2(width, height) * 2 - 1;
+    float2 d = float2(opens.x * seen.x + at.x * seen.z, -(opens.y * seen.y - at.y * seen.z)) * float2(width, height);
+    return d * rsqrt(max(dot(d, d), 1e-20));
 }
 
-float4 cached(int2 p) { return seen[p.y * SIDE + p.x]; }
+struct Sums { float4 hair, behind; };
 
-// The mean of the hair of 2 x 2 pixels, as an eye has light; y: whether there is any.
-float2 grey(int2 p) {
-    float2 sum = 0;
-    for (int i = 0; i < 4; ++i) {
-        float4 c = cached(p + int2(i & 1, i >> 1));
-        sum += c.w * float2(sqrt(max(dot(c.xyz, float3(0.2126, 0.7152, 0.0722)), 0)), 1);
-    }
-    return float2(sum.x / max(sum.y, 1), sum.y);
+void add(inout Sums sums, int2 p, float w) {
+    float3 c = picture.Load(int3(clamp(p, 0, int2(width, height) - 1), 0)).xyz;
+    // (By its bits: a compiler may take a comparison to be always true.)
+    if (any((asuint(c) & 0x7fffffff) >= 0x7f800000)) return;
+    if (is_hair(p)) sums.hair += w * float4(c, 1); else sums.behind += w * float4(c, 1);
 }
 
 [RootSignature(ROOT)]
 [numthreads(8, 8, 1)]
-void main(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint3 own : SV_GroupThreadID, uint n : SV_GroupIndex) {
-    Texture2D<float4> picture = ResourceDescriptorHeap[first];
-    Texture2D<uint2> marks = ResourceDescriptorHeap[first + 1];
-    Texture2D<float2> motion = ResourceDescriptorHeap[first + 2];
-    RWTexture2D<float4> to = ResourceDescriptorHeap[first + 3];
-    int2 last = int2(width, height) - 1, corner = int2(group.xy) * 8 - MARGIN;
-    bool inside = all(id.xy < uint2(width, height));
-    float4 here = picture.Load(int3(id.xy, 0));
-    // (By its bits: a compiler may take a comparison to be always true.)
-    bool sound = all((asuint(here.xyz) & 0x7fffffff) < 0x7f800000);
-    bool hair = inside && sound && (marks.Load(int3(id.xy, 0)).y & 7) == 5;
-
-    if (n == 0) any_hair = 0;
-    GroupMemoryBarrierWithGroupSync();
-    if (hair) InterlockedOr(any_hair, 1);
-    GroupMemoryBarrierWithGroupSync();
-    if (any_hair == 0) {
-        if (inside) to[id.xy] = here;
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(id.xy >= uint2(width, height))) return;
+    RWTexture2D<float4> to = ResourceDescriptorHeap[first + 4];
+    float4 here = picture.Load(int3(p, 0));
+    // Hair among the nine around it: four times four pixels, one of each on it.
+    float2 size = 1 / float2(width, height), corner = float2(p) * size;
+    uint4 a = strands.GatherRed(nearest, corner), b = strands.GatherRed(nearest, corner + float2(size.x, 0));
+    uint4 c = strands.GatherRed(nearest, corner + float2(0, size.y)), d = strands.GatherRed(nearest, corner + size);
+    if (all((a | b | c | d) == 0)) {
+        to[p] = here;
         return;
     }
 
-    for (uint i = n; i < SIDE * SIDE; i += 64) {
-        int2 p = corner + int2(i % SIDE, i / SIDE);
-        bool there = all(p >= 0) && all(p <= last);
-        float3 c = there ? picture.Load(int3(p, 0)).xyz : 0;
-        bool is = there && (marks.Load(int3(p, 0)).y & 7) == 5 && all((asuint(c) & 0x7fffffff) < 0x7f800000);
-        seen[i] = is ? float4(c, 1) : 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    for (uint k = n; k < CELLS * CELLS; k += 64) {
-        int2 p = int2(k % CELLS, k / CELLS) * 2;
-        float2 a = grey(p), b = grey(p + int2(2, 0)), c = grey(p + int2(0, 2)), d = grey(p + 2);
-        float x = b.x + d.x - a.x - c.x, y = c.x + d.x - a.x - b.x;
-        changes[k] = min(min(a.y, b.y), min(c.y, d.y)) > 0 ? float3(x * x, y * y, x * y) : 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    for (uint c = n; c < CELLS * 8; c += 64) {
-        float3 sum = 0;
-        for (int u = 0; u < CELLS; ++u) sum += near(u, int(c % 8) + MARGIN) * changes[c / 8 * CELLS + u];
-        across_them[c] = sum;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (!hair) {
-        if (inside) to[id.xy] = here;
-        return;
-    }
-    int2 p = int2(own.xy) + MARGIN;
-    float3 sum = 0;
-    for (int v = 0; v < CELLS; ++v) sum += near(v, p.y) * across_them[v * 8 + own.x];
-    float apart = sum.x - sum.y, spread = sqrt(apart * apart + 4 * sum.z * sum.z), sure = spread / max(sum.x + sum.y, 1e-12);
-    // (The way of the greatest change, turned by a quarter.)
-    float2 across = apart >= 0 ? float2(apart + spread, 2 * sum.z) : float2(2 * sum.z, spread - apart);
-    float2 way = float2(-across.y, across.x) * rsqrt(max(dot(across, across), 1e-20));
-
-    float4 all_of = float4(here.xyz, 1);
-    for (int s = 1; s <= 3; ++s) {
-        float w = exp(-float(s * s) / 4.5);
-        for (int side = -1; side <= 1; side += 2) {
-            float2 q = float2(p) + way * float(s * side), f = frac(q);
-            int2 o = int2(floor(q));
-            // (w of each is nought where there is no hair: that has no part in it.)
-            all_of += w * lerp(lerp(cached(o), cached(o + int2(1, 0)), f.x), lerp(cached(o + int2(0, 1)), cached(o + 1), f.x), f.y);
+    // One line for all strands around it: as lines, which have no front, by twice their angle.
+    float2 lines = 0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            int2 q = p + int2(x, y);
+            if (!is_hair(q)) continue;
+            float2 v = direction(q);
+            lines += exp(-float(x * x + y * y) / 1.3) * float2(v.x * v.x - v.y * v.y, 2 * v.x * v.y);
         }
     }
-    float much = smoothstep(0.02, 0.12, sure);
-    if (moving != 0) {
-        float2 m = motion.Load(int3(id.xy, 0)) * motion_scale;
-        much *= smoothstep(0.25, 2, length(m));
+    float l = length(lines);
+    float2 twice = l > 1e-6 ? lines / l : float2(-1, 0);
+    // (Half of an angle.)
+    float2 way = twice.x > -0.5 ? normalize(float2(1 + twice.x, twice.y)) : normalize(float2(twice.y, 1 - twice.x));
+
+    Sums sums = (Sums)0;
+    add(sums, p, 1);
+    for (int k = 1; k <= REACH; ++k) {
+        float w = exp(-0.5 * float(k * k) / (ALONG * ALONG));
+        for (int side = -1; side <= 1; side += 2) {
+            float2 q = float2(p) + way * float(k * side), f = frac(q);
+            int2 o = int2(floor(q));
+            add(sums, o, w * (1 - f.x) * (1 - f.y));
+            add(sums, o + int2(1, 0), w * f.x * (1 - f.y));
+            add(sums, o + int2(0, 1), w * (1 - f.x) * f.y);
+            add(sums, o + int2(1, 1), w * f.x * f.y);
+        }
     }
-    to[id.xy] = float4(lerp(here.xyz, all_of.xyz / all_of.w, much), here.w);
+    if (sums.hair.w < 1e-3) {
+        to[p] = here;
+        return;
+    }
+    float share = sums.hair.w / (sums.hair.w + sums.behind.w);
+    float3 hair = sums.hair.xyz / sums.hair.w;
+    // (What is no hair keeps its own colour behind the strands: it stays as sharp as it is.)
+    bool sound = all((asuint(here.xyz) & 0x7fffffff) < 0x7f800000);
+    float3 behind = !is_hair(p) && sound ? here.xyz : sums.behind.xyz / max(sums.behind.w, 1e-6);
+    to[p] = float4(sums.behind.w < 1e-3 ? hair : lerp(behind, hair, share), here.w);
 }

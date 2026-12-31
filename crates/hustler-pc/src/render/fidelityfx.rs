@@ -360,7 +360,7 @@ pub(super) struct Upscaler {
     made_with: (u32, [u32; 2], [u32; 2]),
     intels: Option<Beside>,
     by_intel: bool,
-    /// Hair is combed before it, whoever makes the picture larger.
+    /// Hair is combed before it, whoever makes the picture larger ([`Combed::before`]).
     pub(super) combed: Combed,
 }
 
@@ -445,17 +445,6 @@ impl Upscaler {
     /// # Safety
     /// The textures are there until the card is through with the list.
     pub(super) unsafe fn record(&mut self, engines: &Dispatch, list: &ID3D12GraphicsCommandList7, textures: &[Option<ID3D12Resource>; TEXTURES], sharpness: f32) -> u32 {
-        // SAFETY: the caller's; it goes with this upscaler.
-        let combed = unsafe { self.combed.before(&self.device, engines, list, textures) };
-        let mut own;
-        let textures = match combed {
-            Some(picture) => {
-                own = textures.clone();
-                own[0] = Some(picture);
-                &own
-            }
-            None => textures,
-        };
         if intel_upscaler::wanted() {
             let (flags, render, output) = self.made_with;
             let of = intel_upscaler::For { flags, exposure: textures[3].is_some(), render, output };

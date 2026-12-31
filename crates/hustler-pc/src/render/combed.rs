@@ -1,23 +1,71 @@
-//! Hair, combed before the upscaler: `LARP_PC_COMBED=1` (live), 2: only as far as it moves, 0 or nothing: not.
+//! Hair, combed before the upscaler: `LARP_PC_COMBED=1` (live); 0 or nothing: not.
 //!
 //! The engine draws strands that are thinner than a pixel by dice, anew with every frame, and leaves it to its console's upscaler to make soft hair of that. AMD's
 //! and Intel's do so while hair is still; when it swings they have little of the frames before, and the dice show as grain. So the picture they are given has
-//! each pixel of hair blended with its neighbours along the strand (`shaders/combed.hlsl`). The engine's own picture stays as it is.
+//! hair blended along its strands (`shaders/combed.hlsl`). The engine's own picture stays as it is.
+//!
+//! Which way a strand runs is not guessed from the picture (that was wrong for half of the hair, and made thick wavy ropes of it): the programs that write
+//! the surface of hair (`CS_ResolveToGBufferTiled_0` to `_7`) write that too, for the light. What they write into is noted as they are recorded ([`note`]). In a
+//! frame without them there is nothing to do.
 //!
 //! It is made on a thread of its own when it is first asked for; until then, and when anything is missing, the upscaler gets what the engine gave.
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::fidelityfx::{Dispatch, TEXTURES};
-use super::intel_upscaler::turn;
+use super::fidelityfx::Eye;
 use super::live::Live;
+use super::screen::{Use, barrier};
+use super::submit::lock;
+use super::textures::Tex;
 
 const CODE: &[u8] = include_bytes!("../../shaders/combed.dxil");
 /// The views of so many frames, one behind the other: the card is through with the first before it is its turn again.
 const FRAMES: u32 = 8;
-const VIEWS: u32 = 4;
+const VIEWS: u32 = 5;
+/// Pictures by turns: the upscaler may still read the one of the frame before.
+const PICTURES: usize = 2;
+
+/// The programs that write the surface of hair.
+const WRITERS: [u64; 8] = [
+    0x1c81_6562_6a58_1de4,
+    0x0ccc_1487_7cbe_c21e,
+    0xa83a_0864_ccef_9b67,
+    0x7383_50c1_a01b_713a,
+    0xd240_837d_597c_e9d1,
+    0xf7fe_cc64_e2b9_8ed5,
+    0x0c03_80d9_ec64_8626,
+    0x54bc_c847_8432_ba15,
+];
+/// Where all of them have the strands' numbers, the normals and the directions: the table and the entries.
+pub(super) const TABLE: u8 = 1;
+pub(super) const ENTRIES: [u32; 3] = [3, 11, 10];
+
+/// Those of the frame that is recorded.
+static NOTED: Mutex<Option<[Arc<Tex>; 3]>> = Mutex::new(None);
+
+/// Whether what this compute program works with is wanted.
+pub(super) fn wants(program: u64) -> bool {
+    WRITERS.contains(&program) && wanted() != 0
+}
+
+pub(super) fn note(textures: [Arc<Tex>; 3]) {
+    *lock(&NOTED) = Some(textures);
+}
+
+/// What was noted since the last time.
+pub(super) fn noted() -> Option<[Arc<Tex>; 3]> {
+    lock(&NOTED).take()
+}
+
+/// How the camera of a frame sees.
+#[derive(Clone, Copy)]
+pub(super) struct Sight {
+    pub(super) eye: Eye,
+    /// From the lowest to the highest it sees, radians, and the width by the height.
+    pub(super) angle: f32,
+    pub(super) aspect: f32,
+}
 
 static SET: Live = Live::new("LARP_PC_COMBED");
 
@@ -31,7 +79,7 @@ struct Made {
     state: ID3D12PipelineState,
     heap: ID3D12DescriptorHeap,
     step: u32,
-    picture: ID3D12Resource,
+    pictures: [ID3D12Resource; PICTURES],
     like: (u64, u32, i32),
 }
 
@@ -70,7 +118,7 @@ impl Made {
                 state: state.map_err(failed("its program"))?,
                 heap: device.CreateDescriptorHeap(&heap).map_err(failed("its views"))?,
                 step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
-                picture: super::screen::texture_to_write(device, like)?,
+                pictures: [super::screen::texture_to_write(device, like)?, super::screen::texture_to_write(device, like)?],
                 like,
             })
         }
@@ -86,16 +134,22 @@ pub(super) struct Combed {
 }
 
 impl Combed {
-    /// Records it, if it is wanted and there, and gives the picture for the upscaler. The list has other heaps and another program then.
+    /// Records it, if it is wanted and there, and gives the picture for the upscaler: at home. The list has other heaps and another program then.
     ///
     /// # Safety
-    /// The list is open; its textures are at home, are there again afterwards, and live until the card is through with it, as this does.
-    pub(super) unsafe fn before(&mut self, device: &ID3D12Device, engines: &Dispatch, list: &ID3D12GraphicsCommandList7, textures: &[Option<ID3D12Resource>; TEXTURES]) -> Option<ID3D12Resource> {
-        let how = wanted();
-        if how == 0 {
+    /// The list is open and of a queue that draws; the textures are at home, of `render` or larger, and live until the card is through with it, as this does.
+    pub(super) unsafe fn before(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        colour: &ID3D12Resource,
+        hair: [&ID3D12Resource; 3],
+        render: [u32; 2],
+        sight: Sight,
+    ) -> Option<ID3D12Resource> {
+        if wanted() == 0 {
             return None;
         }
-        let [Some(colour), Some(depth), Some(motion), ..] = textures else { return None };
         let made = self.made.get_or_insert_with(|| {
             let (slot, size, device) = (Arc::new(OnceLock::new()), like(colour), device.clone());
             let to = slot.clone();
@@ -114,53 +168,36 @@ impl Combed {
                 return None;
             }
         };
-        // The marks are the second plane of the depth.
-        let marks = match DXGI_FORMAT(like(depth).2) {
-            DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
-            DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_X24_TYPELESS_G8_UINT,
-            _ => return None,
-        };
-        let size = engines.render;
-        let holds = |t: &ID3D12Resource| like(t).0 >= u64::from(size[0]) && like(t).1 >= size[1];
-        if like(colour) != made.like || size.contains(&0) || ![colour, depth, motion].into_iter().all(holds) {
+        let holds = |t: &ID3D12Resource| like(t).0 >= u64::from(render[0]) && like(t).1 >= render[1];
+        let opens = 1.0 / (sight.angle / 2.0).tan();
+        if like(colour) != made.like || render.contains(&0) || !holds(colour) || !hair.into_iter().all(holds) || !opens.is_finite() || !(sight.aspect > 0.0) {
             return None;
         }
         self.turn = (self.turn + 1) % FRAMES;
-        let first = self.turn * VIEWS;
-        let view = |format, plane| D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: format,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: plane, ..Default::default() } },
-        };
-        let [x, y] = engines.motion_scale.map(|s| if s == 0.0 { 1.0 } else { s });
-        let words = [first, size[0], size[1], u32::from(how == 2), x.to_bits(), y.to_bits()];
-        let lent = [
-            (colour, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            (depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            (motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            (&made.picture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ];
+        let (first, picture) = (self.turn * VIEWS, &made.pictures[self.turn as usize % PICTURES]);
+        let axis = |[x, y, z]: [f32; 3]| [x.to_bits(), y.to_bits(), z.to_bits(), 0];
+        let mut words = vec![first, render[0], render[1], 0, (opens / sight.aspect).to_bits(), opens.to_bits(), 0, 0];
+        words.extend([sight.eye.right, sight.eye.up, sight.eye.forward].into_iter().flat_map(axis));
         // SAFETY: the caller's; views of textures that are there, in places no list of the card's reads any more; our own root signature, with these numbers.
         unsafe {
             let start = made.heap.GetCPUDescriptorHandleForHeapStart();
             let at = |n: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (first + n) as usize * made.step as usize };
-            device.CreateShaderResourceView(colour, None, at(0));
-            device.CreateShaderResourceView(depth, Some(&view(marks, 1)), at(1));
-            device.CreateShaderResourceView(motion, None, at(2));
-            device.CreateUnorderedAccessView(&made.picture, None, None, at(3));
-            turn(list, &lent, false);
+            for (n, texture) in (0..).zip([colour].into_iter().chain(hair)) {
+                device.CreateShaderResourceView(texture, None, at(n));
+            }
+            device.CreateUnorderedAccessView(picture, None, None, at(VIEWS - 1));
+            barrier(list, picture, Use::Home, Use::Written);
             list.SetDescriptorHeaps(&[Some(made.heap.clone())]);
             list.SetComputeRootSignature(&made.signature);
             list.SetPipelineState(&made.state);
             list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-            turn(list, &lent, true);
+            list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
+            barrier(list, picture, Use::Written, Use::Home);
         }
         if !std::mem::replace(&mut self.said, true) {
-            tracing::info!("PC renderer: hair is combed before the upscaler, {}x{} (LARP_PC_COMBED)", size[0], size[1]);
+            tracing::warn!("PC renderer: hair is combed along its strands before the upscaler, {}x{} (LARP_PC_COMBED)", render[0], render[1]);
         }
-        Some(made.picture.clone())
+        Some(picture.clone())
     }
 }
 
