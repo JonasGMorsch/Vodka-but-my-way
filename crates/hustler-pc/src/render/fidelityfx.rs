@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
 use windows::core::{HSTRING, Interface, PCSTR};
 
+use super::calmed::Calmed;
 use super::combed::Combed;
 use super::fidelityfx_faster as faster;
 use super::intel_upscaler::{self, Beside};
@@ -362,6 +363,8 @@ pub(super) struct Upscaler {
     by_intel: bool,
     /// Hair is combed before it, whoever makes the picture larger ([`Combed::before`]).
     pub(super) combed: Combed,
+    /// So is its movement calmed ([`Calmed::before`]).
+    pub(super) calmed: Calmed,
 }
 
 // SAFETY: the library's object, used by one thread at a time (there is no way to it without `&mut`).
@@ -407,7 +410,7 @@ impl Upscaler {
             DONE => return Err(FAILED),
             failed => return Err(failed),
         }
-        let mut upscaler = Upscaler { library, handle, missed: false, name: String::new(), device: device.clone(), made_with: (create.flags, create.render, create.output), intels: None, by_intel: false, combed: Combed::default() };
+        let mut upscaler = Upscaler { library, handle, missed: false, name: String::new(), device: device.clone(), made_with: (create.flags, create.render, create.output), intels: None, by_intel: false, combed: Combed::default(), calmed: Calmed::default() };
         let mut ask = Provider { header: Header::of(GET_PROVIDER), id: 0, name: std::ptr::null() };
         // SAFETY: a question about the context just made; the name is the library's for good.
         upscaler.name = unsafe { if (library.query)(&raw mut upscaler.handle, &raw mut ask.header) == DONE { text(ask.name) } else { "?".into() } };

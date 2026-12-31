@@ -246,6 +246,12 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
             // SAFETY: an open list in the engine's queue; the textures are at home in it and outlive it, as all do that lists use.
             unsafe { combs.before(&fsr.device, list, colour, hair.each_ref().map(|t| &t.resource), wants.render, sight) }
         };
+        let mut calms = std::mem::take(&mut upscaler.calmed);
+        let mut calm = |list: &_| {
+            let (movement, hair) = (resources[2].as_ref()?, hair.as_ref()?);
+            // SAFETY: as above.
+            unsafe { calms.before(&fsr.device, list, movement, &hair[0].resource) }
+        };
         let mut answer = None;
         let generates = between::maker().is_some();
         if !generates {
@@ -267,7 +273,8 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
                             if let Some(picture) = comb(list, camera.as_ref()) {
                                 given.borrow_mut()[0] = Some(picture);
                             }
-                            match between::note(&fsr.device, &*s.r.lists, list, [depth, motion], &wants, k.made_with, camera) {
+                            let calmed = calm(list);
+                            match between::note(&fsr.device, &*s.r.lists, list, [depth, calmed.as_ref().unwrap_or(motion)], &wants, k.made_with, camera) {
                                 Ok([depth, motion]) => {
                                     let mut own = given.borrow_mut();
                                     (own[1], own[2]) = (Some(depth), Some(motion));
@@ -297,8 +304,11 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
                         if let Some(picture) = comb(list, between::Camera::now(fsr.base).as_ref()) {
                             given[0] = Some(picture);
                         }
+                        if let Some(movement) = calm(list) {
+                            given[2] = Some(movement);
+                        }
                         answer = Some(upscaler.record(&wants, list, &given, f32::from_bits(SHARPNESS.load(Relaxed))));
-                        if let (true, Some(ffx::DONE), [_, Some(depth), Some(motion), ..]) = (generates, answer, &resources) {
+                        if let (true, Some(ffx::DONE), [_, Some(depth), Some(motion), ..]) = (generates, answer, &given) {
                             let camera = between::Camera::now(fsr.base);
                             if let Err(why) = between::note(&fsr.device, &*s.r.lists, list, [depth, motion], &wants, k.made_with, camera) {
                                 s.r.why(&format!("frame generation: {why}"));
@@ -308,7 +318,7 @@ extern "system" fn dispatch(context: *mut *const Kept, desc: *const c_void) -> u
                 };
             });
         }
-        upscaler.combed = combs;
+        (upscaler.combed, upscaler.calmed) = (combs, calms);
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
             let of = |t: &Option<Arc<Tex>>| t.as_ref().map_or("-".into(), |t| format!("{}x{} f{}", t.title.width, t.title.height, t.format));

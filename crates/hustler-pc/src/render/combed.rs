@@ -21,12 +21,12 @@ use super::textures::Tex;
 
 const CODE: &[u8] = include_bytes!("../../shaders/combed.dxil");
 /// The views of so many frames, one behind the other: the card is through with the first before it is its turn again.
-const FRAMES: u32 = 8;
+pub(super) const FRAMES: u32 = 8;
 const VIEWS: u32 = 5;
 /// How far along a strand, in pixels to either side, and the Gauss there: shorter shows more of the dice, longer less of fine light and dark.
 const LENGTHS: [(u32, f32); 3] = [(3, 1.5), (6, 3.0), (10, 5.0)];
 /// Pictures by turns: the upscaler may still read the one of the frame before.
-const PICTURES: usize = 2;
+pub(super) const PICTURES: usize = 2;
 
 /// The programs that write the surface of hair.
 const WRITERS: [u64; 8] = [
@@ -48,7 +48,7 @@ static NOTED: Mutex<Option<[Arc<Tex>; 3]>> = Mutex::new(None);
 
 /// Whether what this compute program works with is wanted.
 pub(super) fn wants(program: u64) -> bool {
-    WRITERS.contains(&program) && wanted() != 0
+    WRITERS.contains(&program) && (wanted() != 0 || super::calmed::wanted() != 0)
 }
 
 pub(super) fn note(textures: [Arc<Tex>; 3]) {
@@ -76,13 +76,14 @@ fn wanted() -> u64 {
     SET.get().unwrap_or(0)
 }
 
-struct Made {
-    signature: ID3D12RootSignature,
-    state: ID3D12PipelineState,
-    heap: ID3D12DescriptorHeap,
+/// A program of ours with its views, and the pictures it writes.
+pub(super) struct Made {
+    pub(super) signature: ID3D12RootSignature,
+    pub(super) state: ID3D12PipelineState,
+    pub(super) heap: ID3D12DescriptorHeap,
     step: u32,
-    pictures: [ID3D12Resource; PICTURES],
-    like: (u64, u32, i32),
+    pub(super) pictures: [ID3D12Resource; PICTURES],
+    pub(super) like: (u64, u32, i32),
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -90,28 +91,35 @@ unsafe impl Send for Made {}
 // SAFETY: as above.
 unsafe impl Sync for Made {}
 
-fn like(texture: &ID3D12Resource) -> (u64, u32, i32) {
+pub(super) fn like(texture: &ID3D12Resource) -> (u64, u32, i32) {
     // SAFETY: a plain query.
     let desc = unsafe { texture.GetDesc() };
     (desc.Width, desc.Height, desc.Format.0)
 }
 
 impl Made {
-    fn new(device: &ID3D12Device, like: (u64, u32, i32)) -> Result<Made, String> {
+    /// Where a view of its heap is written.
+    pub(super) fn at(&self, view: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: a plain query.
+        let start = unsafe { self.heap.GetCPUDescriptorHandleForHeapStart() };
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + view as usize * self.step as usize }
+    }
+
+    pub(super) fn new(device: &ID3D12Device, code: &[u8], views: u32, like: (u64, u32, i32)) -> Result<Made, String> {
         let failed = |what: &'static str| move |e: windows::core::Error| format!("{what}: {e}");
         // SAFETY: plain creations; a program of ours, with its root signature in it.
         unsafe {
-            let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE).map_err(failed("its root signature"))?;
+            let signature: ID3D12RootSignature = device.CreateRootSignature(0, code).map_err(failed("its root signature"))?;
             let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: CODE.as_ptr().cast(), BytecodeLength: CODE.len() },
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             };
             let state = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
             std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
             let heap = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: FRAMES * VIEWS,
+                NumDescriptors: FRAMES * views,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             };
@@ -157,7 +165,7 @@ impl Combed {
         let made = self.made.get_or_insert_with(|| {
             let (slot, size, device) = (Arc::new(OnceLock::new()), like(colour), device.clone());
             let to = slot.clone();
-            let make = move || drop(to.set(Made::new(&device, size)));
+            let make = move || drop(to.set(Made::new(&device, CODE, VIEWS, size)));
             if std::thread::Builder::new().name("pc-combed".into()).spawn(make).is_err() {
                 let _ = slot.set(Err("no thread for it".into()));
             }
@@ -184,12 +192,10 @@ impl Combed {
         words.extend([sight.eye.right, sight.eye.up, sight.eye.forward].into_iter().flat_map(axis));
         // SAFETY: the caller's; views of textures that are there, in places no list of the card's reads any more; our own root signature, with these numbers.
         unsafe {
-            let start = made.heap.GetCPUDescriptorHandleForHeapStart();
-            let at = |n: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (first + n) as usize * made.step as usize };
             for (n, texture) in (0..).zip([colour].into_iter().chain(hair)) {
-                device.CreateShaderResourceView(texture, None, at(n));
+                device.CreateShaderResourceView(texture, None, made.at(first + n));
             }
-            device.CreateUnorderedAccessView(picture, None, None, at(VIEWS - 1));
+            device.CreateUnorderedAccessView(picture, None, None, made.at(first + VIEWS - 1));
             barrier(list, picture, Use::Home, Use::Written);
             list.SetDescriptorHeaps(&[Some(made.heap.clone())]);
             list.SetComputeRootSignature(&made.signature);
@@ -210,7 +216,7 @@ impl Combed {
     /// Has it made, and waits.
     pub(super) fn now(&mut self, device: &ID3D12Device, of: &ID3D12Resource) {
         let slot = Arc::new(OnceLock::new());
-        let made = Made::new(device, like(of));
+        let made = Made::new(device, CODE, VIEWS, like(of));
         assert!(made.is_ok(), "{:?}", made.err());
         let _ = slot.set(made);
         self.made = Some(slot);

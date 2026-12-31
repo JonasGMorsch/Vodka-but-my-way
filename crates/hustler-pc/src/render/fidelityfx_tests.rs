@@ -582,6 +582,9 @@ mod intels;
 #[path = "combed_tests.rs"]
 mod combing;
 
+#[path = "calmed_tests.rs"]
+mod calming;
+
 #[path = "fidelityfx_passes.rs"]
 mod passes;
 
