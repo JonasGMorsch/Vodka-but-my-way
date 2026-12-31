@@ -30,6 +30,7 @@ pub(crate) mod clock;
 pub(crate) mod compiled;
 mod calmed;
 mod combed;
+mod guessed;
 mod crash;
 mod driver;
 mod driver_profile;

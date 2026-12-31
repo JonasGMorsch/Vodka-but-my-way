@@ -585,6 +585,9 @@ mod combing;
 #[path = "calmed_tests.rs"]
 mod calming;
 
+#[path = "guessed_tests.rs"]
+mod guessing;
+
 #[path = "fidelityfx_passes.rs"]
 mod passes;
 

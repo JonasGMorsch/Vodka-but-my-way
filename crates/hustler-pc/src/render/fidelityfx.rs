@@ -17,6 +17,7 @@ use windows::core::{HSTRING, Interface, PCSTR};
 use super::calmed::Calmed;
 use super::combed::Combed;
 use super::fidelityfx_faster as faster;
+use super::guessed::Guessed;
 use super::intel_upscaler::{self, Beside};
 
 /// What the functions answer.
@@ -365,6 +366,7 @@ pub(super) struct Upscaler {
     pub(super) combed: Combed,
     /// So is its movement calmed ([`Calmed::before`]).
     pub(super) calmed: Calmed,
+    guessed: Guessed,
 }
 
 // SAFETY: the library's object, used by one thread at a time (there is no way to it without `&mut`).
@@ -410,7 +412,7 @@ impl Upscaler {
             DONE => return Err(FAILED),
             failed => return Err(failed),
         }
-        let mut upscaler = Upscaler { library, handle, missed: false, name: String::new(), device: device.clone(), made_with: (create.flags, create.render, create.output), intels: None, by_intel: false, combed: Combed::default(), calmed: Calmed::default() };
+        let mut upscaler = Upscaler { library, handle, missed: false, name: String::new(), device: device.clone(), made_with: (create.flags, create.render, create.output), intels: None, by_intel: false, combed: Combed::default(), calmed: Calmed::default(), guessed: Guessed::default() };
         let mut ask = Provider { header: Header::of(GET_PROVIDER), id: 0, name: std::ptr::null() };
         // SAFETY: a question about the context just made; the name is the library's for good.
         upscaler.name = unsafe { if (library.query)(&raw mut upscaler.handle, &raw mut ask.header) == DONE { text(ask.name) } else { "?".into() } };
@@ -448,6 +450,17 @@ impl Upscaler {
     /// # Safety
     /// The textures are there until the card is through with the list.
     pub(super) unsafe fn record(&mut self, engines: &Dispatch, list: &ID3D12GraphicsCommandList7, textures: &[Option<ID3D12Resource>; TEXTURES], sharpness: f32) -> u32 {
+        // SAFETY: the caller's; it goes with this upscaler.
+        let combed = unsafe { self.guessed.before(&self.device, engines, list, textures) };
+        let mut own;
+        let textures = match combed {
+            Some(picture) => {
+                own = textures.clone();
+                own[0] = Some(picture);
+                &own
+            }
+            None => textures,
+        };
         if intel_upscaler::wanted() {
             let (flags, render, output) = self.made_with;
             let of = intel_upscaler::For { flags, exposure: textures[3].is_some(), render, output };

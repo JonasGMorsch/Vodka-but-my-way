@@ -48,7 +48,7 @@ static NOTED: Mutex<Option<[Arc<Tex>; 3]>> = Mutex::new(None);
 
 /// Whether what this compute program works with is wanted.
 pub(super) fn wants(program: u64) -> bool {
-    WRITERS.contains(&program) && (wanted() != 0 || super::calmed::wanted() != 0)
+    WRITERS.contains(&program) && (!matches!(wanted(), 0 | GUESSED) || super::calmed::wanted() != 0)
 }
 
 pub(super) fn note(textures: [Arc<Tex>; 3]) {
@@ -69,10 +69,13 @@ pub(super) struct Sight {
     pub(super) aspect: f32,
 }
 
+/// This much of the switch asks for [`guessed`](super::guessed) instead.
+pub(super) const GUESSED: u64 = 4;
+
 static SET: Live = Live::new("LARP_PC_COMBED");
 
 /// How it is wanted now.
-fn wanted() -> u64 {
+pub(super) fn wanted() -> u64 {
     SET.get().unwrap_or(0)
 }
 
@@ -158,7 +161,7 @@ impl Combed {
         sight: Sight,
     ) -> Option<ID3D12Resource> {
         let how = wanted();
-        if how == 0 {
+        if matches!(how, 0 | GUESSED) {
             return None;
         }
         let (reach, along) = LENGTHS[(how as usize - 1).min(LENGTHS.len() - 1)];
