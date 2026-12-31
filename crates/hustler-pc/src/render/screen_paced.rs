@@ -151,6 +151,7 @@ impl Show {
         let began = Instant::now();
         self.chain.present()?;
         late::part(late::Part::Present, began);
+        late::presented(began.elapsed());
         let shown = self.chain.intel.as_mut().map_or(Ok(1), Intel::after_present);
         steps::came(both, *shown.as_ref().unwrap_or(&1));
         told.and(shown)
