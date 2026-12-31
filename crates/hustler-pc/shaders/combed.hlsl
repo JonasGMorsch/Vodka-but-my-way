@@ -9,15 +9,14 @@
 
 cbuffer C : register(b0) {
     uint first;             // of five views: the picture, the strands' numbers, the normals, the directions, what is written
-    uint width, height, unused;
+    uint width, height;
+    uint reach;             // pixels along a strand to either side
     float2 opens;           // how much wider than its distance the view is, turned around: across, up
-    float2 unused2;
+    float along;            // the Gauss along it, in pixels
+    float unused;
     float4 right, up, ahead;
 };
 SamplerState nearest : register(s0);
-
-static const int REACH = 3;
-static const float ALONG = 1.5;
 
 static Texture2D<float4> picture = ResourceDescriptorHeap[first];
 static Texture2D<uint2> strands = ResourceDescriptorHeap[first + 1];
@@ -91,8 +90,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     Sums sums = (Sums)0;
     add(sums, p, 1);
-    for (int k = 1; k <= REACH; ++k) {
-        float w = exp(-0.5 * float(k * k) / (ALONG * ALONG));
+    for (int k = 1; k <= int(reach); ++k) {
+        float w = exp(-0.5 * float(k * k) / (along * along));
         for (int side = -1; side <= 1; side += 2) {
             float2 q = float2(p) + way * float(k * side), f = frac(q);
             int2 o = int2(floor(q));

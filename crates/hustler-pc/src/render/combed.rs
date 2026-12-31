@@ -1,4 +1,4 @@
-//! Hair, combed before the upscaler: `LARP_PC_COMBED=1` (live); 0 or nothing: not.
+//! Hair, combed before the upscaler: `LARP_PC_COMBED=1`, `2` or `3` (live): over 3, 6 or 10 pixels to either side; 0 or nothing: not.
 //!
 //! The engine draws strands that are thinner than a pixel by dice, anew with every frame, and leaves it to its console's upscaler to make soft hair of that. AMD's
 //! and Intel's do so while hair is still; when it swings they have little of the frames before, and the dice show as grain. So the picture they are given has
@@ -23,6 +23,8 @@ const CODE: &[u8] = include_bytes!("../../shaders/combed.dxil");
 /// The views of so many frames, one behind the other: the card is through with the first before it is its turn again.
 const FRAMES: u32 = 8;
 const VIEWS: u32 = 5;
+/// How far along a strand, in pixels to either side, and the Gauss there: shorter shows more of the dice, longer less of fine light and dark.
+const LENGTHS: [(u32, f32); 3] = [(3, 1.5), (6, 3.0), (10, 5.0)];
 /// Pictures by turns: the upscaler may still read the one of the frame before.
 const PICTURES: usize = 2;
 
@@ -147,9 +149,11 @@ impl Combed {
         render: [u32; 2],
         sight: Sight,
     ) -> Option<ID3D12Resource> {
-        if wanted() == 0 {
+        let how = wanted();
+        if how == 0 {
             return None;
         }
+        let (reach, along) = LENGTHS[(how as usize - 1).min(LENGTHS.len() - 1)];
         let made = self.made.get_or_insert_with(|| {
             let (slot, size, device) = (Arc::new(OnceLock::new()), like(colour), device.clone());
             let to = slot.clone();
@@ -176,7 +180,7 @@ impl Combed {
         self.turn = (self.turn + 1) % FRAMES;
         let (first, picture) = (self.turn * VIEWS, &made.pictures[self.turn as usize % PICTURES]);
         let axis = |[x, y, z]: [f32; 3]| [x.to_bits(), y.to_bits(), z.to_bits(), 0];
-        let mut words = vec![first, render[0], render[1], 0, (opens / sight.aspect).to_bits(), opens.to_bits(), 0, 0];
+        let mut words = vec![first, render[0], render[1], reach, (opens / sight.aspect).to_bits(), opens.to_bits(), along.to_bits(), 0];
         words.extend([sight.eye.right, sight.eye.up, sight.eye.forward].into_iter().flat_map(axis));
         // SAFETY: the caller's; views of textures that are there, in places no list of the card's reads any more; our own root signature, with these numbers.
         unsafe {

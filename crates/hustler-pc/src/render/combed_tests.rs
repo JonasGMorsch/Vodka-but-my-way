@@ -123,38 +123,43 @@ fn hair_is_blended_along_its_strands_and_nothing_else_is_touched() {
     let off = Combed::want(0);
     assert!(s.comb(SIZE, 1).is_none(), "it is not wanted");
     drop(off);
-    let _on = Combed::want(1);
-    let made = s.comb(SIZE, 1).expect("a combed picture");
-    let is = whole(&s.gpu, &made, SIZE);
-    let texel = 8usize;
-    let row = (SIZE[0] as usize * texel).next_multiple_of(256);
-    let number = |b: &[u8]| {
-        let h = u16::from_le_bytes([b[0], b[1]]);
-        if h & 0x7FFF == 0 { 0.0 } else { f32::from_bits((u32::from(h & 0x7FFF) << 13) + 0x3800_0000) }
-    };
-    let (mut before, mut after, mut many) = (0.0f64, 0.0f64, 0u32);
-    for (y, x) in (0..SIZE[1] as i32).flat_map(|y| (0..SIZE[0] as i32).map(move |x| (y, x))) {
-        let n = (y as u32 * SIZE[0] + x as u32) as usize;
-        let (now, was) = (&is[y as usize * row + x as usize * texel..][..texel], &s.texels[n * texel..][..texel]);
-        assert_eq!(now[6..8], was[6..8], "the fourth value at {x}, {y}");
-        let beside = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (x + a, y + b))).any(|(x, y)| {
-            x >= 0 && y >= 0 && x < SIZE[0] as i32 && y < SIZE[1] as i32 && s.drawn[(y as u32 * SIZE[0] + x as u32) as usize]
-        });
-        if !beside {
-            assert_eq!(now, was, "at {x}, {y} there is no hair");
-            continue;
+    let mut errors = Vec::new();
+    for how in 1..=3 {
+        let _on = Combed::want(how);
+        let made = s.comb(SIZE, 1).expect("a combed picture");
+        let is = whole(&s.gpu, &made, SIZE);
+        let texel = 8usize;
+        let row = (SIZE[0] as usize * texel).next_multiple_of(256);
+        let number = |b: &[u8]| {
+            let h = u16::from_le_bytes([b[0], b[1]]);
+            if h & 0x7FFF == 0 { 0.0 } else { f32::from_bits((u32::from(h & 0x7FFF) << 13) + 0x3800_0000) }
+        };
+        let (mut before, mut after, mut many) = (0.0f64, 0.0f64, 0u32);
+        for (y, x) in (0..SIZE[1] as i32).flat_map(|y| (0..SIZE[0] as i32).map(move |x| (y, x))) {
+            let n = (y as u32 * SIZE[0] + x as u32) as usize;
+            let (now, was) = (&is[y as usize * row + x as usize * texel..][..texel], &s.texels[n * texel..][..texel]);
+            assert_eq!(now[6..8], was[6..8], "the fourth value at {x}, {y}");
+            let beside = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (x + a, y + b))).any(|(x, y)| {
+                x >= 0 && y >= 0 && x < SIZE[0] as i32 && y < SIZE[1] as i32 && s.drawn[(y as u32 * SIZE[0] + x as u32) as usize]
+            });
+            if !beside {
+                assert_eq!(now, was, "at {x}, {y} there is no hair");
+                continue;
+            }
+            assert!(number(now).is_finite() && number(now) < 1.1, "{} at {x}, {y}", number(now));
+            if n != bad && x > HAIR[0] + 16 && x < HAIR[2] - 16 && y > HAIR[1] + 16 && y < HAIR[3] - 16 {
+                let soft = f64::from(strand(x, y).0);
+                before += (f64::from(number(was)) - soft).powi(2);
+                after += (f64::from(number(now)) - soft).powi(2);
+                many += 1;
+            }
         }
-        assert!(number(now).is_finite() && number(now) < 1.1, "{} at {x}, {y}", number(now));
-        if n != bad && x > HAIR[0] + 16 && x < HAIR[2] - 16 && y > HAIR[1] + 16 && y < HAIR[3] - 16 {
-            let soft = f64::from(strand(x, y).0);
-            before += (f64::from(number(was)) - soft).powi(2);
-            after += (f64::from(number(now)) - soft).powi(2);
-            many += 1;
-        }
+        let [before, after] = [before, after].map(|e| (e / f64::from(many)).sqrt());
+        println!("{how}: error against soft hair {before:.3} -> {after:.3}");
+        errors.push(after / before);
     }
-    let [before, after] = [before, after].map(|e| (e / f64::from(many)).sqrt());
-    println!("error against soft hair {before:.3} -> {after:.3}");
-    assert!(after < 0.55 * before, "{before} -> {after}");
+    // (Strands as straight as these are the better for more of it.)
+    assert!(errors[0] < 0.55 && errors[1] < errors[0] && errors[2] < errors[1], "{errors:?}");
 }
 
 /// What it costs (a measurement).
@@ -164,15 +169,17 @@ fn what_combing_takes() {
     const DRAWN: [u32; 2] = [1920, 1080];
     for (name, hair) in [("no hair", [0, 0, 8, 8]), ("a head as close as can be", [700, 200, 1140, 800]), ("hair everywhere", [0, 0, 1920, 1080])] {
         let Some(mut s) = scene(DRAWN, hair, None) else { return };
-        let _on = Combed::want(1);
-        let mut took = [f64::MAX; 2];
-        for _ in 0..5 {
-            for (n, took) in [100u32, 300].into_iter().zip(&mut took) {
-                let begun = std::time::Instant::now();
-                s.comb(DRAWN, n);
-                *took = took.min(begun.elapsed().as_secs_f64() * 1000.0);
+        for how in 1..=3 {
+            let _on = Combed::want(how);
+            let mut took = [f64::MAX; 2];
+            for _ in 0..5 {
+                for (n, took) in [100u32, 300].into_iter().zip(&mut took) {
+                    let begun = std::time::Instant::now();
+                    s.comb(DRAWN, n);
+                    *took = took.min(begun.elapsed().as_secs_f64() * 1000.0);
+                }
             }
+            println!("{name}, {how}: {:.3} ms a frame", (took[1] - took[0]) / 200.0);
         }
-        println!("{name}: {:.3} ms a frame", (took[1] - took[0]) / 200.0);
     }
 }
