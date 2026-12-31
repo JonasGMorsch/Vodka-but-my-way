@@ -109,6 +109,28 @@ pub(crate) fn ask(scale: Option<f32>) {
     }
 }
 
+/// Something else that can only change where the title makes all its pictures anew: whether it wants to, and what does it, on the title's thread with
+/// nothing on the way to the card.
+pub struct Remade {
+    pub waits: fn() -> bool,
+    pub change: fn(),
+}
+
+static OTHERS: std::sync::Mutex<Vec<Remade>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether it can: not without [`install`]'s hooks (`LARP_PC_SCALE_LIVE=0`).
+pub fn at_remaking(other: Remade) -> bool {
+    let can = REQUEST.load(Acquire) != 0;
+    if can {
+        OTHERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(other);
+    }
+    can
+}
+
+fn others_wait() -> bool {
+    OTHERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|o| (o.waits)())
+}
+
 /// The title is about to ask for its sizes, with nothing on the way to the card.
 fn taken() -> Option<Instant> {
     let (had, wants) = SCALE.take()?;
@@ -128,6 +150,7 @@ fn taken() -> Option<Instant> {
 }
 
 extern "system" fn sizes() {
+    OTHERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|o| (o.waits)()).for_each(|o| (o.change)());
     let began = taken();
     // SAFETY: the title's function, stored before this one could be called; it takes nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(O_SIZES.load(Acquire)) };
@@ -141,7 +164,7 @@ extern "system" fn sizes() {
 extern "system" fn begins(token: u64) -> u64 {
     crate::render::late::posted(token);
     // (Every change has the title give up all its pictures: the next one waits until most of those are gone.)
-    if SCALE.waits() && crate::render::pictures_given_up() < crate::settings::GIVEN_UP {
+    if (SCALE.waits() || others_wait()) && crate::render::pictures_given_up() < crate::settings::GIVEN_UP {
         // SAFETY: the title's own byte, which its code sets in the same way.
         unsafe { (REQUEST.load(Relaxed) as *mut u8).write_volatile(1) };
     }

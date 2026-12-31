@@ -1383,15 +1383,15 @@ fn on(name: &str) -> bool {
 /// each as long as the last, the processor does not: left to itself it is late with one frame and early with the next, and what moves in the
 /// picture moves by those steps. Held to the card's steps it is even, and the picture is of a moment closer to when it is seen.
 fn in_step() -> Option<u64> {
-    static AHEAD: OnceLock<Option<u64>> = OnceLock::new();
+    static AHEAD: super::live::Live = super::live::Live::new("LARP_PC_RENDER_EVEN");
     // (As it is unless somebody says otherwise: `0` is off.)
-    *AHEAD.get_or_init(|| std::env::var("LARP_PC_RENDER_EVEN").map_or(Some(1), |v| v.trim().parse().ok()).filter(|&n| n != 0))
+    Some(AHEAD.get().unwrap_or(1)).filter(|&n| n != 0)
 }
 
 /// Every present waits for the screen's refresh (`LARP_VSYNC=1`).
 fn wants_refresh() -> bool {
-    static WANTS: OnceLock<bool> = OnceLock::new();
-    *WANTS.get_or_init(|| on("LARP_VSYNC"))
+    static WANTS: super::live::Live = super::live::Live::new("LARP_VSYNC");
+    WANTS.get() == Some(1)
 }
 
 fn flags(tears: bool) -> DXGI_SWAP_CHAIN_FLAG {

@@ -166,6 +166,9 @@ impl Opt {
             When::Now | When::Reset if self.held().is_some() => {
                 When::Start("raw reflections keep DLSS and Ray Reconstruction on while they run")
             }
+            When::Now if self.def.target == Target::FullReflections && !FULL_REFLECTIONS_LIVE.load(Ordering::Relaxed) => {
+                When::Start("the title's quality table is changed at the start")
+            }
             When::Now if self.waits_for_xess() => When::Start("XeSS frame generation is chosen at startup"),
             w => w,
         }
@@ -257,6 +260,13 @@ static RAW_FROM: AtomicU8 = AtomicU8::new(0);
 const RAW_FROM_VARIABLE: u8 = 1;
 /// The settings file has them on, whether or not the variable wins over it.
 const RAW_FROM_FILE: u8 = 2;
+
+/// Full-detail reflections can change while the title runs.
+static FULL_REFLECTIONS_LIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn full_reflections_live() {
+    FULL_REFLECTIONS_LIVE.store(true, Ordering::Relaxed);
+}
 
 /// Whether reflections are asked for at full detail at every quality level.
 pub fn full_reflections() -> bool {

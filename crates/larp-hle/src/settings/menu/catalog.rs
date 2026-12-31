@@ -522,7 +522,8 @@ options! {
             "Softens the grainy edges of ray-traced lamp shadows. Only works with Ray-traced local shadows on Medium or \
              higher. Costs some FPS. Applies after a restart."),
         "full_reflections" => row("Full-detail reflections",
-            "Reflections in water and glass look sharper. Costs some FPS. Applies after a restart."),
+            "Reflections on surfaces and glass look sharper. Costs some FPS. Water keeps its own detail. With the usual \
+             renderer it applies after a restart."),
         "draw_scale" => row("Draw distance",
             "How far away objects and grass keep their detail. Below 100%, the game also hides more small objects.")
             .slider(),

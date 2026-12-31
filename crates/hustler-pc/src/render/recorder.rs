@@ -834,8 +834,8 @@ fn peek<T: Copy>(place: usize) -> T {
 
 /// Far windows are drawn when the card has worked out which there are (`LARP_PC_WINDOW_WAIT=0`: as the engine asks for it, without).
 fn waits_for_windows() -> bool {
-    static WAITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WAITS.get_or_init(|| !std::env::var("LARP_PC_WINDOW_WAIT").is_ok_and(|v| v.trim() == "0"))
+    static WAITS: super::live::Live = super::live::Live::new("LARP_PC_WINDOW_WAIT");
+    WAITS.get() != Some(0)
 }
 
 /// Whether what paints a film's bars is left out for a picture and a depth of these sizes. The engine draws it behind the upscaler, in texels of the

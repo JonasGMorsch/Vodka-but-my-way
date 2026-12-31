@@ -8,6 +8,11 @@
 //! no other cost of Ultra's, no code of the title's and no shader changed. The switches were
 //! found by Beer and came by way of larp-more-better and @freyandere (VODKA #5090).
 
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+
+use hustler_pc::render::live::Live;
+use hustler_pc::scale::{Remade, at_remaking};
+
 pub(super) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub(super) const TABLE: u32 = 0x06b4_d760;
 const ROW: usize = 0x100;
@@ -43,45 +48,114 @@ pub(super) fn repair(table: &mut [u8]) -> bool {
     true
 }
 
-/// A level's three switches for the half grid, one for each kind of surface.
+/// A level's three switches for the half grid: ordinary surfaces, glass, water.
 const HALF_GRID: usize = 0x20;
-const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
-const FULL: [u8; 12] = [0; 12];
+type Grids = [u8; 12];
+const HALF: Grids = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+const FULL: Grids = [0; 12];
+/// The full grid for all but the water. The title's own full grid leaves water without any reflection: its tiles
+/// (`CS_Tiling_Generate_Water`, 5e7cd6d3) are listed for the last pass (`CS_TemporalResolve2_Water`, 9a33a94e) on the
+/// half grid only, and that pass is the one that writes them. On the full grid it is sent for no tiles, the rays
+/// before it are traced for nothing, and by night a swamp is black (12/30/2026, seen in two frames of an RX 6800).
+/// Consoles do not trace at Ultra.
+const WATER_WORKS: Grids = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
 
-/// The places in `table` to write [`FULL`] over [`HALF`]: every level below Ultra. None if a
-/// level is not as shipped.
-fn half_grids(table: &[u8]) -> Option<[usize; 3]> {
-    let at = |row: usize| row * ROW + HALF_GRID;
-    let is = |row: usize, grid: [u8; 12]| table.get(at(row)..at(row) + grid.len()) == Some(&grid[..]);
-    ((0..3).all(|row| is(row, HALF)) && is(3, FULL)).then_some([at(0), at(1), at(2)])
+fn at(row: usize) -> usize {
+    row * ROW + HALF_GRID
 }
 
-/// Has reflections traced on the full grid at every level, if the option asks
-/// (`full_reflections`, `LARP_FULL_REFLECTIONS`) and the title is the one we know.
+/// Whether the four levels' switches are as shipped.
+fn shipped(table: &[u8]) -> bool {
+    let is = |row: usize, grids: Grids| table.get(at(row)..at(row) + grids.len()) == Some(&grids[..]);
+    (0..3).all(|row| is(row, HALF)) && is(3, FULL)
+}
+
+/// `LARP_PC_WATER_FULL=1`: the title's own full grid for water too, to see the fault again.
+static WATER_FULL: Live = Live::new("LARP_PC_WATER_FULL");
+
+/// What is wanted: bit 0 full detail at every level, bit 1 the water as the title has it.
+fn wanted() -> u8 {
+    u8::from(larp_hle::settings::full_reflections()) | u8::from(WATER_FULL.get() == Some(1)) << 1
+}
+
+/// The switches of a level for that.
+fn of(row: usize, wanted: u8) -> Grids {
+    match (row == 3 || wanted & 1 != 0, wanted & 2 != 0) {
+        (false, _) => HALF,
+        (true, false) => WATER_WORKS,
+        (true, true) => FULL,
+    }
+}
+
+/// Where the table is mapped (0: left as it is), and what its switches stand for now.
+static START: AtomicUsize = AtomicUsize::new(0);
+static NOW: AtomicU8 = AtomicU8::new(0);
+
+/// # Safety
+/// `start` is the mapped table, whose switches stand as `from` gives them; the title does not read it now.
+unsafe fn write(start: usize, from: impl Fn(usize) -> Grids, wanted: u8) -> Result<(), String> {
+    for row in 0..4 {
+        let (old, new) = (from(row), of(row, wanted));
+        if old != new {
+            // SAFETY: by contract; the bytes are compared. (One level alone may change: each is whole by itself.)
+            unsafe { larp_loader::patch_data(start + at(row), &old, &new) }.map_err(|e| format!("{e} ({})", std::io::Error::last_os_error()))?;
+        }
+    }
+    NOW.store(wanted, Relaxed);
+    Ok(())
+}
+
+/// Has the water keep the grid it works on at Ultra, and reflections traced on the full grid at every level if the
+/// option asks (`full_reflections`, `LARP_FULL_REFLECTIONS`), if the title is the one we know. The option can change
+/// while the title runs where a renderer makes the title's pictures anew ([`hustler_pc::scale`]).
 ///
 /// # Safety
 /// `base` is the title's mapped image with the hash `hash`; none of its threads runs yet.
 pub(super) unsafe fn full_reflections(hash: &str, base: usize) {
     // Raw reflections have the full grid at every level already.
-    if !larp_hle::settings::full_reflections() || larp_hle::beer::armed() {
+    if larp_hle::beer::armed() {
         return;
     }
+    let wanted = wanted();
     if hash != BUILD {
-        tracing::warn!("reflections: full detail is not known for this game version");
+        if wanted & 1 != 0 {
+            tracing::warn!("reflections: full detail is not known for this game version");
+        }
         return;
     }
     let start = base + TABLE as usize;
     // SAFETY: the table is in the image, by contract; nothing writes it.
-    let places = half_grids(unsafe { std::slice::from_raw_parts(start as *const u8, SIZE) });
-    let Some(places) = places else {
+    if !shipped(unsafe { std::slice::from_raw_parts(start as *const u8, SIZE) }) {
         tracing::warn!("reflections: unrecognized quality table, left as it is");
         return;
-    };
-    // One level alone may change: each is whole by itself.
+    }
     // SAFETY: as above.
-    match places.iter().try_for_each(|at| unsafe { larp_loader::patch_data(start + at, &HALF, &FULL) }) {
-        Ok(()) => tracing::info!("reflections: full detail at every quality level"),
-        Err(e) => tracing::warn!("reflections: full detail not set at every level: {e} ({})", std::io::Error::last_os_error()),
+    match unsafe { write(start, |row| if row < 3 { HALF } else { FULL }, wanted) } {
+        Ok(()) => {
+            START.store(start, Relaxed);
+            tracing::info!("reflections: water keeps the grid it works on{}", if wanted & 1 != 0 { "; the rest has full detail at every quality level" } else { "" });
+        }
+        Err(e) => tracing::warn!("reflections: the grids are not set at every level: {e}"),
+    }
+}
+
+/// The option can be changed while the title runs from here on, if the renderer can.
+pub(crate) fn goes_live() {
+    if START.load(Relaxed) != 0 && at_remaking(Remade { waits: || wanted() != NOW.load(Relaxed), change }) {
+        larp_hle::settings::full_reflections_live();
+    }
+}
+
+/// On the title's thread, before it makes its pictures anew.
+fn change() {
+    let (now, wanted) = (NOW.load(Relaxed), wanted());
+    // SAFETY: the table was as [`write`] left it; the thread that reads it is this one.
+    match unsafe { write(START.load(Relaxed), |row| of(row, now), wanted) } {
+        Ok(()) => tracing::info!("reflections: full detail {}{}", if wanted & 1 != 0 { "on" } else { "off" }, if wanted & 2 != 0 { ", the water's too" } else { "" }),
+        Err(e) => {
+            tracing::warn!("reflections: the grids stay: {e}");
+            NOW.store(wanted, Relaxed);
+        }
     }
 }
 
@@ -90,23 +164,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_detail_changes_only_the_half_grids_below_ultra() {
+    fn full_detail_never_takes_the_water_s_grid() {
         let mut table = fixture();
-        assert_eq!(half_grids(&table), None, "not as shipped");
+        assert!(!shipped(&table), "not as shipped");
         for row in 0..4 {
-            let at = row * ROW + HALF_GRID;
-            table[at..at + 12].copy_from_slice(if row < 3 { &HALF } else { &FULL });
+            table[at(row)..at(row) + 12].copy_from_slice(if row < 3 { &HALF } else { &FULL });
         }
-        assert_eq!(half_grids(&table), Some([0x20, 0x120, 0x220]));
-        assert_eq!(half_grids(&table[..SIZE - ROW]), None);
+        assert!(shipped(&table) && !shipped(&table[..SIZE - ROW]));
         for row in 0..4 {
             let mut other = table;
-            other[row * ROW + HALF_GRID + 4] ^= 1;
-            assert_eq!(half_grids(&other), None, "level {row}");
+            other[at(row) + 4] ^= 1;
+            assert!(!shipped(&other), "level {row}");
         }
+        for (wanted, below, ultra) in [(0, HALF, WATER_WORKS), (1, WATER_WORKS, WATER_WORKS), (2, HALF, FULL), (3, FULL, FULL)] {
+            assert_eq!([0, 1, 2, 3].map(|row| of(row, wanted)), [below, below, below, ultra], "{wanted}");
+        }
+        // Water is the third.
+        assert_eq!((WATER_WORKS[..8].iter().sum::<u8>(), WATER_WORKS[8]), (0, 1));
         // The ranges repaired above are elsewhere, in either order.
-        assert!(repair(&mut table));
-        assert_eq!(half_grids(&table), Some([0x20, 0x120, 0x220]));
+        assert!(repair(&mut table) && shipped(&table));
     }
 
     fn fixture() -> [u8; SIZE] {
