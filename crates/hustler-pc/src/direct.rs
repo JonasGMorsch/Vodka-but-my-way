@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 pub use crate::render::Places;
-pub use crate::settings::{Told, Wishes};
+pub use crate::settings::{Textures, Told, Wishes};
 pub use crate::system::{Game, Messages};
 
 /// Takes the low addresses the renderer will want ([`crate::render::space::reserve_low`]): first of all in the process, if it draws directly.
@@ -95,4 +95,9 @@ pub unsafe fn install(hash: &str, base: usize, info: &larp_pe::ImageInfo, places
         crate::render::install(base, places)?;
         crate::system::install(base, info, game)
     }
+}
+
+/// Whether what the player says of the game's textures counts while it runs. After [`install`].
+pub fn textures_live() -> bool {
+    crate::render::samplers_go_live()
 }

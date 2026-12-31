@@ -23,6 +23,22 @@ pub struct Wishes {
     /// Pictures in even steps where the engine cannot keep its rate.
     pub evenly: bool,
     pub whole_screen: bool,
+    pub textures: Textures,
+}
+
+/// How the game's textures are read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Textures {
+    /// How much of its upscaler's bias they get: all of it less so many levels, or none ([`crate::render`], `samplers.rs`).
+    pub bias_less: Option<f32>,
+    /// Surfaces seen at a slant with 16 samples, else as the engine wants it.
+    pub slanted: bool,
+}
+
+impl Default for Textures {
+    fn default() -> Self {
+        Self { bias_less: None, slanted: true }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +105,12 @@ pub(crate) fn output() -> Option<(u32, u32)> {
 /// (Seen from before the first [`look`] too: the engine's size is set before it runs.)
 pub(crate) fn drawn_part() -> Option<f32> {
     TOLD.get().and_then(|t| (t.wishes)().drawn_part)
+}
+
+/// (Seen from before the first [`look`] too: the first samplers are made then.)
+pub(crate) fn textures() -> Textures {
+    let seen = LAST.lock().unwrap_or_else(PoisonError::into_inner).map(|w| w.textures);
+    seen.or_else(|| TOLD.get().map(|t| (t.wishes)().textures)).unwrap_or_default()
 }
 
 /// AMD's upscaler, always: Intel's stands beside it ([`crate::render`]'s `intel_upscaler`), and this renderer has no other of V7's.

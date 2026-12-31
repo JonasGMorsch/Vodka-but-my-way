@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Error, Result};
-use hustler_pc::direct::{self, Game, Told, Wishes};
+use hustler_pc::direct::{self, Game, Textures, Told, Wishes};
 use larp_game::settings::{SETTINGS, Target};
 use larp_hle::settings::stands_at;
 
@@ -28,6 +28,8 @@ pub fn compiles() -> Option<Result<()>> {
 
 /// The settings file, the variables and the F10 menu, as the renderer takes them.
 fn wishes() -> Wishes {
+    // (No picture's: the title's code. It is looked at as often.)
+    crate::hooks::aim_vignette_turns();
     static RATE: std::sync::OnceLock<Option<Target>> = std::sync::OnceLock::new();
     let rate = *RATE.get_or_init(|| SETTINGS.iter().find(|s| s.key == "frame_rate").map(|s| s.target));
     Wishes {
@@ -39,6 +41,15 @@ fn wishes() -> Wishes {
         most: rate.and_then(stands_at).filter(|&v| v > 0.0).map(|v| v.round() as u32),
         evenly: larp_gpu::frame::frame_pacing(),
         whole_screen: stands_at(Target::DisplayMode) != Some(0.0),
+        textures: Textures {
+            // ("sharp", which is the default, "soft", "off".)
+            bias_less: match stands_at(Target::TextureSharpness) {
+                Some(1.0) => Some(1.0),
+                Some(2.0) => None,
+                _ => Some(0.0),
+            },
+            slanted: stands_at(Target::AnisotropicFiltering) != Some(0.0),
+        },
     }
 }
 
@@ -83,7 +94,6 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
         marks: larp_gpu::marks_known(),
         fsr_version: larp_gpu::fsr::version_picked,
         around_turn: |turn| crate::title_opt::small_cuts::frame_heaps_flip(turn),
-        texture_bias: larp_gpu::upscaler_bias_less(),
         intel_computes: larp_gpu::xefg::lists_for_compute,
         anti_lag: hustler_pc::render::anti_lag::AntiLag { tick: larp_gpu::antilag::lent_tick, ends: larp_gpu::antilag::lent_ends, shows: larp_gpu::antilag::lent_shows },
         panels: larp_gpu::overlay::direct::over,
@@ -102,9 +112,10 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
     });
     larp_gpu::overlay::direct::holds_from(direct::holds);
     larp_gpu::dlssfg::live_from(generation);
-    larp_hle::settings::upscaler_live();
     larp_gpu::pager::room_from(direct::room_left);
     direct::card().map_err(Error::msg)?;
     // SAFETY: the image is of the build `hash` names, mapped for good, and none of its code runs yet.
-    unsafe { direct::install(hash, image.base(), image.info(), &places, told, game) }.map_err(Error::msg)
+    unsafe { direct::install(hash, image.base(), image.info(), &places, told, game) }.map_err(Error::msg)?;
+    larp_hle::settings::radeon_native(direct::textures_live());
+    Ok(())
 }

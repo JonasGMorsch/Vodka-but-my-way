@@ -3,6 +3,7 @@
 //! It describes one in the console's words, which name the fields of the card there, and has 16 bytes for it, into which a description of the PC's
 //! does not fit. So what is written there is a number: which one of those made so far it is.
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -18,41 +19,92 @@ pub(super) type Record = [u32; 4];
 pub(super) type Desc = [u32; 13];
 
 pub(super) struct Samplers {
-    numbers: Numbers<Desc>,
+    /// What the engine described, and behind it what it wants added to the level a second time.
+    numbers: Numbers<[u32; 14]>,
+    /// The [`How`] they are made with now.
+    how: AtomicU64,
+}
+
+/// What the player says of the game's textures. It can change while the game runs: the numbers stay, and what they stand for is made anew.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct How {
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
     /// [`second_bias`].
     second: Option<f32>,
 }
 
+impl How {
+    fn asked() -> How {
+        How { finer: finer(), second: second_bias() }
+    }
+
+    /// (No bias is a number that is none.)
+    fn bits(self) -> u64 {
+        u64::from(self.second.unwrap_or(f32::NAN).to_bits()) | u64::from(self.finer.0) << 32 | u64::from(self.finer.1) << 40
+    }
+
+    fn of(bits: u64) -> How {
+        let second = f32::from_bits(bits as u32);
+        How { finer: ((bits >> 32) as u32 & 0xFF, bits >> 40 & 1 != 0), second: (!second.is_nan()).then_some(second) }
+    }
+}
+
 impl Samplers {
     pub(super) fn new() -> Samplers {
-        Samplers { numbers: Numbers::new(ROOM), finer: finer(), second: second_bias() }
+        let how = How::asked();
+        tracing::info!(?how, "the game's textures are read so");
+        Samplers { numbers: Numbers::new(ROOM), how: how.bits().into() }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
-        let mut d = sharpened(plain(described), self.finer);
-        d.MipLODBias = level_bias(d.MipLODBias, f32::from_bits(described[12]), self.second);
+        let d = plain(described);
+        let mut words = [0; 14];
         // SAFETY: 52 bytes of numbers.
-        let words = unsafe { (&raw const d).cast::<Desc>().read() };
+        words[..13].copy_from_slice(&unsafe { (&raw const d).cast::<Desc>().read() });
+        words[13] = described[12];
         Some([TAG, self.numbers.number(&words)?.into(), 0, 0])
     }
 
-    /// What a record says.
-    pub(super) fn read(&self, r: &Record) -> Option<&Desc> {
-        (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()
+    /// The number a record says.
+    pub(super) fn number(&self, r: &Record) -> Option<u32> {
+        (r[0] == TAG && self.numbers.at(r[1] as usize).is_some()).then_some(r[1])
+    }
+
+    /// The sampler of a number, as the player wants it now.
+    pub(super) fn made(&self, number: u32) -> Option<Desc> {
+        let words = self.numbers.at(number as usize)?;
+        let how = How::of(self.how.load(Relaxed));
+        let mut d = sharpened(super::textures::as_desc::<D3D12_SAMPLER_DESC, 13>(words[..13].try_into().ok()?), how.finer);
+        d.MipLODBias = level_bias(d.MipLODBias, f32::from_bits(words[13]), how.second);
+        // SAFETY: as in [`Self::record`].
+        Some(unsafe { (&raw const d).cast::<Desc>().read() })
+    }
+
+    /// Whether the player wants them otherwise than they are.
+    pub(super) fn waits(&self) -> bool {
+        How::asked().bits() != self.how.load(Relaxed)
+    }
+
+    /// From here on as the player wants them: whoever holds some makes them anew.
+    pub(super) fn turn(&self) {
+        let how = How::asked();
+        tracing::info!(?how, "the game's textures are read so from here on");
+        self.how.store(how.bits(), Relaxed);
     }
 }
 
-/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `LARP_ANISO_ALL=1`: the others, too.
+/// `LARP_ANISO`: so many texels (0: as the engine wants it, which is one); without it 16, or none more with V7's setting "16x anisotropic filtering"
+/// off. `LARP_ANISO_ALL=1`: the others, too.
 fn finer() -> (u32, bool) {
-    static SAID: OnceLock<(u32, bool)> = OnceLock::new();
-    *SAID.get_or_init(|| {
+    static SAID: OnceLock<(Option<u32>, bool)> = OnceLock::new();
+    let (texels, all) = *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(16, |n| n.min(16));
+        let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.min(16));
         (texels, var("LARP_ANISO_ALL").is_some_and(|v| v.trim() == "1"))
-    })
+    });
+    (texels.unwrap_or(if crate::settings::textures().slanted { 16 } else { 0 }), all)
 }
 
 /// What is added to a texture's level a second time: the engine says it for whoever makes the picture larger (the logarithm of the part that is drawn,
@@ -60,18 +112,10 @@ fn finer() -> (u32, bool) {
 /// at all, or how much closer to nothing it is to be, for less of a glitter. None: not at all.
 /// (Found by larp-more-better; RYUKI, GPL-3.0.)
 fn second_bias() -> Option<f32> {
-    static SAID: OnceLock<Option<f32>> = OnceLock::new();
-    *SAID.get_or_init(|| {
-        // (V7's setting, "Texture sharpness", unless the variable says otherwise.)
-        let said = match std::env::var("LARP_TEXTURE_BIAS") {
-            Ok(said) => second_said(Some(&said)),
-            Err(_) => super::TEXTURE_BIAS.get().copied().flatten(),
-        };
-        if let Some(less) = said {
-            tracing::info!("textures: as fine as the engine asks for its upscaler, less {less} levels");
-        }
-        said
-    })
+    static SAID: OnceLock<Option<Option<f32>>> = OnceLock::new();
+    // (V7's setting, "Texture sharpness", unless the variable says otherwise.)
+    let said = *SAID.get_or_init(|| std::env::var("LARP_TEXTURE_BIAS").ok().map(|said| second_said(Some(&said))));
+    said.unwrap_or_else(|| crate::settings::textures().bias_less)
 }
 
 fn second_said(said: Option<&str>) -> Option<f32> {
@@ -197,14 +241,34 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), second: None };
+        let all = Samplers { numbers: Numbers::new(2), how: How { finer: (16, false), second: None }.bits().into() };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
         assert_eq!(all.record(&a), Some(first));
-        let d: D3D12_SAMPLER_DESC = as_desc(all.read(&second).unwrap());
+        let d: D3D12_SAMPLER_DESC = as_desc(&all.made(all.number(&second).unwrap()).unwrap());
         assert_eq!((d.Filter, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_POINT, 8.0));
         assert!(all.record(&described([3, 3, 2], 0, 0)).is_none(), "there is no room");
-        assert!(all.read(&[0; 4]).is_none() && all.read(&[TAG, 7, 0, 0]).is_none());
+        assert!(all.number(&[0; 4]).is_none() && all.number(&[TAG, 7, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn a_number_stands_for_what_the_player_wants_now() {
+        for how in [How { finer: (16, false), second: Some(1.0) }, How { finer: (0, true), second: None }, How { finer: (8, true), second: Some(0.0) }] {
+            assert_eq!(How::of(how.bits()), how);
+        }
+        let all = Samplers { numbers: Numbers::new(2), how: How { finer: (16, false), second: Some(0.0) }.bits().into() };
+        let mut slanted = described([3, 3, 2], 0, 0);
+        slanted[12] = (-2f32).to_bits();
+        let number = all.number(&all.record(&slanted).unwrap()).unwrap();
+        let now = || {
+            let d: D3D12_SAMPLER_DESC = as_desc(&all.made(number).unwrap());
+            (d.MaxAnisotropy, d.MipLODBias)
+        };
+        assert_eq!(now(), (16, -2.5));
+        all.how.store(How { finer: (0, false), second: Some(1.0) }.bits(), Relaxed);
+        assert_eq!(now(), (1, -1.5));
+        all.how.store(How { finer: (16, false), second: None }.bits(), Relaxed);
+        assert_eq!(now(), (16, -0.5));
     }
 }

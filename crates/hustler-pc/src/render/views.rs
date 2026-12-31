@@ -479,6 +479,8 @@ pub(crate) struct Views {
     places: Places,
     shapes: Shapes,
     described: Samplers,
+    /// The number of the engine's sampler in each place, and one more (0: none so far).
+    sampler_of: Box<[AtomicU32]>,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
     shows: Showing<Says>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
@@ -552,6 +554,7 @@ impl Views {
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
+            sampler_of: (0..SAMPLERS).map(|_| AtomicU32::new(0)).collect(),
             shows: Showing::new(),
             unborn: Mutex::default(),
             structures: Mutex::default(),
@@ -1819,9 +1822,34 @@ impl Views {
     pub(crate) unsafe fn sampler_record(&self, slot: u32, record: u64) {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
-        match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some(words) if slot < SAMPLERS => self.sampler(slot, words),
+        let number = self.described.number(&unsafe { get::<samplers::Record>(record as usize) });
+        match (number, self.sampler_of.get(slot as usize)) {
+            (Some(number), Some(of)) => {
+                of.store(number + 1, Relaxed);
+                self.engines_sampler(slot, number);
+            }
             _ => self.why("a sampler record that is none"),
+        }
+    }
+
+    fn engines_sampler(&self, slot: u32, number: u32) {
+        if let Some(words) = self.described.made(number) {
+            self.sampler(slot, &words);
+        }
+    }
+
+    /// Whether the player wants the game's textures read otherwise than they are.
+    pub(crate) fn samplers_wait(&self) -> bool {
+        self.described.waits()
+    }
+
+    /// Makes the engine's samplers anew, as the player wants them now. Only with nothing on the way to the card, which may read any of them.
+    pub(crate) fn samplers_anew(&self) {
+        self.described.turn();
+        for (slot, of) in (0..).zip(&self.sampler_of) {
+            if let Some(number) = of.load(Relaxed).checked_sub(1) {
+                self.engines_sampler(slot, number);
+            }
         }
     }
 

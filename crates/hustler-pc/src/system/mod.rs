@@ -47,8 +47,6 @@ pub struct Game<'a> {
     pub fsr_version: fn(&[String], bool) -> Option<usize>,
     /// Around the turn of the frame heaps: V7's threads give out pieces of blocks of their own, which end there.
     pub around_turn: fn(&mut dyn FnMut()),
-    /// How much of its upscaler's bias the game's textures get: all of it less so many levels, or none ([`crate::render`], `samplers.rs`).
-    pub texture_bias: Option<f32>,
     /// Has Intel's frame generation make its lists for a compute queue, and says whether it does.
     pub intel_computes: fn(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool,
     /// The driver's own way to have the pad read late.
@@ -110,7 +108,6 @@ pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo, game: Game<
     if let Some(marks) = game.marks {
         let _ = crate::render::MARKS.set(marks);
     }
-    let _ = crate::render::TEXTURE_BIAS.set(game.texture_bias);
     let _ = crate::panels::OVER.set(game.panels);
     let _ = crate::render::INTEL_COMPUTES.set(game.intel_computes);
     let _ = crate::render::anti_lag::BY.set(game.anti_lag);

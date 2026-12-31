@@ -162,8 +162,11 @@ pub(crate) static MARKS: std::sync::OnceLock<cached::Marks> = std::sync::OnceLoc
 pub(crate) static FSR_VERSION: std::sync::OnceLock<fn(&[String], bool) -> Option<usize>> = std::sync::OnceLock::new();
 /// [`crate::system::Game::around_turn`].
 pub(crate) static AROUND_TURN: std::sync::OnceLock<fn(&mut dyn FnMut())> = std::sync::OnceLock::new();
-/// [`crate::system::Game::texture_bias`].
-pub(crate) static TEXTURE_BIAS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+/// The game's samplers change with the player's settings, where the title makes its pictures anew: nothing is on the way to the card there.
+/// Whether they can ([`crate::scale::at_remaking`]).
+pub(crate) fn samplers_go_live() -> bool {
+    crate::scale::at_remaking(crate::scale::Remade { waits: hooks::samplers_wait, change: hooks::samplers_anew })
+}
 
 /// Who makes Intel's frame generation work on a compute queue ([`crate::system::Game::intel_computes`]).
 pub(crate) static INTEL_COMPUTES: std::sync::OnceLock<fn(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool> = std::sync::OnceLock::new();
