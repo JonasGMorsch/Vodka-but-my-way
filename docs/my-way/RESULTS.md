@@ -29,6 +29,23 @@ VIrage 0.7.3.post1, the last 45 s of `fast-drive` by day, to 3840x2160, FSR 4.1.
 
 Presented frames were counted where the program hands them to Windows, generated ones included. A 60 Hz screen cannot show 70 of them.
 
+### What 31 December costs
+
+Calmer hair, soft shadows without speckles and that day's mends, against the state before them: the Radeon native renderer, the same drive by day, processor at 2.3 GHz, three counted starts of each in turns, all on 31 December.
+
+| | before | with all of it |
+|---|---|---|
+| real fps | 34.7 | **34.3** |
+| 1% low | 29.5 | **28.9** |
+| 0.1% low | 26.8 | 26.2 |
+| longest frame, worst of three | 40 ms | 38 ms |
+| frames over 50 ms | 0 | 0 |
+| processor time a frame | 353 ms | 356 ms |
+| card power | 185 W | 186 W |
+| RAM the start adds on the PC | 14.3 GB | 14.3 GB |
+
+By program: the sun's soft shadows 0.30 to 0.44 ms (all nine turns of their pattern in every frame), the surfaces with the hair in them 5.02 to 5.19 ms, the calmer movement of hair 0.05 ms on this route. With a head up close it is more: 0.1 to 0.3 ms for the movement. By night, under many lamps: not measured. (Another day than the table above: do not compare the two.)
+
 ### The same two days before, on 1.1.3
 
 Three starts each, 28 December, before we took FSR 4.1 (a finer picture that costs more).
