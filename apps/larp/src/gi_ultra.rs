@@ -139,6 +139,32 @@ pub(super) unsafe fn full_reflections(hash: &str, base: usize) {
     }
 }
 
+/// The title does not trace every ray of glass and water each frame: one in four or more is left out, another each
+/// time, and `CS_RayBudgeting_Fill` (09a73f5bcb3ee2e8) gives its pixel what the nearest neighbour found. While half-size
+/// reflections are brought up to the full size (6b4df58) it writes the neighbour's distance and black for its colour,
+/// but the pass behind it (`CS_TemporalResolveAlpha`) takes the pixel like any other: dark dots that jump about in a
+/// reflecting window (12/30/2026, a yacht's: 5,556 of 5,556 such pixels black, none after this). The program has its
+/// own copy of that byte in its constants, which no other program reads: `movzx eax, byte [6b4df58]` ahead of the store.
+const FILL: usize = 0x0358_f388;
+const FILL_BLACK: [u8; 7] = [0x0f, 0xb6, 0x05, 0xc9, 0xeb, 0x5b, 0x03];
+/// `mov eax, 0` (the flags stay) and a `nop`: the colour is copied as well.
+const FILL_COLOUR: [u8; 7] = [0xb8, 0, 0, 0, 0, 0x66, 0x90];
+
+/// Has the pixels without a ray of their own take the neighbour's colour. `LARP_PC_FILL_BLACK=1`: as the title has it.
+///
+/// # Safety
+/// As [`full_reflections`].
+pub(super) unsafe fn fill_with_colour(hash: &str, base: usize) {
+    if hash != BUILD || std::env::var("LARP_PC_FILL_BLACK").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    // SAFETY: in the image's code, by contract; the bytes are compared, and no thread of the title runs yet.
+    match unsafe { larp_loader::patch(base + FILL, &FILL_BLACK, &FILL_COLOUR) } {
+        Ok(()) => tracing::info!("reflections: pixels of glass and water without a ray of their own take their neighbour's colour"),
+        Err(e) => tracing::warn!("reflections: dark dots in glass stay: {e}"),
+    }
+}
+
 /// The option can be changed while the title runs from here on, if the renderer can.
 pub(crate) fn goes_live() {
     if START.load(Relaxed) != 0 && at_remaking(Remade { waits: || wanted() != NOW.load(Relaxed), change }) {
@@ -162,6 +188,16 @@ fn change() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The byte the title's instruction reads is the one that says half-size reflections are brought up, and what takes its
+    /// place is as long and sets the same register to 0.
+    #[test]
+    fn the_fill_s_own_copy_is_what_changes() {
+        let reads = i32::from_le_bytes(FILL_BLACK[3..].try_into().unwrap());
+        assert_eq!(FILL + FILL_BLACK.len() + reads as usize, 0x06b4_df58);
+        assert_eq!((FILL_COLOUR[0], u32::from_le_bytes(FILL_COLOUR[1..5].try_into().unwrap()), &FILL_COLOUR[5..]), (0xb8, 0, &[0x66, 0x90][..]));
+        assert_eq!(FILL_BLACK.len(), FILL_COLOUR.len());
+    }
 
     #[test]
     fn full_detail_never_takes_the_water_s_grid() {

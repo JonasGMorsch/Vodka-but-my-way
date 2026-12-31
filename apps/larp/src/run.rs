@@ -445,6 +445,8 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
     unsafe { gi_ultra::full_reflections(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { gi_ultra::fill_with_colour(&hash, image.base()) };
     gi_ultra::goes_live();
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
