@@ -473,7 +473,8 @@ macro_rules! options {
 options! {
     IMAGE("Image quality") {
         "upscaler" => row("Upscaling",
-            "Rebuilds a sharp image from fewer pixels. TAAU is the game's own upscaler. DLSS needs an RTX GPU."),
+            "Rebuilds a sharp image from fewer pixels. TAAU is the game's own upscaler. DLSS needs an RTX GPU. \
+             The Radeon native renderer has FSR and XeSS."),
         "upscaler_mode" => row("Upscaling mode",
             "Lower modes render fewer pixels for more FPS. Native renders at full resolution.")
             .when(|v| v("upscaler") > 0.0),

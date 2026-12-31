@@ -15,6 +15,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SE
 use windows::core::{HSTRING, Interface, PCSTR};
 
 use super::fidelityfx_faster as faster;
+use super::intel_upscaler::{self, Beside};
 
 /// What the functions answer.
 pub(super) const DONE: u32 = 0;
@@ -178,6 +179,12 @@ pub(super) struct Dispatch {
     pub(super) angle: f32,
     metres: f32,
     flags: u32,
+}
+
+impl Dispatch {
+    pub(super) fn pre_exposure(&self) -> f32 {
+        self.pre_exposure
+    }
 }
 
 pub(super) const TEXTURES: usize = 7;
@@ -347,6 +354,11 @@ pub(super) struct Upscaler {
     /// The last frame was not upscaled, so what is remembered of the frames before does not fit the next.
     missed: bool,
     pub(super) name: String,
+    /// Intel's for the same pictures, once the player asked for it; and whether the last one was its.
+    device: ID3D12Device,
+    made_with: (u32, [u32; 2], [u32; 2]),
+    intels: Option<Beside>,
+    by_intel: bool,
 }
 
 // SAFETY: the library's object, used by one thread at a time (there is no way to it without `&mut`).
@@ -392,7 +404,7 @@ impl Upscaler {
             DONE => return Err(FAILED),
             failed => return Err(failed),
         }
-        let mut upscaler = Upscaler { library, handle, missed: false, name: String::new() };
+        let mut upscaler = Upscaler { library, handle, missed: false, name: String::new(), device: device.clone(), made_with: (create.flags, create.render, create.output), intels: None, by_intel: false };
         let mut ask = Provider { header: Header::of(GET_PROVIDER), id: 0, name: std::ptr::null() };
         // SAFETY: a question about the context just made; the name is the library's for good.
         upscaler.name = unsafe { if (library.query)(&raw mut upscaler.handle, &raw mut ask.header) == DONE { text(ask.name) } else { "?".into() } };
@@ -430,6 +442,27 @@ impl Upscaler {
     /// # Safety
     /// The textures are there until the card is through with the list.
     pub(super) unsafe fn record(&mut self, engines: &Dispatch, list: &ID3D12GraphicsCommandList7, textures: &[Option<ID3D12Resource>; TEXTURES], sharpness: f32) -> u32 {
+        if intel_upscaler::wanted() {
+            let (flags, render, output) = self.made_with;
+            let of = intel_upscaler::For { flags, exposure: textures[3].is_some(), render, output };
+            let intels = self.intels.get_or_insert_with(|| Beside::ask(&self.device, of));
+            if intels.ready() {
+                // (What it remembers is of its own last picture.)
+                let reset = engines.reset != 0 || self.missed || !self.by_intel;
+                // SAFETY: the caller's.
+                self.by_intel = unsafe { intels.record(engines, list, textures, reset) };
+                if self.by_intel {
+                    self.missed = false;
+                    return DONE;
+                }
+            }
+        }
+        // (What failed stays until the engine makes its pictures anew: it is not asked for again with every frame.)
+        if !intel_upscaler::wanted() && self.intels.as_ref().is_some_and(Beside::rested) {
+            self.intels = None;
+        }
+        // (So does AMD's.)
+        self.missed |= std::mem::take(&mut self.by_intel);
         let own = Dispatch {
             header: Header::of(DISPATCH),
             list: list.as_raw(),

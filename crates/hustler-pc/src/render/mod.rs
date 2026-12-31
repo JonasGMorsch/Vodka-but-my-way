@@ -47,6 +47,7 @@ pub(crate) mod decode;
 mod ends;
 mod fidelityfx;
 mod fidelityfx_faster;
+mod intel_upscaler;
 pub(crate) mod engine;
 mod fast;
 mod field;
@@ -179,6 +180,11 @@ pub(crate) fn upscaler_picked(own: u32) -> u32 {
 /// The sizes of the last picture AMD's upscaler made: what was drawn, what it became (width and height, twice).
 pub(crate) fn upscaling() -> Option<[u32; 4]> {
     hooks::upscaler::sizes()
+}
+
+/// Whether Intel's upscaler makes the pictures from now on, else AMD's.
+pub(crate) fn upscales_by_intel(intels: bool) {
+    intel_upscaler::want(intels);
 }
 
 /// How much AMD's upscaler sharpens from now on, 0 to 1; none: not at all.

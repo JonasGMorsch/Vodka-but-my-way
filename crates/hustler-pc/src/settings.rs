@@ -13,6 +13,8 @@ pub struct Wishes {
     /// The part of the output's width and height that is drawn.
     pub drawn_part: Option<f32>,
     pub sharpening: Option<f32>,
+    /// Intel's upscaler, else AMD's (this renderer has no other).
+    pub upscaled_by_intel: bool,
     /// Pictures between the engine's, and whether Intel's library is to make them (else AMD's).
     pub between: bool,
     pub by_intel: bool,
@@ -58,6 +60,7 @@ fn look() {
     crate::render::frames::limit(now.most);
     crate::render::frames::evenly(now.evenly);
     crate::render::sharpen(now.sharpening);
+    crate::render::upscales_by_intel(now.upscaled_by_intel);
     crate::render::between::by_intel(now.by_intel);
     crate::render::between::want(now.between);
     if before.is_none_or(|b| b.whole_screen != now.whole_screen) {
@@ -88,7 +91,7 @@ pub(crate) fn drawn_part() -> Option<f32> {
     TOLD.get().and_then(|t| (t.wishes)().drawn_part)
 }
 
-/// AMD's upscaler, always: it is the only one of V7's that this renderer has.
+/// AMD's upscaler, always: Intel's stands beside it ([`crate::render`]'s `intel_upscaler`), and this renderer has no other of V7's.
 pub(crate) fn amds_upscaler() -> Option<bool> {
     Some(true)
 }

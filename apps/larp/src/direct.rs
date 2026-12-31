@@ -33,6 +33,7 @@ fn wishes() -> Wishes {
     Wishes {
         drawn_part: stands_at(Target::UpscalerScale).map(|v| v as f32),
         sharpening: stands_at(Target::Sharpening).filter(|&v| v > 0.0).map(|v| v as f32),
+        upscaled_by_intel: stands_at(Target::Upscaler) == Some(3.0),
         between: stands_at(Target::FrameGeneration).is_some_and(|v| v >= 1.0),
         by_intel: stands_at(Target::FrameGenerator) == Some(3.0),
         most: rate.and_then(stands_at).filter(|&v| v > 0.0).map(|v| v.round() as u32),
@@ -101,6 +102,7 @@ pub fn install(hash: &str, image: &larp_loader::LoadedImage, folder: &Path, temp
     });
     larp_gpu::overlay::direct::holds_from(direct::holds);
     larp_gpu::dlssfg::live_from(generation);
+    larp_hle::settings::upscaler_live();
     larp_gpu::pager::room_from(direct::room_left);
     direct::card().map_err(Error::msg)?;
     // SAFETY: the image is of the build `hash` names, mapped for good, and none of its code runs yet.

@@ -160,6 +160,8 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
+            // (The Radeon native renderer changes both by itself.)
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && UPSCALER_LIVE.load(Ordering::Relaxed) => When::Now,
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
             }
@@ -263,6 +265,13 @@ const RAW_FROM_FILE: u8 = 2;
 
 /// Full-detail reflections can change while the title runs.
 static FULL_REFLECTIONS_LIVE: AtomicBool = AtomicBool::new(false);
+
+static UPSCALER_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// The renderer takes another upscaler, or another size to draw at, while the title runs.
+pub fn upscaler_live() {
+    UPSCALER_LIVE.store(true, Ordering::Relaxed);
+}
 
 pub fn full_reflections_live() {
     FULL_REFLECTIONS_LIVE.store(true, Ordering::Relaxed);
