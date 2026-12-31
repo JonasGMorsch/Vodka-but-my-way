@@ -354,9 +354,25 @@ extern "system" fn create(
         WHOLE.store(whole, Release);
         *lock(&SCREEN) = its_screen(window);
         WINDOW.store(window as isize, Release);
+        // SAFETY: a plain question.
+        wears(window, unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) });
         tracing::info!("window: {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
     }
     window
+}
+
+/// Gives the window the icon of the program at `module` (`apps/larp`, `build_support/exe_icon.rs`), for the taskbar and Alt+Tab: the engine's class has
+/// none. Without one in the program it stays as it is.
+fn wears(window: HWND, module: *mut c_void) {
+    for (which, across, down) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
+        // SAFETY: a resource by its number, in a program that stays; Windows keeps a shared one for good.
+        unsafe {
+            let icon = LoadImageW(module, std::ptr::without_provenance(1), IMAGE_ICON, GetSystemMetrics(across), GetSystemMetrics(down), LR_SHARED);
+            if !icon.is_null() {
+                SendMessageW(window, WM_SETICON, which as usize, icon as isize);
+            }
+        }
+    }
 }
 
 /// Above all other windows, once, without the keys. Windows refuses [`SetForegroundWindow`] to a program that was not started by hand just now, or while
@@ -526,6 +542,23 @@ mod tests {
         let all = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1;
         assert!(on_a_screen(&rect(all.left + 10, all.top + 10, all.left + 700, all.top + 500)));
         assert!(!on_a_screen(&rect(-30_000, -30_000, -29_000, -29_500)));
+    }
+
+    #[test]
+    fn a_window_wears_the_icon_of_its_program() {
+        // SAFETY: a small window of our own that nobody sees, on this thread, gone at the end; a library of Windows' read for its pictures alone.
+        unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW};
+            let file: Vec<u16> = "shell32.dll\0".encode_utf16().collect();
+            let pictures = LoadLibraryExW(file.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_DATAFILE);
+            let window = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, c"STATIC".as_ptr().cast(), c"".as_ptr().cast(), BARE, 0, 0, 8, 8, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            assert!(!window.is_null() && !pictures.is_null());
+            let has = |which: u32| SendMessageW(window, WM_GETICON, which as usize, 0);
+            assert_eq!([has(ICON_BIG), has(ICON_SMALL)], [0; 2]);
+            wears(window, pictures);
+            assert!(has(ICON_BIG) != 0 && has(ICON_SMALL) != 0);
+            DestroyWindow(window);
+        }
     }
 
     #[test]
