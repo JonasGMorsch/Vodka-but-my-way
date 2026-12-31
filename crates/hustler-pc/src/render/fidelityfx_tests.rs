@@ -510,7 +510,15 @@ fn thin_wires_by_the_rows_they_are_drawn_with() {
                 let [dark, light] = [[0x2E66u16, 0x2E66, 0x2E66, 0x3C00], [0x3A00, 0x3A00, 0x3A00, 0x3C00]].map(|c| c.map(u16::to_le_bytes).concat());
                 let phases = 8 * (shown[0] * shown[0]).div_ceil(drawn[0] * drawn[0]) as usize;
                 let moved = |frame: usize| [step[0] * frame as f32, step[1] * frame as f32];
-                for frame in 0..FRAMES {
+                // (`HUSTLER_WIRES_INTELS=1`: Intel's upscaler behind the same calls, from `LARP_XESS_PATH`; what it is made from is drawn over.)
+                let intels = std::env::var_os("HUSTLER_WIRES_INTELS").is_some();
+                super::super::intel_upscaler::want(intels);
+                let mut frames = (0..FRAMES).peekable();
+                while let Some(&frame) = frames.peek() {
+                    if !intels || upscaler.by_intel {
+                        frames.next();
+                    }
+                    let first = intels && frame == 0;
                     let jitter = [halton(frame % phases + 1, 2), halton(frame % phases + 1, 3)];
                     let (mut colour, mut depth) = (dark.repeat(w * h), 0.01f32.to_le_bytes().repeat(w * h));
                     for wire in &wires {
@@ -532,7 +540,7 @@ fn thin_wires_by_the_rows_they_are_drawn_with() {
                     let engines = Dispatch {
                         header: Header::of(DISPATCH), list: std::ptr::null_mut(), textures: [Resource::NONE; TEXTURES],
                         jitter, motion_scale: [drawn[0] as f32, drawn[1] as f32], render: drawn, output: shown,
-                        sharpen: 0, sharpness: 0.0, frame_ms: 33.3, pre_exposure: 1.0, reset: u8::from(frame == 0),
+                        sharpen: 0, sharpness: 0.0, frame_ms: 33.3, pre_exposure: 1.0, reset: u8::from(frame == 0 || first),
                         near_far: [10000.0, 0.15], angle: 0.56, metres: 1.0, flags: 0,
                     };
                     // SAFETY: textures that are there until the list has run.
@@ -561,12 +569,15 @@ fn thin_wires_by_the_rows_they_are_drawn_with() {
                     *k = [k[0] + rough, k[1] + mean / (2.0 * wire.2 * 0.65), k[2] + 1.0];
                 }
                 let [flat, steep] = kinds.map(|k| (100.0 * k[0] / k[2], 100.0 * k[1] / k[2]));
-                println!("{name} | {}x{} to {}x{} | {} | uneven along: flat wires {:.1}%, steep {:.1}% | light kept: flat {:.0}%, steep {:.0}%",
-                    drawn[0], drawn[1], shown[0], shown[1], if step == [0.0; 2] { "still " } else { "moving" }, flat.0, steep.0, flat.1, steep.1);
+                println!("{} | {}x{} to {}x{} | {} | uneven along: flat wires {:.1}%, steep {:.1}% | light kept: flat {:.0}%, steep {:.0}%",
+                    if intels { "XeSS" } else { &name }, drawn[0], drawn[1], shown[0], shown[1], if step == [0.0; 2] { "still " } else { "moving" }, flat.0, steep.0, flat.1, steep.1);
             }
         }
     }
 }
+
+#[path = "intel_upscaler_tests.rs"]
+mod intels;
 
 #[path = "fidelityfx_passes.rs"]
 mod passes;
