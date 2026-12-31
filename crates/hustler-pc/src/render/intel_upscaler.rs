@@ -301,18 +301,8 @@ impl Context {
         let pre = engines.pre_exposure();
         let scale = if pre.is_finite() && pre > 0.0 { pre.recip() } else { 1.0 };
         let [x, y] = engines.motion_scale.map(|s| if s == 0.0 { 1.0 } else { s });
-        let turn = |back: bool| {
-            let reads = [Some(colour), Some(depth), Some(motion), exposure].into_iter().flatten().map(|t| (t, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
-            let all: Vec<_> = reads.chain([(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]).map(|(t, state)| turned(t, state, back)).collect();
-            // SAFETY: textures the caller lends, at home before and after.
-            unsafe { list.ResourceBarrier(&all) };
-            // (Each barrier holds its texture.)
-            for b in all {
-                // SAFETY: a barrier of [`turned`]'s, which is used no more.
-                let of = std::mem::ManuallyDrop::into_inner(unsafe { b.Anonymous.Transition });
-                drop(std::mem::ManuallyDrop::into_inner(of.pResource));
-            }
-        };
+        let reads = [Some(colour), Some(depth), Some(motion), exposure].into_iter().flatten().map(|t| (t, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        let lent: Vec<_> = reads.chain([(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]).collect();
         let execute = Execute {
             colour: colour.as_raw(),
             motion: motion.as_raw(),
@@ -328,15 +318,33 @@ impl Context {
             heap: std::ptr::null_mut(),
             heap_from: 0,
         };
-        turn(false);
+        // SAFETY: textures the caller lends, at home before and after.
+        unsafe { turn(list, &lent, false) };
         // SAFETY: the library's context, a list that is open and textures in the states it asks for.
         let answer = unsafe {
             fine("how motion is counted", (self.library.motion_scale)(self.handle, x, y))
                 .and_then(|()| fine("the exposure", (self.library.exposure_scale)(self.handle, scale)))
                 .and_then(|()| fine("a picture", (self.library.execute)(self.handle, list.as_raw(), &raw const execute)))
         };
-        turn(true);
+        // SAFETY: as above.
+        unsafe { turn(list, &lent, true) };
         answer
+    }
+}
+
+/// Turns textures from home to the states they are used in, or back.
+///
+/// # Safety
+/// The list is open; they are at home, or in those states, and live until the card is through with it.
+pub(super) unsafe fn turn(list: &ID3D12GraphicsCommandList7, lent: &[(&ID3D12Resource, D3D12_RESOURCE_STATES)], back: bool) {
+    let all: Vec<_> = lent.iter().map(|&(t, state)| turned(t, state, back)).collect();
+    // SAFETY: the caller's.
+    unsafe { list.ResourceBarrier(&all) };
+    // (Each barrier holds its texture.)
+    for b in all {
+        // SAFETY: a barrier of [`turned`]'s, which is used no more.
+        let of = std::mem::ManuallyDrop::into_inner(unsafe { b.Anonymous.Transition });
+        drop(std::mem::ManuallyDrop::into_inner(of.pResource));
     }
 }
 

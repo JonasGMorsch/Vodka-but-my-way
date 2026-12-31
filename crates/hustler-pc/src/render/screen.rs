@@ -929,6 +929,22 @@ pub(super) fn texture_like(device: &ID3D12Device, texture: &ID3D12Resource) -> R
     created(device, &desc)
 }
 
+/// A texture of ours for a program to write, of a width, a height and a format.
+pub(super) fn texture_to_write(device: &ID3D12Device, (width, height, format): (u64, u32, i32)) -> Result<ID3D12Resource, String> {
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: width,
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(format),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    created(device, &desc)
+}
+
 fn created(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC1) -> Result<ID3D12Resource, String> {
     let device: ID3D12Device10 = device.cast().map_err(err("a device that knows layouts"))?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
