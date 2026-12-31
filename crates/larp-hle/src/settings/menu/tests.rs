@@ -1368,6 +1368,35 @@ fn losing_focus_ends_a_rebind_and_ignores_what_is_still_held_on_return() {
     assert_ne!(s.menu.page, page);
 }
 
+/// With another window in front the pad opens our row of the pause menu, moves in the settings and answers "Quit game", as it plays the title.
+#[test]
+fn the_pad_works_the_settings_behind_another_window() {
+    if !isolated(&[]) { return }
+    *state() = Some(menu_with_options());
+    let menu = |of: fn(&mut State) -> bool| of(state().as_mut().unwrap());
+    let pad = |held| {
+        assert!(!input::focus(false), "nothing is held back");
+        input::input_with_pad_ids(held, held != 0, &[], [0; BACK_PADS], 0).0
+    };
+    // The window goes behind another one with F10 open and a button down: that one is no new press, the next is.
+    let page = state().as_ref().unwrap().menu.page;
+    assert!(menu(|s| s.menu.open));
+    assert!(pad(NEXT_PAGE));
+    assert_eq!(state().as_ref().unwrap().menu.page, page);
+    assert!(pad(0) && pad(NEXT_PAGE) && pad(0));
+    assert_ne!(state().as_ref().unwrap().menu.page, page);
+    // The question stands as long as it does in front.
+    menu(|s| { s.menu.open = false; s.menu.held = 0; input::ask_to_quit(s, Instant::now()); true });
+    assert!(pad(0) && pad(0) && menu(|s| s.menu.asking.is_some()));
+    // In front again: what is down then is no answer.
+    assert!(!input::focus(true));
+    assert!(input::input_with_pad_ids(CONFIRM, true, &[], [0; BACK_PADS], 0).0);
+    assert_eq!(change::ENDED.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(pad(0) && pad(CONFIRM));
+    assert_eq!(change::ENDED.load(std::sync::atomic::Ordering::Relaxed), 1);
+    *state() = None;
+}
+
 #[test]
 fn advanced_defaults_include_the_draw_distance() {
     let mut s = menu_with_options();

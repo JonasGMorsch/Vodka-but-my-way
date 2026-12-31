@@ -41,7 +41,7 @@ use larp_game::settings::{BLOCK_SIZE, ControllerOption, Kind, SETTINGS, ScreenEf
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
-pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, RESET, SCRIPT_BACK, input_with_pad_ids, pointer, suspend};
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, RESET, SCRIPT_BACK, focus, input_with_pad_ids, pointer};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys,

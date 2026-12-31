@@ -3181,7 +3181,7 @@ impl Hub {
         };
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
         let was_open = mnk::menu_open();
-        let (mut pad, keys, menu_block) = if !focused && crate::settings::suspend() {
+        let (mut pad, keys, menu_block) = if crate::settings::focus(focused) {
             (None, Vec::new(), 0)
         } else {
             hotkeys_and_menu(host_pad, keys, back, chord)

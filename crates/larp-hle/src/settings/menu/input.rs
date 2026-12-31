@@ -3,6 +3,7 @@
 use super::*;
 use crate::modules::gameinput::{is_alt, mnk};
 use crate::settings::state;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 impl Rebind {
     pub(super) fn next_key(&mut self, raw_vks: &[u8]) -> Option<u8> {
@@ -57,24 +58,34 @@ pub(crate) fn input_with_pad_ids(
     (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
 }
 
-/// Another window is in front, though pads still report. F10 stays up but
-/// takes no input. False if it is closed.
-pub(crate) fn suspend() -> bool {
-    if pathtracing::suspend() {
+/// Another window was in front at the last poll.
+static AWAY: AtomicBool = AtomicBool::new(false);
+
+/// Before each poll: whether our window is in front. If it is not, pads still
+/// play the title, and they work F10, our rows in the pause menu and "Quit
+/// game" as well (12/30/2026: those opened and then took nothing). Keyboard and
+/// mouse are the other window's. True: this poll is to take no input at all.
+pub(crate) fn focus(front: bool) -> bool {
+    if !front && pathtracing::suspend() {
         return true;
     }
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return false };
-    unasked(s);
-    if !s.menu.open {
+    if AWAY.swap(!front, Relaxed) != front {
         return false;
     }
-    suspend_at(s, Instant::now());
-    true
+    let mut guard = state();
+    if let Some(s) = guard.as_mut() {
+        if front {
+            // What is still down on return is not a new press.
+            s.menu.held = !0;
+        } else if s.menu.open {
+            suspend_at(s, Instant::now());
+        }
+    }
+    false
 }
 
+/// F10 is open as the window goes behind another: what keyboard and mouse had begun is over, and what is still down is no new press.
 pub(super) fn suspend_at(s: &mut State, now: Instant) {
-    // What is still down on return is not a new press.
     s.menu.held = !0;
     s.menu.repeat = None;
     pointer::cancel();
