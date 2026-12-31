@@ -179,9 +179,9 @@ namespace VodkaPack
             var m = X.Line(t, @"^  (%\d+) = add i32 (%\d+), (%\d+)[^\n]*\n(?:[^\n]*\n)?  %\d+ = add i32 \1, 37\b"); if (!m.Success || X.Lines(t, @"^  %\d+ = add i32 %\d+, 37\b").Count() != 1) throw new No("where the frame comes into the dice");
             string sum = m.G(1), strand = m.G(2), frame = m.G(3); Func<string, string, Match> made = (v, how) => X.Line(t, @"^  " + X.Esc(v) + " = " + how);
             var w = made(frame, @"bitcast float (%\d+) to i32"); var e = made(w.G(1), @"extractvalue .* (%\d+), 0\b"); var at = made(e.G(1), @"call .*rawBufferLoad.*i32 (%\d+), i32 undef, i8 1\b"); if (!w.Success || !e.Success || !at.Success || !made(at.G(1), "add i32 1520,").Success) throw new No("it is not the frame's number");
-            // (Each of the dice: a fraction, times 52.98, of which the fraction again, kept below 1.)
+            // (Each of the dice: a fraction, times 52.98, of which the fraction again, kept below 1. Where the arithmetic is the console's to the bit, as for RX 7000, 0 times anything is asked for apart.)
             var what = new Dictionary<string, string>(); foreach (var l in X.Lines(t, @"^  (%\d+) = (.*?)(?:\s+;.*)?$")) what[l.G(1)] = l.G(2); Func<string, string> of = v => { string r; return what.TryGetValue(v, out r) ? r : ""; };
-            var dice = X.Lines(t, @"^  (%\d+) = (select i1 %\d+, float 0x3FEFFFFFE0000000, float (%\d+))").Where(d => { var g = X.At(of(d.G(3)), @"call float @dx\.op\.unary\.f32\(i32 22, float (%\d+)\)"); return g.Success && X.At(of(g.G(1)), "fmul fast float 0x404A7DD040000000,").Success; }).ToList();
+            var dice = X.Lines(t, @"^  (%\d+) = (select i1 %\d+, float 0x3FEFFFFFE0000000, float (%\d+))").Where(d => { var g = X.At(of(d.G(3)), @"call float @dx\.op\.unary\.f32\(i32 22, float (%\d+)\)"); if (!g.Success) return false; string made1 = of(g.G(1)); var zero = X.At(made1, @"select i1 %\d+, float 0\.000000e\+00, float (%\d+)$"); if (zero.Success) made1 = of(zero.G(1)); return X.At(made1, "fmul (fast )?float 0x404A7DD040000000,").Success; }).ToList();
             if (dice.Count < order.Length) throw new No(dice.Count + " dice");
             string turn = string.Concat(order.Where(k => k >= 0).Distinct().OrderBy(k => k).Select(k => "  %own.a" + k + " = mul i32 " + frame + ", " + unchecked((int)step[k]) + "\n  %own.b" + k + " = lshr i32 %own.a" + k + ", 8\n  %own.c" + k + " = uitofp i32 %own.b" + k + " to float\n  %own.p" + k + " = fmul fast float %own.c" + k + ", 0x3E70000000000000\n"));
             for (int n = order.Length - 1; n >= 0; n--)         // (from the end: the places before stay)
@@ -220,8 +220,13 @@ namespace VodkaPack
                 }
                 else give.AddRange(phis(end).Where(l => X.In(l, @"phi float \[ 0\.000000e\+00, %" + first + @" \]").Success).Select(l => new KeyValuePair<string, string>(name(l), "float")));
                 if (give.Count != (two ? 4 : 1)) throw new No(give.Count + " results of a shadow");
-                string body = string.Join("\n", code(first)); var trig = L.Take(e).Select(l => X.In(l, @"(%\d+) = call float @dx\.op\.unary\.f32\(i32 (1[23]),")).Where(x => x.Success && X.In(body, X.Esc(x.G(1)) + @"\b").Success).ToList();
-                if (trig.Count != 2 || trig[0].G(2) == trig[1].G(2)) throw new No("the turn of the pattern"); string sin = trig.First(x => x.G(2) == "13").G(1), cos = trig.First(x => x.G(2) == "12").G(1);
+                string body = string.Join("\n", code(first)); var trig = new List<KeyValuePair<string, string>>(); Func<string, bool> here = v => X.In(body, X.Esc(v) + @"\b").Success;
+                foreach (var x in L.Take(e).Select(l => X.In(l, @"(%\d+) = call float @dx\.op\.unary\.f32\(i32 (1[23]),")).Where(x => x.Success))
+                {
+                    if (here(x.G(1))) { trig.Add(new KeyValuePair<string, string>(x.G(2), x.G(1))); continue; }        // (or behind a question for 0: the console's arithmetic to the bit)
+                    var z = L.Take(e).Select(l => X.At(l, @"  (%\d+) = select i1 %\d+, float 0\.000000e\+00, float " + X.Esc(x.G(1)) + @"(?!\d)")).FirstOrDefault(q => q.Success && here(q.G(1))); if (z != null) trig.Add(new KeyValuePair<string, string>(x.G(2), z.G(1)));
+                }
+                if (trig.Count != 2 || trig[0].Key == trig[1].Key) throw new No("the turn of the pattern"); string sin = trig.First(x => x.Key == "13").Value, cos = trig.First(x => x.Key == "12").Value;
                 int last = B[end][0], top = f + 1, bottom = last + 1; for (int i = f + 1; i < e; i++) if (L[i].Has(" = phi ")) top = i + 1; for (int i = last + 1; i < B[end][1]; i++) if (L[i].Has(" = phi ")) bottom = i + 1; int many = give.Count;
                 var H = new List<string> { "  br label " + o + ".head", "", o.Substring(1) + ".head:", "  " + o + ".i = phi i32 [ 0, %" + first + " ], [ " + o + ".i1, %" + end + " ]" }; for (int n = 0; n < many; n++) H.Add("  " + o + ".s" + n + " = phi float [ 0.000000e+00, %" + first + " ], [ " + o + ".t" + n + ", %" + end + " ]");
                 H.AddRange(new[] { ".m = urem i32 @.i, 3", ".d = udiv i32 @.i, 3", ".m3 = mul i32 @.m, 3", ".o = add i32 @.m3, @.d", ".f = uitofp i32 @.o to float", ".r = fmul fast float @.f, 0x3FE6571B80000000", ".sn = call float #dx.op.unary.f32(i32 13, float @.r)", ".cs = call float #dx.op.unary.f32(i32 12, float @.r)",
