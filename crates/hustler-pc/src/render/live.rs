@@ -87,13 +87,21 @@ pub(super) fn watch(file: &Path) {
     let mut seen: Option<SystemTime> = None;
     loop {
         std::thread::sleep(Duration::from_millis(250));
-        let when = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-        if when.is_some() && when != seen
-            && let Ok(text) = std::fs::read_to_string(file)
-        {
-            seen = when;
-            tracing::info!("live switches: {}", set(&text).join(", "));
-        }
+        look(file, &mut seen);
+    }
+}
+
+/// Once: turns what the file says, if it is another file than the one `seen`.
+fn look(file: &Path, seen: &mut Option<SystemTime>) {
+    let when = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+    if when.is_some() && when != *seen
+        && let Ok(text) = std::fs::read_to_string(file)
+    {
+        *seen = when;
+        // (Not inside the line for the log: a run at play logs warnings only, and what such a line says is not even worked out then. Until 12/31/2026
+        // no switch turned while somebody played, and two comparisons said "no difference".)
+        let changed = set(&text);
+        tracing::info!("live switches: {}", changed.join(", "));
     }
 }
 
@@ -112,6 +120,21 @@ mod tests {
         assert_eq!(LATE.get(), Some(0));
         set("");
         assert_eq!(LATE.get(), None);
+    }
+
+    /// As at play: nobody listens to what the log says of it.
+    #[test]
+    fn a_switch_turns_where_nothing_is_logged() {
+        let _one = FILE.lock().unwrap_or_else(PoisonError::into_inner);
+        static QUIET: Live = Live::new("LARP_PC_TEST_LIVE_QUIET");
+        assert_eq!(QUIET.get(), None);
+        let file = std::env::temp_dir().join(format!("larp-live-{}.txt", std::process::id()));
+        std::fs::write(&file, "LARP_PC_TEST_LIVE_QUIET=6\n").unwrap();
+        let mut seen = None;
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || look(&file, &mut seen));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!((QUIET.get(), seen.is_some()), (Some(6), true));
+        set("");
     }
 
     #[test]

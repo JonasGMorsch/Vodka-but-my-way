@@ -15,6 +15,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
+use hustler_pc::render::live::Live;
+
 /// Looks through the queue; `push rsi; sub rsp, 20h`.
 const LOOK: usize = 0x1D7_9010;
 /// The first entry of the queue or null, by the title's own lock; the same beginning.
@@ -78,7 +80,9 @@ extern "system" fn look() {
         // (Counted at every look: the menu takes its bit away before the page is there.)
         let since = if bits.is_some_and(|b| b & MENUS != 0) { 0 } else { SINCE_MENU.load(Relaxed).saturating_add(1) };
         SINCE_MENU.store(since, Relaxed);
-        let Some(turn) = turn(first, bits, held, since) else { return };
+        // (Turned off while the game runs: as if the page were not there.)
+        static STILL: Live = Live::new("LARP_SAVE_PAGE_STILL");
+        let Some(turn) = turn(first.filter(|_| STILL.get() != Some(0)), bits, held, since) else { return };
         std::mem::transmute::<usize, extern "system" fn(usize, u8, u32)>(base + SWITCH)(switch, u8::from(turn == Turn::LetGo), OURS);
         HELD.store(turn == Turn::Hold, Relaxed);
         tracing::info!("title: the world {} (page {:x?}, bits {:x?} -> {:#x})", if turn == Turn::Hold { "stands still behind a page for saves" } else { "is drawn again" }, first, bits, get::<u32>(switch + 0xc));

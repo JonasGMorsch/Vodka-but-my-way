@@ -271,7 +271,7 @@ unsafe fn stand_in(gpu: &Gpu) {
 }
 
 /// All of a picture, as it lies there.
-fn whole(gpu: &Gpu, picture: &ID3D12Resource, [width, height]: [u32; 2]) -> Vec<u8> {
+pub(super) fn whole(gpu: &Gpu, picture: &ID3D12Resource, [width, height]: [u32; 2]) -> Vec<u8> {
     // SAFETY: a texture that is there.
     let format = unsafe { picture.GetDesc() }.Format;
     let row = (width * if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 }).next_multiple_of(256);

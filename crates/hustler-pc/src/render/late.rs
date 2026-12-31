@@ -1,4 +1,5 @@
-//! The game's tick begins late, so that what the pad says is young when the picture is seen (`LARP_PC_LATE=<ms>`; `LARP_DELAY_STATS=1` says how old).
+//! The game's tick begins late, so that what the pad says is young when the picture is seen (`LARP_PC_LATE=<ms>`; `LARP_DELAY_STATS=1` says how old,
+//! into the log and, with `LARP_DELAY_FILE=<file>`, behind what that file has. Both switches can be turned while the game runs).
 //!
 //! A frame that is ready early waits: for its even step ([`super::pace`]), for the card to be through with the one before, for its place in the line of
 //! those to be shown. All that time is as old as its input, for the game reads the pad first thing in its tick. Begun later by what the frame would wait,
@@ -17,6 +18,13 @@ use super::live::Live;
 
 /// Milliseconds of waiting that are left to a frame. Nought, or nothing: ticks begin as they come.
 static LEFT: Live = Live::new("LARP_PC_LATE");
+static STATS: Live = Live::new("LARP_DELAY_STATS");
+/// `LARP_PC_LATE_LINE=1`: what a present waits behind the pictures that are to be shown before it counts as well, and ticks may be late by nearly a whole
+/// frame. A game that makes as many pictures as the panel shows never empties that line by itself: each hitch leaves one more in it, and the input was 108,
+/// 126, 145 and then for good 165 ms old (12/30/2026, 60 Hz, XeSS 2x, 30 frames a second).
+static LINE: Live = Live::new("LARP_PC_LATE_LINE");
+/// A present of Intel's takes so long with nothing before it (milliseconds, of the same day).
+const PRESENTS: f32 = 8.0;
 /// Frames to a line of the log.
 const FRAMES: usize = 300;
 /// More frames under way than this are of a hand-over that did not come.
@@ -36,11 +44,15 @@ struct Late {
 
 impl Late {
     const FRAMES: usize = 12;
-    const MOST: f32 = 20.0;
 
-    /// A frame waited `ms` in all, `left` are to stay, and frames take `usual`. Slow to grow, for a tick that begins too late costs a frame's time; quick to go
+    /// How late a tick may be, of frames that take `usual`.
+    fn most(usual: f32, line: bool) -> f32 {
+        if line { usual * 0.9 } else { (usual * 0.6).min(20.0) }
+    }
+
+    /// A frame waited `ms` in all, `left` are to stay, and a tick is late by `most` at the most ([`Self::most`]). Slow to grow, for a tick that begins too late costs a frame's time; quick to go
     /// back, at once by half of what a single frame lacks.
-    fn waited(&mut self, ms: f32, left: f32, usual: f32) {
+    fn waited(&mut self, ms: f32, left: f32, most: f32) {
         self.waits[self.seen % Self::FRAMES] = ms;
         self.seen += 1;
         if self.seen < Self::FRAMES {
@@ -50,7 +62,7 @@ impl Late {
         waits.sort_by(f32::total_cmp);
         // (One in twelve may be a slow one.)
         let over = waits[1] - left;
-        self.found = (self.found + (over * 0.06).clamp(-1.0, 0.25)).clamp(0.0, Self::MOST.min(usual * 0.6));
+        self.found = (self.found + (over * 0.06).clamp(-1.0, 0.25)).clamp(0.0, most);
         self.now = (self.found - (left - ms).max(0.0) * 0.5).max(0.0);
     }
 }
@@ -118,8 +130,8 @@ fn left() -> Option<f32> {
 
 /// Whether frames are followed at all.
 fn on() -> bool {
-    static SAID: OnceLock<bool> = OnceLock::new();
-    left().is_some() || super::steps::on() || *SAID.get_or_init(|| std::env::var("LARP_DELAY_STATS").is_ok_and(|v| v.trim() == "1") || std::env::var_os(FILE).is_some())
+    static FILED: OnceLock<bool> = OnceLock::new();
+    left().is_some() || super::steps::on() || STATS.get().is_some_and(|n| n != 0) || *FILED.get_or_init(|| std::env::var_os(FILE).is_some())
 }
 
 /// `LARP_PC_TICKS_FILE=<file>`: a line for each frame, when its tick began and when its picture went to the window, in the counts of
@@ -171,12 +183,16 @@ pub(crate) static TICK: AtomicUsize = AtomicUsize::new(0);
 pub(crate) extern "system" fn tick(state: usize) -> usize {
     if on() {
         if left().is_some() {
+            // (What AMD's driver takes of the waits below is no wait of the frames any more, and this one goes back by it.)
             let late = way().late.now;
             // (Below that a sleep is longer than what it is for.)
             if late >= 0.5 {
                 std::thread::sleep(Duration::from_secs_f32(late / 1e3));
             }
         }
+    }
+    super::anti_lag::tick();
+    if on() {
         way().tick(Instant::now());
     }
     // SAFETY: the function whose place this took; its caller passes the state alone.
@@ -201,8 +217,45 @@ pub(crate) fn posted(token: u64) {
     }
 }
 
+/// What stands between a frame and its present on the thread that shows them, and how long it did, in microseconds of all frames since the last line:
+/// the card, the even beat, Intel's library for latency, the present itself.
+#[derive(Clone, Copy)]
+pub(super) enum Part {
+    Card,
+    Beat,
+    Xell,
+    Present,
+}
+
+static PARTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(super) fn part(which: Part, since: Instant) {
+    PARTS[which as usize].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// A line for the log goes behind what `LARP_DELAY_FILE` has as well, with the seconds of the run: a run at play logs warnings only.
+fn filed(line: &str) {
+    use std::io::Write;
+    static TO: OnceLock<Option<(Mutex<std::fs::File>, Instant)>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let file = std::env::var_os("LARP_DELAY_FILE")?;
+        Some((Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(file).ok()?), Instant::now()))
+    });
+    if let Some((to, began)) = to {
+        let _ = writeln!(to.lock().unwrap_or_else(PoisonError::into_inner), "{:.0} s: {line}", began.elapsed().as_secs_f32());
+    }
+}
+
 /// Microseconds the frame that is shown next has waited so far.
 static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds the last present stood behind others ([`LINE`]).
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// A present of Intel's took so long.
+pub(super) fn presented(time: Duration) {
+    HELD.store((time.as_secs_f32() * 1e6 - PRESENTS * 1e3).max(0.0) as u64, Relaxed);
+}
 
 /// The thread that shows pictures had to wait.
 pub(super) fn waited(time: Duration) {
@@ -218,7 +271,11 @@ pub(super) fn shows() -> Option<Instant> {
     let mut way = way();
     let of = way.posted.pop_front()?;
     match left() {
-        Some(left) => way.late.waited(ms, left, super::frames::usual().as_secs_f32() * 1e3),
+        Some(left) => {
+            let line = LINE.get() == Some(1);
+            let held = if line { HELD.load(Relaxed) as f32 / 1e3 } else { 0.0 };
+            way.late.waited(ms + held, left, Late::most(super::frames::usual().as_secs_f32() * 1e3, line));
+        }
         None => way.late = Late::default(),
     }
     let late = way.late.now;
@@ -233,6 +290,9 @@ pub(super) fn seen(of: Option<Instant>) {
     super::steps::picture();
     noted(of.elapsed());
     if let Some(line) = way().aged(of.elapsed().as_secs_f32() * 1e3) {
+        let [card, beat, xell, present] = [0, 1, 2, 3].map(|i| PARTS[i].swap(0, Relaxed) as f64 / 1e3 / FRAMES as f64);
+        let line = format!("{line}; on the way to the window: card {card:.1}, even beat {beat:.1}, XeLL {xell:.1}, present {present:.1} ms");
+        filed(&line);
         tracing::info!("PC renderer: {line}");
     }
 }
@@ -297,7 +357,7 @@ mod tests {
             carded = (first.max(was) + about(load.card)).max(sent + 1.0);
             presented = shows;
             if let Some(left) = left {
-                late.waited((shows - sent) as f32, left, 33.0);
+                late.waited((shows - sent) as f32, left, Late::most(33.0, false));
             }
             if i == n / 4 {
                 from = carded;
@@ -327,16 +387,75 @@ mod tests {
         }
     }
 
+    /// Two pictures of each frame on a panel of 60, three of them in line at the most, `slow` frames of a hitch: how long a frame takes and how old its
+    /// input is when it is seen, both in the middle of the last half.
+    fn on_a_panel(left: Option<(f32, bool)>, card: f64, n: usize) -> (f64, f64) {
+        const REFRESH: f64 = 1000.0 / 60.0;
+        let mut late = Late::default();
+        let (mut free, mut rendered, mut carded, mut shows) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        // When the thread that presents took the frame before, when it was through with it, and the pictures' times.
+        let (mut took, mut through, mut held) = (0.0f64, 0.0f64, 0.0f64);
+        let mut line = VecDeque::from([0.0f64; 3]);
+        let (mut ages, mut times, mut seed) = (Vec::new(), Vec::new(), 0x2545_F491_4F6C_DD1Du64);
+        for i in 0..n {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let about = 1.0 + 0.1 * ((seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0);
+            let hitch = if i % 400 == 200 { 60.0 } else { 0.0 };
+            let tick = free + f64::from(late.now);
+            let built = tick + 12.0 * about + hitch;
+            let begins = built.max(rendered);
+            free = begins;
+            let sent = begins + 12.0 * about;
+            // (One frame may wait behind the one that is presented.)
+            rendered = sent.max(took);
+            let waited = rendered - sent;
+            carded = carded.max(sent) + card * about;
+            took = rendered.max(through);
+            let mut now = took.max(carded);
+            let began = now;
+            for _ in 0..2 {
+                now = now.max(line.pop_front().unwrap());
+                shows = ((now / REFRESH).floor() + 1.0).mul_add(REFRESH, 0.0).max(shows + REFRESH);
+                line.push_back(shows);
+            }
+            through = now;
+            if let Some((left, whole)) = left {
+                late.waited((waited + if whole { held } else { 0.0 }) as f32, left, Late::most(33.3, whole));
+            }
+            held = now - began;
+            if i > n / 2 {
+                ages.push(shows - tick);
+                times.push(shows);
+            }
+        }
+        ages.sort_by(f64::total_cmp);
+        ((times[times.len() - 1] - times[0]) / (times.len() - 1) as f64, ages[ages.len() / 2])
+    }
+
+    #[test]
+    fn a_line_to_the_panel_is_emptied_and_no_frame_is_lost() {
+        let [(took, age), (half_took, half), (whole_took, whole)] = [None, Some((6.0, false)), Some((6.0, true))].map(|left| on_a_panel(left, 25.0, 6000));
+        println!("card to spare: as it is {took:.2} ms, {age:.1} old; late {half_took:.2}, {half:.1}; with the line {whole_took:.2}, {whole:.1}");
+        assert!(half < age - 10.0 && whole < half - 10.0, "{age:.1} {half:.1} {whole:.1}");
+        assert!(half_took < took * 1.005 && whole_took < took * 1.005, "{took:.2} {half_took:.2} {whole_took:.2}");
+        // The card is the limit: nothing of the panel's to empty, and no slower.
+        let [(took, age), (whole_took, whole)] = [None, Some((6.0, true))].map(|left| on_a_panel(left, 38.0, 6000));
+        println!("the card is the limit: {took:.2} ms, {age:.1} old; with the line {whole_took:.2}, {whole:.1}");
+        assert!(whole_took < took * 1.01 && whole < age + 1.0, "{took:.2} {whole_took:.2}, {age:.1} {whole:.1}");
+    }
+
     #[test]
     fn after_a_pause_ticks_begin_as_they_come() {
         let start = Instant::now();
         let mut way = Way::default();
         way.tick(start);
-        (0..200).for_each(|_| way.late.waited(15.0, 4.0, 33.0));
+        (0..200).for_each(|_| way.late.waited(15.0, 4.0, Late::most(33.0, false)));
         assert!(way.late.now > 10.0);
         // One slow frame takes half of what it lacks at once.
         let was = way.late.now;
-        way.late.waited(0.0, 4.0, 33.0);
+        way.late.waited(0.0, 4.0, Late::most(33.0, false));
         assert!(way.late.now < was - 1.7);
         way.tick(start + Duration::from_secs(1));
         assert_eq!(way.late.now, 0.0);

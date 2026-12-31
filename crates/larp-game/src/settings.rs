@@ -1410,7 +1410,8 @@ pub const SETTINGS: &[Setting] = &[
         about: "Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time.",
         target: Target::FullReflections,
         choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Start("the title's quality table is changed at the start"),
+        // (`larp_hle::settings`: with the next start where nobody makes the title's pictures anew.)
+        when: When::Now,
         env: Some("LARP_FULL_REFLECTIONS"),
     },
     Setting {

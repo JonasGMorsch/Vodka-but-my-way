@@ -106,6 +106,16 @@ pub(super) fn holds() -> (u64, Vec<(&'static str, u64)>, u64) {
     (r.programs.made(), parts, r.space.counts.written.load(Relaxed))
 }
 
+pub(super) fn samplers_wait() -> bool {
+    STATE.get().is_some_and(|s| s.r.views.samplers_wait())
+}
+
+pub(super) fn samplers_anew() {
+    if let Some(s) = STATE.get() {
+        s.r.views.samplers_anew();
+    }
+}
+
 pub(super) fn pictures_given_up() -> u64 {
     STATE.get().map_or(0, |s| s.r.textures.given_up())
 }

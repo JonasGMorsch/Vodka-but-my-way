@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 pub use crate::render::Places;
-pub use crate::settings::{Told, Wishes};
+pub use crate::settings::{Textures, Told, Wishes};
 pub use crate::system::{Game, Messages};
 
 /// Takes the low addresses the renderer will want ([`crate::render::space::reserve_low`]): first of all in the process, if it draws directly.
@@ -34,6 +34,11 @@ pub fn wanted() -> bool {
 pub fn figures() -> (Option<f32>, Option<f32>, Option<[u64; 2]>, Option<[u32; 4]>, u64) {
     use crate::render as r;
     (r::screen::rate(), r::card_busy(), r::card_memory_used(), r::upscaling(), r::pipelines_waiting())
+}
+
+/// Frame generation, for the menu: whether AMD's library and Intel's can make pictures here, and whether Intel's makes them now (none: nobody does).
+pub fn generation() -> ([bool; 2], Option<bool>) {
+    crate::render::between::makers()
 }
 
 /// And what it holds: pipelines that are made, the card's memory by what it is for, the bytes the processor has written into it since the start.
@@ -90,4 +95,9 @@ pub unsafe fn install(hash: &str, base: usize, info: &larp_pe::ImageInfo, places
         crate::render::install(base, places)?;
         crate::system::install(base, info, game)
     }
+}
+
+/// Whether what the player says of the game's textures counts while it runs. After [`install`].
+pub fn textures_live() -> bool {
+    crate::render::samplers_go_live()
 }

@@ -8,7 +8,7 @@ use larp_hle::runtime::Title;
 use crate::{Console, Unimplemented};
 
 #[path = "gi_ultra.rs"]
-mod gi_ultra;
+pub(crate) mod gi_ultra;
 mod legacy;
 
 fn preserve_zero_title_data(data_root: &Path, title_id: u32) {
@@ -445,6 +445,9 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
     unsafe { gi_ultra::full_reflections(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { gi_ultra::fill_with_colour(&hash, image.base()) };
+    gi_ultra::goes_live();
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);

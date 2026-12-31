@@ -44,7 +44,7 @@ pub fn panel(rate: Option<f64>) {
 
 /// The shortest frame of the engine's whose pictures the screen can all show: with one generated between two, the time of two.
 pub(super) fn shortest() -> Duration {
-    shows(PANEL.load(Relaxed), super::screen::rate().is_some())
+    shows(PANEL.load(Relaxed), super::between::paired())
 }
 
 fn shows(step: u32, generated: bool) -> Duration {
@@ -422,6 +422,10 @@ mod tests {
 
     #[test]
     fn no_more_pictures_than_the_screen_shows() {
+        // (One frame without a generated picture changes nothing, three do, and the first with one does at once.)
+        use super::super::between::{goes, paired};
+        let seen = [true, false, false, false, true].map(|with| (goes(with), paired()).1);
+        assert_eq!(seen, [true, true, true, false, true]);
         assert_eq!([(16_667, true), (16_667, false), (5_556, true), (0, true)].map(|(step, g)| shows(step, g).as_micros()), [33_334, 16_667, 11_112, 0]);
     }
 

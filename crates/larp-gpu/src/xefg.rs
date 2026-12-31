@@ -289,25 +289,25 @@ enum QueueMode {
     Host,
 }
 
-/// Decide XeFG's queue from the request and its startup state. Only a
-/// pending XeFG asked for (`on()`) opts in: unset, `graphics`, unknown
-/// values, a run not asking for XeFG and a context already built or fallen
-/// back all keep the legacy graphics queue, so `queue_for` never loads the
+/// Decide XeFG's queue from the request and its startup state. A pending
+/// XeFG asked for (`on()`) gets a compute queue of its own (the default since
+/// 12/30/2026); `graphics`, a run not asking for XeFG and a context already
+/// built or fallen back all keep the legacy graphics queue, so `queue_for` never loads the
 /// SDK, installs list hooks or calls `compute_off` for them.
 fn queue_choice(requested: bool, state: Startup, value: Option<&str>) -> QueueMode {
     if !requested || state != Startup::Pending {
         return QueueMode::Graphics;
     }
     match value.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("own") => QueueMode::Own,
+        Some(v) if v.eq_ignore_ascii_case("graphics") => QueueMode::Graphics,
         Some(v) if v.eq_ignore_ascii_case("host") => QueueMode::Host,
-        _ => QueueMode::Graphics,
+        _ => QueueMode::Own,
     }
 }
 
-/// XeFG's queue: `LARP_XEFG_QUEUE=own` asks for a HIGH-priority compute queue
-/// of its own, `host` for the shared host compute queue; unset or `graphics`
-/// keeps the legacy graphics queue (`None`). Returns `None` without touching
+/// XeFG's queue: a HIGH-priority compute queue of its own unless told
+/// otherwise, `LARP_XEFG_QUEUE=host` for the shared host compute queue,
+/// `graphics` for the legacy graphics queue (`None`). Returns `None` without touching
 /// the SDK or list hooks when XeFG is not asked for or its swap chain is
 /// already made. Falls back to graphics where the host queue is DIRECT-typed
 /// (async compute off) or XeFG's lists cannot be retyped to this build:
@@ -399,7 +399,7 @@ fn make_compute_path(
     let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok();
     match (queue, fence) {
         (Some(queue), Some(fence)) => {
-            tracing::info!("XeFG: interpolation on a compute queue of its own (LARP_XEFG_QUEUE=own; unset or graphics keeps the graphics queue)");
+            tracing::info!("XeFG: interpolation on a compute queue of its own (LARP_XEFG_QUEUE=graphics keeps the graphics queue)");
             Some(ComputePath {
                 queue,
                 fence,
@@ -1159,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn xefg_queue_defaults_to_graphics_and_only_an_explicit_own_or_host_opts_in() {
+    fn xefg_queue_is_its_own_unless_told_otherwise() {
         let pending = Startup::Pending;
         // Not asked for: no env value opts in (and nothing loads the SDK).
         for value in [None, Some("own"), Some("host"), Some("graphics")] {
@@ -1170,12 +1170,11 @@ mod tests {
             assert_eq!(queue_choice(true, state, Some("own")), QueueMode::Graphics);
             assert_eq!(queue_choice(true, state, Some("host")), QueueMode::Graphics);
         }
-        // Pending and asked for: unset, graphics and unknown stay on the
-        // legacy graphics queue; only explicit own/host opt in.
-        assert_eq!(queue_choice(true, pending, None), QueueMode::Graphics);
-        assert_eq!(queue_choice(true, pending, Some("")), QueueMode::Graphics);
+        // Pending and asked for: its own, but for an explicit graphics or host.
+        assert_eq!(queue_choice(true, pending, None), QueueMode::Own);
+        assert_eq!(queue_choice(true, pending, Some("")), QueueMode::Own);
         assert_eq!(queue_choice(true, pending, Some("graphics")), QueueMode::Graphics);
-        assert_eq!(queue_choice(true, pending, Some("typo")), QueueMode::Graphics);
+        assert_eq!(queue_choice(true, pending, Some("typo")), QueueMode::Own);
         assert_eq!(queue_choice(true, pending, Some(" own ")), QueueMode::Own);
         assert_eq!(queue_choice(true, pending, Some("OWN")), QueueMode::Own);
         assert_eq!(queue_choice(true, pending, Some("host")), QueueMode::Host);

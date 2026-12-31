@@ -1,4 +1,4 @@
-//! XeFG's present call on a thread of its own (`LARP_XEFG_PRESENT_THREAD=1`, with `LARP_XEFG_QUEUE=own`).
+//! XeFG's present call on a thread of its own (where its queue is its own; `LARP_XEFG_PRESENT_THREAD=0`: not so).
 //!
 //! Intel's swap chain keeps the thread that calls Present until the title's picture of the frame before has gone out by its
 //! timer: 8.5 ms a frame on average, 18 ms at the 95th percentile, in which that thread sends nothing of the next
@@ -34,9 +34,9 @@ impl Drop for Over {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_XEFG_PRESENT_THREAD").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("LARP_XEFG_PRESENT_THREAD").map_or(true, |v| v.trim() != "0");
         if asked {
-            tracing::info!("XeFG: presents on a thread of their own (LARP_XEFG_PRESENT_THREAD=1)");
+            tracing::info!("XeFG: presents on a thread of their own (LARP_XEFG_PRESENT_THREAD=0: not so)");
         }
         asked
     }) && super::compute_path().is_some_and(|path| path.own)

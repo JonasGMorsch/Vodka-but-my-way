@@ -41,7 +41,7 @@ use larp_game::settings::{BLOCK_SIZE, ControllerOption, Kind, SETTINGS, ScreenEf
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
-pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, RESET, SCRIPT_BACK, input_with_pad_ids, pointer, suspend};
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, RESET, SCRIPT_BACK, focus, input_with_pad_ids, pointer};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys,
@@ -160,20 +160,28 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
+            // (The Radeon native renderer changes some by itself.)
+            _ if matches!(natively(self.def.target), Some(Native::Live | Native::Nothing)) => When::Now,
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
             }
             When::Now | When::Reset if self.held().is_some() => {
                 When::Start("raw reflections keep DLSS and Ray Reconstruction on while they run")
             }
+            When::Now if self.def.target == Target::FullReflections && !FULL_REFLECTIONS_LIVE.load(Ordering::Relaxed) => {
+                When::Start("the title's quality table is changed at the start")
+            }
             When::Now if self.waits_for_xess() => When::Start("XeSS frame generation is chosen at startup"),
             w => w,
         }
     }
 
-    /// Intel's swap chain generates, so XeSS comes and goes with a start.
+    /// Intel's swap chain generates, so XeSS comes and goes with a start. (The Radeon native renderer makes the window's buffers anew.)
     fn waits_for_xess(&self) -> bool {
-        use larp_gpu::dlssfg::{xess_asked, xess_presents};
+        use larp_gpu::dlssfg::{switches_xess, xess_asked, xess_presents};
+        if switches_xess() {
+            return false;
+        }
         match self.def.target {
             Target::FrameGeneration => xess_presents() || xess_asked(),
             Target::FrameGenerator => {
@@ -254,6 +262,47 @@ static RAW_FROM: AtomicU8 = AtomicU8::new(0);
 const RAW_FROM_VARIABLE: u8 = 1;
 /// The settings file has them on, whether or not the variable wins over it.
 const RAW_FROM_FILE: u8 = 2;
+
+/// Full-detail reflections can change while the title runs.
+static FULL_REFLECTIONS_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// The Radeon native renderer draws: 0 no, 1 yes, 2 and what is said of textures counts while the title runs.
+static RADEON_NATIVE: AtomicU8 = AtomicU8::new(0);
+
+/// The Radeon native renderer draws this run. `textures`: it can read the title's textures otherwise while it runs.
+pub fn radeon_native(textures: bool) {
+    RADEON_NATIVE.store(1 + u8::from(textures), Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Native {
+    /// Changes while the title runs.
+    Live,
+    /// It has nothing of the kind.
+    Nothing,
+}
+
+/// How an option that waits for a start elsewhere stands in the Radeon native renderer (`None`: as elsewhere, or that one does not draw).
+fn natively(target: Target) -> Option<Native> {
+    native_of(RADEON_NATIVE.load(Ordering::Relaxed), target)
+}
+
+fn native_of(native: u8, target: Target) -> Option<Native> {
+    if native == 0 {
+        return None;
+    }
+    match target {
+        Target::Upscaler | Target::UpscalerScale | Target::ScreenEffect(ScreenEffect::AimVignette) => Some(Native::Live),
+        Target::TextureSharpness | Target::AnisotropicFiltering => (native == 2).then_some(Native::Live),
+        // (The older renderer changes or replaces shaders for these.)
+        Target::ScreenEffect(_) | Target::ShadowSmoothing | Target::RawReflections => Some(Native::Nothing),
+        _ => None,
+    }
+}
+
+pub fn full_reflections_live() {
+    FULL_REFLECTIONS_LIVE.store(true, Ordering::Relaxed);
+}
 
 /// Whether reflections are asked for at full detail at every quality level.
 pub fn full_reflections() -> bool {
@@ -581,6 +630,9 @@ fn ours(def: &Setting, value: Option<f64>) {
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(def: &Setting) -> String {
+    if natively(def.target) == Some(Native::Nothing) {
+        return "No effect in the Radeon native renderer.".into();
+    }
     if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white") {
         if !larp_gpu::hdr::hdr_active() {
             return "No effect while HDR10 is inactive.".into();
@@ -2000,6 +2052,18 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_radeon_native_renderer_changes_while_the_title_runs() {
+        for target in [Target::Upscaler, Target::TextureSharpness, Target::ShadowSmoothing] {
+            assert_eq!(native_of(0, target), None, "another renderer draws");
+        }
+        assert_eq!([1, 2].map(|n| native_of(n, Target::TextureSharpness)), [None, Some(Native::Live)]);
+        assert_eq!([1, 2].map(|n| native_of(n, Target::UpscalerScale)), [Some(Native::Live); 2]);
+        assert_eq!(native_of(2, Target::ScreenEffect(ScreenEffect::AimVignette)), Some(Native::Live));
+        assert_eq!(native_of(2, Target::ScreenEffect(ScreenEffect::HeatHaze)), Some(Native::Nothing));
+        assert_eq!(native_of(2, Target::Hdr), None);
+    }
 
     #[test]
     fn taa_off_survives_boot_and_live_upscaler_switches() {

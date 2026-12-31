@@ -35,7 +35,7 @@ use super::{Opt, State};
 use catalog::{Item, Tab};
 use controls::Id;
 pub use input::{input, input_with_keys};
-pub(crate) use input::{input_with_pad_ids, suspend};
+pub(crate) use input::{focus, input_with_pad_ids};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;

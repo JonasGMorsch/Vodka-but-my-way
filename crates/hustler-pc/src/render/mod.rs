@@ -28,6 +28,9 @@ mod cached;
 mod card;
 pub(crate) mod clock;
 pub(crate) mod compiled;
+mod calmed;
+mod combed;
+mod guessed;
 mod crash;
 mod driver;
 mod driver_profile;
@@ -47,6 +50,7 @@ pub(crate) mod decode;
 mod ends;
 mod fidelityfx;
 mod fidelityfx_faster;
+mod intel_upscaler;
 pub(crate) mod engine;
 mod fast;
 mod field;
@@ -65,6 +69,7 @@ pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod late;
 pub(crate) mod steps;
+pub mod anti_lag;
 mod layouts;
 pub mod live;
 pub(crate) mod libraries;
@@ -160,8 +165,11 @@ pub(crate) static MARKS: std::sync::OnceLock<cached::Marks> = std::sync::OnceLoc
 pub(crate) static FSR_VERSION: std::sync::OnceLock<fn(&[String], bool) -> Option<usize>> = std::sync::OnceLock::new();
 /// [`crate::system::Game::around_turn`].
 pub(crate) static AROUND_TURN: std::sync::OnceLock<fn(&mut dyn FnMut())> = std::sync::OnceLock::new();
-/// [`crate::system::Game::texture_bias`].
-pub(crate) static TEXTURE_BIAS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+/// The game's samplers change with the player's settings, where the title makes its pictures anew: nothing is on the way to the card there.
+/// Whether they can ([`crate::scale::at_remaking`]).
+pub(crate) fn samplers_go_live() -> bool {
+    crate::scale::at_remaking(crate::scale::Remade { waits: hooks::samplers_wait, change: hooks::samplers_anew })
+}
 
 /// Who makes Intel's frame generation work on a compute queue ([`crate::system::Game::intel_computes`]).
 pub(crate) static INTEL_COMPUTES: std::sync::OnceLock<fn(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool> = std::sync::OnceLock::new();
@@ -178,6 +186,11 @@ pub(crate) fn upscaler_picked(own: u32) -> u32 {
 /// The sizes of the last picture AMD's upscaler made: what was drawn, what it became (width and height, twice).
 pub(crate) fn upscaling() -> Option<[u32; 4]> {
     hooks::upscaler::sizes()
+}
+
+/// Whether Intel's upscaler makes the pictures from now on, else AMD's.
+pub(crate) fn upscales_by_intel(intels: bool) {
+    intel_upscaler::want(intels);
 }
 
 /// How much AMD's upscaler sharpens from now on, 0 to 1; none: not at all.

@@ -1,4 +1,4 @@
-//! Evens out XeSS frame generation (`LARP_XEFG_SMOOTH_MS=<1..20>`, off when unset or 0).
+//! Evens out XeSS frame generation (`LARP_XEFG_SMOOTH_MS=<1..20>`, 12 when unset, 0: off).
 //!
 //! XeFG shows the generated picture as soon as the frame behind it is done, and the title's own picture half a frame
 //! later by its timer. The timer is steady; the frames are not (two in a row differ by 5 ms at the median, 13 ms one time

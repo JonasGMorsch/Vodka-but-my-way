@@ -53,7 +53,10 @@ It finds your card (RX 6000: `rdna2`, RX 7000: `rdna3`, RX 9000: `rdna4`, RTX 30
 | 3 | ours | 14 readers of the lighting's tile list | both makers' programs then read one layout; without it shadows are striped |
 | 4 | ours, RX 6000 only | 7 programs that kept registers in memory | none does any more |
 | 5 | **after PengVIn** (Panzanella), written anew | 9 light and ray programs | RX 6000: in use, 0.35 ms less of the card. RX 7000 and 9000: **a trial**, made into a folder of its own (`wide-tiles-pengvin`); eight of the nine there (`a53a7977` binds its data in another way on them and is left out); the script prints the command that compares the two. Nobody has done it yet. **One proven report gives it to everybody with that card from the start:** [how](../my-way/CONTRIBUTE-BACK.md#you-have-an-rx-7000-or-9000-the-pull-request-we-want-most) |
-| 6 | ours | mesh and pixel programs | a third of the draw calls |
+| 6 | ours | 10 programs: strands of hair, their shadows and blur, the sun's soft shadows | less noise where hair and shadows move, with FSR and XeSS. Looked at on an RX 6800; eight are changed by their shape, so other cards get them too, and one that looks otherwise keeps its own (the script names it). To go without: delete these files from `wide-tiles` (`soft.txt` lists them) |
+| 7 | ours | mesh and pixel programs | a third of the draw calls |
+
+Files made before 31 December: run `.\make-native.ps1` again. It leaves what is there and adds step 6 in a few seconds.
 
 Vodka Continued's own `packtool` (in `native/`) only packs and unpacks finished programs; it translates none.
 

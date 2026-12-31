@@ -52,7 +52,7 @@ if ($Missing) {
     "Added. The files before: $Out\render.before.pack (delete it when the game looks right)."; return
 }
 $theirs = Build (Join-Path $checkout 'tools\pack-base') (Join-Path $checkout 'target\make-pack-base') '[2 of 4] the pack maker of Hustler AMD, for the programs that trace rays'
-if ($Again) { foreach ($n in 'render.pack', 'pengvin.txt', 'steps.log', 'render.pipelines', 'render.runs', 'render.pixels', 'render.reads', 'base.pack', 'base.pipelines') { Remove-Item -LiteralPath "$Out\$n" -ErrorAction SilentlyContinue }; foreach ($n in 'wide-tiles', 'wide-tiles-pengvin', 'cured') { if (Test-Path -LiteralPath "$Out\$n") { Remove-Item -LiteralPath "$Out\$n" -Recurse } } }
+if ($Again) { foreach ($n in 'render.pack', 'pengvin.txt', 'soft.txt', 'steps.log', 'render.pipelines', 'render.runs', 'render.pixels', 'render.reads', 'base.pack', 'base.pipelines') { Remove-Item -LiteralPath "$Out\$n" -ErrorAction SilentlyContinue }; foreach ($n in 'wide-tiles', 'wide-tiles-pengvin', 'cured') { if (Test-Path -LiteralPath "$Out\$n") { Remove-Item -LiteralPath "$Out\$n" -Recurse } } }
 "[3 of 4] the shader files for $Card, 10 to 40 minutes"
 & "$direct\make-pack.ps1" -Lists $Lists -Card $Card -BaseMaker $theirs -Maker $ours -Shaders $Shaders -Dxc $dxc -Out $Out -Threads $Threads
 $trial = Join-Path $Out 'wide-tiles-pengvin'        # nine programs after PengVIn: in use where they are proven, else a trial in a folder of its own (cards.json)

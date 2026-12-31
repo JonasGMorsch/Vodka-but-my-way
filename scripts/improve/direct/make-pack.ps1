@@ -25,14 +25,20 @@ $pengvin = [ordered]@{
     '2809db6c31de483d' = , 'f88b55a11ffa98b2'; '2fe078146e7045ff' = , '10c9acd2181e2be1'; '5a51983c7d66607b' = , '1aa2036424a476cf'; '6d7fe7745ab9c6d8' = 'd19150412b3c0045', '-Gis', '-Qstrip_reflect', '-Qstrip_debug'; '940c2635dc1312f4' = , 'c82f61a027a25086'
     'a53a7977fe762268' = , '5525d83eeff7ff69'; 'b1317a69b11072be' = , 'f457e00fe101c5c3'; 'f22a76fcb967ee59' = , 'af85c44d68f6f482'; 'f607780aa8e502d0' = , '7e24a9a30e489305'
 }
+# Hair and soft shadows that move (12/31, looked at on an RX 6800 at 4K with FSR 4.1): the game takes a part of a pattern in each frame and leaves the mean to its console's upscaler.
+# Changed by their shape, for every card; one that looks otherwise keeps its own. Stages: 0 quad masks, 2 pixel, 3 compute. The first four: a strand's dice go round evenly; which step each takes
+$soft = @('b6df66af105d8b2d', 3, 'compute', (0, 2, 1, 3)), @('edc43d3e658a4b9d', 3, 'compute', (0, 2, 1, 3)), @('2d0cace65bc05bb2', 2, 'pixel', (, 3)), @('2d0cace65bc05bb2', 0, 'quad-mask-pixel', (, 3)),
+    @('240cb516c1af0bc3', 3, 'compute'), @('1d44a723bdebbf27', 3, 'compute'), @('b4b0427232707598', 3, 'compute'), @('abd7a22106898c66', 3, 'compute')
+# (written anew: the sun's shadows with nine turns, and the blur of hair along its strands; what each binds, as above)
+$softWritten = @('191ecaed66eea3b1', 3, 'compute', 'cs_6_6', 'c4012f7202c4faf2'), @('3c0e984537499224', 2, 'pixel', 'ps_6_6', 'c4e85fcdb04144fa')
 if (-not $FastMaths -and $Card -eq 'rdna2') { $FastMaths = '1' }; if (-not $KillsGoOn -and $Card -eq 'rdna2') { $KillsGoOn = 'all' }
 
 # What the pack makers call the card. Intel's: they know no Arc; NVIDIA's form asks for groups of 32 lanes at the most, which is what an Arc has too
 $kind = $(if ($Card -eq 'intel') { 'nvidia' } else { $Card })
 
 function Step([int]$N, [string]$What, [string[]]$Results, [scriptblock]$Do) {
-    if (-not ($Results | Where-Object { -not (Test-Path -LiteralPath $_) })) { "[$N of 6] ${What}: there already"; return }
-    Write-Host "[$N of 6] $What ..."; $w = [Diagnostics.Stopwatch]::StartNew(); & $Do | ForEach-Object { "         $_" } | Tee-Object -Variable said | Out-Host; [IO.File]::AppendAllText((Join-Path $Out 'steps.log'), "[$N] $What`r`n$($said -join "`r`n")`r`n")
+    if (-not ($Results | Where-Object { -not (Test-Path -LiteralPath $_) })) { "[$N of 7] ${What}: there already"; return }
+    Write-Host "[$N of 7] $What ..."; $w = [Diagnostics.Stopwatch]::StartNew(); & $Do | ForEach-Object { "         $_" } | Tee-Object -Variable said | Out-Host; [IO.File]::AppendAllText((Join-Path $Out 'steps.log'), "[$N] $What`r`n$($said -join "`r`n")`r`n")
     $not = @($Results | Where-Object { -not (Test-Path -LiteralPath $_) }); if ($not) { throw "step $N did not make $($not -join ', '): $Out\steps.log and step-$N.log" }; Write-Host ('         {0:0.0} minutes' -f $w.Elapsed.TotalMinutes)
 }
 # A pack maker in a process of its own, with these switches alone
@@ -81,9 +87,24 @@ try {
             [IO.File]::WriteAllText($mark, "$state`: $($did -join ' ')`r`n", $utf8); "$($did.Count) made"
         }
     }
+    Step 6 'hair and soft shadows that move' (Join-Path $Out 'soft.txt') {
+        $to = @($wide, $(if ($state -eq 'trial') { $trial }) | Where-Object { $_ }); $did = @()
+        foreach ($x in $soft) {
+            $row = $p.Find($x[0], $x[1]); if (-not $row) { "left out $($x[0]) ($($x[2])): not in the pack"; continue }
+            try { $code = $(if ($x.Count -gt 3) { [VodkaPack.Steps]::EvenDice($p.Program($row), [int[]]$x[3]) } else { [VodkaPack.Steps]::NineTurns($p.Program($row)) }) } catch { "left out $($x[0]) ($($x[2])): $($_.Exception.GetBaseException().Message)"; continue }
+            foreach ($f in $to) { [IO.File]::WriteAllBytes((Join-Path $f "$($x[0]).$($x[2]).dxil"), $code) }; $did += "$($x[0]).$($x[2])"
+        }
+        foreach ($x in $softWritten) {
+            $row = $p.Find($x[0], $x[1]); if (-not $row) { "left out $($x[0]): not in the pack"; continue }; $b = $p.Bindings($row); if ([VodkaPack.Steps]::Sha($b).Substring(0, 16) -ne $x[4]) { "left out $($x[0]): this pack binds it in another way"; continue }
+            $o = Join-Path $Out "$($x[0]).new"; $ErrorActionPreference = 'Continue'; $said = & (Join-Path $Dxc 'dxc.exe') -T $x[3] -E main -HV 2021 -O3 -Wno-conversion -Qstrip_reflect -Qstrip_debug -I (Join-Path $here '..\..\..\shaders\replace') -Fo $o (Join-Path $here "ported\$($x[0]).$($x[2]).hlsl") 2>&1; $ErrorActionPreference = 'Stop'
+            if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $o)) { "left out $($x[0]): dxc refused it: $("$said".Split("`n")[0])"; continue }
+            foreach ($f in $to) { Copy-Item -LiteralPath $o (Join-Path $f "$($x[0]).$($x[2]).dxil") -Force; [IO.File]::WriteAllBytes((Join-Path $f "$($x[0]).$($x[2]).bindings"), $b) }; Remove-Item -LiteralPath $o; $did += "$($x[0]).$($x[2])"
+        }
+        [IO.File]::WriteAllText((Join-Path $Out 'soft.txt'), "$($did -join ' ')`r`n", $utf8); "$($did.Count) of $($soft.Count + $softWritten.Count) made"
+    }
     if ($kind -eq 'nvidia') { $w = @([VodkaPack.Steps]::TooWide($p, $wide)); if ($w) { throw "these programs ask for 64 lanes, which this card does not have: $($w -join ' ')" }; '         no program asks for more than 32 lanes' }
     if (-not $NotJoined) {
         $runs, $pixels, $reads = 'render.runs', 'render.pixels', 'render.reads' | ForEach-Object { Join-Path $Out $_ }
-        Step 6 'the forms for joined draws, and what their pixel programs read' ($runs, $pixels, $reads) { [VodkaPack.Steps]::JoinDraws($p, $runs, $pixels, $Threads); [VodkaPack.Steps]::TableReads($p, $reads, $Threads) }
+        Step 7 'the forms for joined draws, and what their pixel programs read' ($runs, $pixels, $reads) { [VodkaPack.Steps]::JoinDraws($p, $runs, $pixels, $Threads); [VodkaPack.Steps]::TableReads($p, $reads, $Threads) }
     }
 } finally { $p.Close() }

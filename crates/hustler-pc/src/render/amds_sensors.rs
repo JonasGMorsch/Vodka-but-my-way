@@ -64,16 +64,40 @@ impl Card {
     }
 }
 
-/// In percent; `None`: no card of AMD's says so (yet).
+/// What the driver says is of one moment: 97, 60, 93 while the card did the same all along (12/31/2026). So the mean of the last two seconds is told.
+#[derive(Default)]
+struct Lately {
+    said: std::collections::VecDeque<f32>,
+}
+
+impl Lately {
+    const MOST: usize = 8;
+
+    /// The mean with this one; no number where the driver has none any more.
+    fn with(&mut self, now: Option<f32>) -> f32 {
+        let Some(now) = now else {
+            self.said.clear();
+            return f32::NAN;
+        };
+        self.said.push_back(now);
+        if self.said.len() > Self::MOST {
+            self.said.pop_front();
+        }
+        self.said.iter().sum::<f32>() / self.said.len() as f32
+    }
+}
+
+/// In percent, of the last two seconds; `None`: no card of AMD's says so (yet).
 pub(super) fn busy() -> Option<f32> {
     static LAST: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
     static ASKS: OnceLock<()> = OnceLock::new();
     ASKS.get_or_init(|| {
         let work = || {
             let Some(card) = Card::find() else { return };
+            let mut lately = Lately::default();
             loop {
-                LAST.store(card.busy().unwrap_or(f32::NAN).to_bits(), Relaxed);
-                std::thread::sleep(Duration::from_millis(500));
+                LAST.store(lately.with(card.busy()).to_bits(), Relaxed);
+                std::thread::sleep(Duration::from_millis(250));
             }
         };
         let _ = std::thread::Builder::new().name("pc-card-busy".into()).spawn(work);
@@ -84,6 +108,18 @@ pub(super) fn busy() -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_moment_does_not_swing_the_number() {
+        let mut lately = Lately::default();
+        assert_eq!(lately.with(Some(90.0)), 90.0);
+        (0..7).for_each(|_| drop(lately.with(Some(90.0))));
+        assert_eq!(lately.with(Some(50.0)), 85.0);
+        // (Eight later ones, and it is forgotten.)
+        assert_eq!((0..8).map(|_| lately.with(Some(90.0))).last(), Some(90.0));
+        assert!(lately.with(None).is_nan());
+        assert_eq!(lately.with(Some(10.0)), 10.0);
+    }
 
     /// For people: what it says, and how long that takes.
     #[test]

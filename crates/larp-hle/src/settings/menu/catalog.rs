@@ -473,7 +473,8 @@ macro_rules! options {
 options! {
     IMAGE("Image quality") {
         "upscaler" => row("Upscaling",
-            "Rebuilds a sharp image from fewer pixels. TAAU is the game's own upscaler. DLSS needs an RTX GPU."),
+            "Rebuilds a sharp image from fewer pixels. TAAU is the game's own upscaler. DLSS needs an RTX GPU. \
+             The Radeon native renderer has FSR and XeSS."),
         "upscaler_mode" => row("Upscaling mode",
             "Lower modes render fewer pixels for more FPS. Native renders at full resolution.")
             .when(|v| v("upscaler") > 0.0),
@@ -495,7 +496,7 @@ options! {
              when the game already runs at 40 FPS or more."),
         "frame_generator" => row("Frame generation type",
             "DLSS works on RTX 40 and 50. On RTX 20 and 30 it needs Unlock frame generation or DLSS INT8 in the \
-             launcher. FSR and XeSS give 2x on NVIDIA and AMD GPUs. XeSS applies after a restart.")
+             launcher. FSR and XeSS give 2x on any GPU. In the usual renderer XeSS needs a restart.")
             .when(|v| v("frame_generation") > 0.0),
         "reflex" => row("NVIDIA Reflex",
             "Makes the game react faster to your input. Boost also keeps the GPU clock high, which uses more power."),
@@ -522,7 +523,8 @@ options! {
             "Softens the grainy edges of ray-traced lamp shadows. Only works with Ray-traced local shadows on Medium or \
              higher. Costs some FPS. Applies after a restart."),
         "full_reflections" => row("Full-detail reflections",
-            "Reflections in water and glass look sharper. Costs some FPS. Applies after a restart."),
+            "Reflections on surfaces and glass look sharper. Costs some FPS. Water keeps its own detail. With the usual \
+             renderer it applies after a restart."),
         "draw_scale" => row("Draw distance",
             "How far away objects and grass keep their detail. Below 100%, the game also hides more small objects.")
             .slider(),

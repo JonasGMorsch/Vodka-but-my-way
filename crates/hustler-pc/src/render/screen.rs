@@ -30,7 +30,7 @@ use super::submit::lock;
 use super::fidelityfx::{Between, Generator, Library};
 use super::textures::{Tex, Textures};
 use super::xess::{self, Intel};
-use super::{between, frames, late, pictures};
+use super::{anti_lag, between, frames, late, pictures};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -290,6 +290,7 @@ impl State {
             _ => None,
         };
         let evenly = maker == Some(between::Maker::Amd) || kind.is_some();
+        between::shows(maker.filter(|_| evenly));
         // (A window without generated pictures shows what the engine's own queue made.)
         match end {
             Some((queue, _)) if evenly => self.queue = queue,
@@ -380,6 +381,7 @@ impl State {
             let shot = Shot { size, format, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
             self.shots.take(frame, shot);
         }
+        between::goes(false);
         let sent = Instant::now();
         chain.present()?;
         Shown::tell(&self.air, [came, sent, Instant::now()]);
@@ -589,6 +591,8 @@ impl State {
             }
             self.shots.take(frame, Shot { size: [size[0], height], format, pitch, rows, white: 0.0 });
         }
+        anti_lag::ends();
+        between::goes(both || intels && inputs.is_some());
         let sent = Instant::now();
         let told = e.paced.give(paced::Frame { set, patches, both, made, step, inputs: inputs.filter(|_| intels), input: self.input.take() }).map(|waited| {
             late::waited(waited);
@@ -920,6 +924,22 @@ pub(super) fn texture_like(device: &ID3D12Device, texture: &ID3D12Resource) -> R
         MipLevels: of.MipLevels,
         Format: of.Format,
         SampleDesc: of.SampleDesc,
+        ..Default::default()
+    };
+    created(device, &desc)
+}
+
+/// A texture of ours for a program to write, of a width, a height and a format.
+pub(super) fn texture_to_write(device: &ID3D12Device, (width, height, format): (u64, u32, i32)) -> Result<ID3D12Resource, String> {
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: width,
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(format),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ..Default::default()
     };
     created(device, &desc)
@@ -1379,15 +1399,15 @@ fn on(name: &str) -> bool {
 /// each as long as the last, the processor does not: left to itself it is late with one frame and early with the next, and what moves in the
 /// picture moves by those steps. Held to the card's steps it is even, and the picture is of a moment closer to when it is seen.
 fn in_step() -> Option<u64> {
-    static AHEAD: OnceLock<Option<u64>> = OnceLock::new();
+    static AHEAD: super::live::Live = super::live::Live::new("LARP_PC_RENDER_EVEN");
     // (As it is unless somebody says otherwise: `0` is off.)
-    *AHEAD.get_or_init(|| std::env::var("LARP_PC_RENDER_EVEN").map_or(Some(1), |v| v.trim().parse().ok()).filter(|&n| n != 0))
+    Some(AHEAD.get().unwrap_or(1)).filter(|&n| n != 0)
 }
 
 /// Every present waits for the screen's refresh (`LARP_VSYNC=1`).
 fn wants_refresh() -> bool {
-    static WANTS: OnceLock<bool> = OnceLock::new();
-    *WANTS.get_or_init(|| on("LARP_VSYNC"))
+    static WANTS: super::live::Live = super::live::Live::new("LARP_VSYNC");
+    WANTS.get() == Some(1)
 }
 
 fn flags(tears: bool) -> DXGI_SWAP_CHAIN_FLAG {

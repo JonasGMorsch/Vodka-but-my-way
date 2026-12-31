@@ -31,6 +31,7 @@ use super::fast::Map;
 use super::asleep;
 use super::kept::Kept;
 use super::clock;
+use super::combed;
 use super::crash;
 use super::created;
 use super::live::Live;
@@ -834,8 +835,8 @@ fn peek<T: Copy>(place: usize) -> T {
 
 /// Far windows are drawn when the card has worked out which there are (`LARP_PC_WINDOW_WAIT=0`: as the engine asks for it, without).
 fn waits_for_windows() -> bool {
-    static WAITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WAITS.get_or_init(|| !std::env::var("LARP_PC_WINDOW_WAIT").is_ok_and(|v| v.trim() == "0"))
+    static WAITS: super::live::Live = super::live::Live::new("LARP_PC_WINDOW_WAIT");
+    WAITS.get() != Some(0)
 }
 
 /// Whether what paints a film's bars is left out for a picture and a depth of these sizes. The engine draws it behind the upscaler, in texels of the
@@ -1669,6 +1670,28 @@ impl Recorder {
         }
     }
 
+    /// Notes what a program that writes the surface of hair works with ([`combed`]).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn note_hair(&mut self, pipe: Pipe) {
+        // SAFETY: the caller's: the records are the engine's, bound now.
+        unsafe {
+            let Some(i) = pipe.roots(self.ctx).and_then(|roots| roots.table_at(combed::TABLE)) else { return };
+            let textures = combed::ENTRIES.map(|entry| {
+                let record = self.cell(1, i, entry).record;
+                if record == 0 {
+                    return None;
+                }
+                let (Says::Shader { resource, .. } | Says::Unordered { resource, .. }) = self.r.views.read(record)? else { return None };
+                self.r.textures.get(resource.object)
+            });
+            if let [Some(strands), Some(normals), Some(directions)] = textures {
+                combed::note([strands, normals, directions]);
+            }
+        }
+    }
+
     /// See [`Self::dispatch`].
     ///
     /// # Safety
@@ -1724,6 +1747,12 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
+            }
+            // (What is bound is known from here on.)
+            if let Some(program) = self.program.as_ref().and_then(|(_, p)| p.compute())
+                && combed::wants(program)
+            {
+                self.note_hair(pipe);
             }
             // More groups than a PC promises go in parts, if the program can tell them apart.
             let (most, whose) = self.program.as_ref().map_or((1, 0), |(_, p)| (p.parts, p.whose));
@@ -2012,7 +2041,8 @@ impl Recorder {
 
     /// Writes down what is neither a draw nor a dispatch.
     fn note(&mut self, what: impl FnOnce() -> String) {
-        if listing::on() {
+        // (A build or an unpacking can be told of before its list is open: written down without one, it broke that very build.)
+        if listing::on() && self.open.is_some() {
             let list = self.list();
             // SAFETY: the list that is open.
             unsafe { listing::say(self.number, self.calls, format!("- {:x} {}", self.ctx, what()), &list, None, None) };

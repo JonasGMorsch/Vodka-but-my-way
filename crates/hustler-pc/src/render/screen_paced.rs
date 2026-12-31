@@ -123,7 +123,9 @@ impl Show {
     /// Presents a frame the card has drawn through Intel's library: how many pictures the window gets for it.
     fn by_intel(&mut self, device: &ID3D12Device, frame: &Frame) -> Result<u32, String> {
         let intel = self.chain.intel.as_mut().ok_or("the window's buffers are not Intel's")?;
+        let began = Instant::now();
         intel.begin();
+        late::part(late::Part::Xell, began);
         let n = self.air.open(device)?;
         let list = self.air.all[n].list.clone();
         // SAFETY: a plain query.
@@ -144,8 +146,14 @@ impl Show {
         self.air.wait(self.air.n)?;
         steps::every(frame.step);
         intel.before_present();
+        let both = intel.on();
+        steps::comes(both);
+        let began = Instant::now();
         self.chain.present()?;
+        late::part(late::Part::Present, began);
+        late::presented(began.elapsed());
         let shown = self.chain.intel.as_mut().map_or(Ok(1), Intel::after_present);
+        steps::came(both, *shown.as_ref().unwrap_or(&1));
         told.and(shown)
     }
 }
@@ -302,7 +310,8 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
     // SAFETY: the calling thread's own rank.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let mut last: Option<Instant> = None;
-    let (most, mut even) = (larp_core::beat::most(), larp_core::beat::Beat::with(larp_core::beat::lead()));
+    static MOST: super::super::live::Live = super::super::live::Live::new("LARP_PC_BEAT_MS");
+    let mut even = larp_core::beat::Beat::with(larp_core::beat::lead());
     let (mut spare, mut gaps) = (Spare::default(), Gaps::new(Instant::now()));
     let mut line = lock(&shared.line);
     loop {
@@ -319,16 +328,22 @@ fn work(shared: &Shared, device: &ID3D12Device, made: &ID3D12Fence, intel: bool)
         shared.told.notify_all();
         drop(line);
         // SAFETY: a fence of the screen's. (Without an event the call itself waits; of a card that is gone all fences are at their end.)
+        let taken = Instant::now();
         let _ = unsafe { if made.GetCompletedValue() < frame.made { made.SetEventOnCompletion(frame.made, Default::default()) } else { Ok(()) } };
         let ready = Instant::now();
+        late::part(late::Part::Card, taken);
         if intel {
-            // The pictures of uneven frames go on the frames' average beat, held by a little at the most: V7's way (`LARP_XEFG_SMOOTH_MS`).
+            // `LARP_PC_BEAT_MS=<20 at most>`: the pictures of uneven frames go on the frames' average beat, held by so much at the most: V7's way. Off: until
+            // 12/30/2026 this asked `Frame::both`, which a frame for Intel's library never has, so nobody has seen it here, and the presents' even steps
+            // ([`steps::every`]) and the turn of the picture ([`super::super::pace`]) were found smooth without it. It costs what it holds.
             let hurry = {
                 let line = lock(&shared.line);
                 line.hurry || line.over
             };
-            if !most.is_zero() && frame.both && !hurry {
+            let most = Duration::from_millis(MOST.get().map_or(0, |ms| ms.min(20)));
+            if !most.is_zero() && frame.inputs.is_some() && !hurry {
                 sleep_until(even.release(ready, most));
+                late::part(late::Part::Beat, ready);
             } else {
                 even = larp_core::beat::Beat::with(larp_core::beat::lead());
             }

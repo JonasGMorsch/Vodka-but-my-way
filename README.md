@@ -51,6 +51,19 @@ Some of the steps on the way, each measured against the build before it with six
 
 (The last two with quick builds. Lines do not add up exactly: laps of different sessions differ a little.) **One PC, one route.** Your numbers will be others; please [send them](docs/my-way/CONTRIBUTE-BACK.md).
 
+## New on 31 December
+
+All of this is in the Radeon native renderer and **on by default**. Looked at in play on one RX 6800, at 4K with FSR 4.1 performance and XeSS 2x. On other cards nobody has seen it yet.
+
+- **Hair that moves is no longer full of noise.** The game tells the upscaler for each pixel how its own strand moves, and the strand beside it swings another way: a tenth of the neighbours differ by more than five pixels, on skin it is a hundredth of one. So the upscaler looked for the frames before in all the wrong places. Now a lock moves as one (`LARP_PC_HAIR_MOTION`). No blur is added by this. 0.1 ms with a head up close, 0.3 ms with hair all over the screen.
+- **Strands, their shadows and the sun's soft shadows** are drawn with a pattern of which the game shows a part in each frame, for its console's upscaler to average. Others show it as speckles where something moves. The dice of the strands go round evenly now, and soft shadows take all nine turns of their pattern in every frame, three where there is no edge. The game's blur over hair goes along the strands and not across them. **What the shadows cost is not measured yet.** These are shader files: run [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md) again, it adds only what is missing.
+- **XeSS upscaling** beside FSR, chosen in the settings (F10) while you play. So are frame generation on and off, texture sharpness, anisotropic filtering and full-detail reflections.
+- **Water by night was black** at Ultra and with full-detail reflections. Mended.
+- **Dark dots in reflecting windows** are gone.
+- **XeSS frame generation:** generates and shows its pictures on a queue and a thread of its own by default.
+- **The map** has all its frames at once, PC settings and *Quit game* take the pad behind another window, and the window has its icon.
+- **What did not help hair,** so that nobody has to try it again: smoothing the picture before the upscaler (soft, and the noise stays; `LARP_PC_COMBED` is still there, off), and dice that never change (ropes that pop in and out).
+
 ## New on 30 December
 
 - **The Radeon native renderer in one command:** [`play\make-native.ps1`](docs/improvement-loop/RADEON-NATIVE.md) makes its shader files from your own game, for Radeon RX 6000 and newer, GeForce RTX 30 and newer and Intel Arc. Windows' own PowerShell and nothing like Python; no second project to find any more: Hustler's pack maker, by CoinTosser and Macko, [is in here](tools/pack-base/README.md).
@@ -121,7 +134,8 @@ Whatever you use: the rules are the same, and the person at the PC has the last 
 - It is based on Vodka Continued **1.1.4**. The usual renderer was flown with it by day on one route only; HDR, Linux, multiplayer and the launcher not at all.
 - The Radeon native renderer lost the graphics card six times on 27 December. One cause is found and closed; whether it was the only one is not proven. It needs a pack, so the program alone starts the usual renderer; our scripts start the native one.
 - Shadow maps beside the lighting, and the shorter programs: compared by day and by night, but not in rain, at sea or indoors.
-- **Grain** at the edges of moving shadows: the game draws them with few samples, and FSR 4.1 does not smooth that where a shadow moves. Both renderers have it. Grain in reflections: cause not found.
+- **Grain** at the edges of moving shadows: the sun's are mended in the Radeon native renderer (31 December), the usual renderer still has it. **Lamps' shadows on hair** still flicker: the same cause, a fix is written but not looked at. Grain in reflections: cause not found.
+- **What the smoother shadows of 31 December cost** is not measured. The tables above are from before them.
 - **The shader files `make-native.ps1` makes are newer than those of our numbers** and were not yet flown with the native renderer. What differs: [RADEON-NATIVE.md](docs/improvement-loop/RADEON-NATIVE.md#known-faults).
 - When the card's memory is full (about 15 of 16 GB after some minutes at 4K here) there can still be stops.
 - **Coming from the official version,** shaders compile once anew: our translator and some shader files differ. The release guard `v072_cache_compat` lists our files beside the official ones since 30 December.

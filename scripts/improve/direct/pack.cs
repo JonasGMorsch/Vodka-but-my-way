@@ -163,6 +163,86 @@ namespace VodkaPack
             if (bad.Count > 0) throw new InvalidDataException(string.Join("; ", bad)); return Readers.Length + " of " + Readers.Length + " made";
         }
 
+        // ---- hair and its shadows, for upscalers that are not the console's ------------------------------------------------------------------------------
+        // The game takes a part of a pattern in each frame and leaves the mean of many frames to its console's upscaler. Others show the pattern where something moves.
+        // Both changes go by the shape of the program, not by its numbers, and refuse one that looks otherwise.
+        static List<string> MainOf(byte[] program, out string head, out string tail)
+        {
+            string t = Dxc.Text(program); int a = t.IndexOf("define void @main", StringComparison.Ordinal), z = a < 0 ? -1 : t.IndexOf("\n}", a, StringComparison.Ordinal); if (z < 0) throw new No("no main");
+            head = t.Substring(0, a); tail = t.Substring(z); return t.Substring(a, z - a).Split('\n').ToList();
+        }
+        // Strands thinner than a pixel are drawn by dice of pixel, strand and frame. The dice of pixel and strand stay; over the frames they go round evenly, by steps of the golden ratio and
+        // its like, so a few frames have a strand's true share. order: which step each of the dice takes, in the order they are thrown (-1: none).
+        public static byte[] EvenDice(byte[] program, int[] order)
+        {
+            string head, tail, t = string.Join("\n", MainOf(program, out head, out tail)); long[] step = { 3518319155, 3242174889, 2447445415, 2654435769 };
+            var m = X.Line(t, @"^  (%\d+) = add i32 (%\d+), (%\d+)[^\n]*\n(?:[^\n]*\n)?  %\d+ = add i32 \1, 37\b"); if (!m.Success || X.Lines(t, @"^  %\d+ = add i32 %\d+, 37\b").Count() != 1) throw new No("where the frame comes into the dice");
+            string sum = m.G(1), strand = m.G(2), frame = m.G(3); Func<string, string, Match> made = (v, how) => X.Line(t, @"^  " + X.Esc(v) + " = " + how);
+            var w = made(frame, @"bitcast float (%\d+) to i32"); var e = made(w.G(1), @"extractvalue .* (%\d+), 0\b"); var at = made(e.G(1), @"call .*rawBufferLoad.*i32 (%\d+), i32 undef, i8 1\b"); if (!w.Success || !e.Success || !at.Success || !made(at.G(1), "add i32 1520,").Success) throw new No("it is not the frame's number");
+            // (Each of the dice: a fraction, times 52.98, of which the fraction again, kept below 1.)
+            var what = new Dictionary<string, string>(); foreach (var l in X.Lines(t, @"^  (%\d+) = (.*?)(?:\s+;.*)?$")) what[l.G(1)] = l.G(2); Func<string, string> of = v => { string r; return what.TryGetValue(v, out r) ? r : ""; };
+            var dice = X.Lines(t, @"^  (%\d+) = (select i1 %\d+, float 0x3FEFFFFFE0000000, float (%\d+))").Where(d => { var g = X.At(of(d.G(3)), @"call float @dx\.op\.unary\.f32\(i32 22, float (%\d+)\)"); return g.Success && X.At(of(g.G(1)), "fmul fast float 0x404A7DD040000000,").Success; }).ToList();
+            if (dice.Count < order.Length) throw new No(dice.Count + " dice");
+            string turn = string.Concat(order.Where(k => k >= 0).Distinct().OrderBy(k => k).Select(k => "  %own.a" + k + " = mul i32 " + frame + ", " + unchecked((int)step[k]) + "\n  %own.b" + k + " = lshr i32 %own.a" + k + ", 8\n  %own.c" + k + " = uitofp i32 %own.b" + k + " to float\n  %own.p" + k + " = fmul fast float %own.c" + k + ", 0x3E70000000000000\n"));
+            for (int n = order.Length - 1; n >= 0; n--)         // (from the end: the places before stay)
+            {
+                if (order[n] < 0) continue; int k = order[n]; var d = dice[n]; string v = d.G(1); int i = d.Index, z = t.IndexOf('\n', i);
+                t = t.Substring(0, i) + "  %own.r" + k + " = " + d.G(2) + "\n  %own.t" + k + " = fadd fast float %own.r" + k + ", %own.p" + k + "\n  %own.g" + k + " = fcmp fast oge float %own.t" + k + ", 1.000000e+00\n  %own.m" + k + " = fadd fast float %own.t" + k + ", -1.000000e+00\n  " + v + " = select i1 %own.g" + k + ", float %own.m" + k + ", float %own.t" + k + t.Substring(z);
+            }
+            int from = m.Index, to = t.IndexOf('\n', from) + 1; return Dxc.Make(head + t.Substring(0, from) + "  " + sum + " = add i32 " + strand + ", 0\n" + turn + t.Substring(to) + tail);
+        }
+
+        static Dictionary<string, int[]> Blocks(List<string> L)
+        {
+            var b = new Dictionary<string, int[]>(); string at = "entry"; int f = 0; for (int i = 0; i < L.Count; i++) { var m = X.At(L[i], @"; <label>:(\d+)"); if (m.Success) { b[at] = new[] { f, i }; at = m.G(1); f = i; } } b[at] = new[] { f, L.Count }; return b;
+        }
+        // A shadow's soft edge is three compares, turned by a ninth of a circle with each frame. Here they are taken at all nine turns in every frame, or at three where all agree, which is
+        // where there is no edge; what goes on is the mean. (With a see-through shadow behind the first, both.)
+        public static byte[] NineTurns(byte[] program)
+        {
+            string head, tail; var L = MainOf(program, out head, out tail); int done = 0; const string Compare = "sampleCmpLevelZero";
+            while (true)
+            {
+                var B = Blocks(L); var order = B.OrderBy(x => x.Value[0]).Select(x => x.Key).ToList(); string first = null; Func<string, List<string>> code = b => L.GetRange(B[b][0], B[b][1] - B[b][0]);
+                foreach (var b in order)
+                {
+                    var c = code(b); if (c.Count(l => l.Has(Compare)) < 3 || c.Any(l => l.Has("%own")) || Enumerable.Range(0, done).Any(n => c.Any(l => l.Has("label %own" + n + ".head")))) continue;
+                    if (order.Any(p => p != b && code(p).Any(l => l.Has(Compare)) && code(p).Skip(Math.Max(0, code(p).Count - 3)).Any(l => l.Has("br i1") && X.In(l, "%" + b + @"\b").Success))) continue; first = b; break;
+                }
+                if (first == null) break;
+                string o = "%own" + done; int f = B[first][0], e = B[first][1]; done++; Func<string, List<string>> phis = b => code(b).Where(l => l.Has(" = phi ")).ToList(); Func<string, string> name = l => X.At(l, @"  (%\d+)").G(1);
+                var way = X.In(string.Join("\n", code(first)), @"br i1 %\w+, label %(\d+), label %(\d+)"); if (!way.Success) throw new No("the way behind the compares"); string mid = way.G(1), end = mid; bool two = code(mid).Count(l => l.Has(Compare)) >= 3; var give = new List<KeyValuePair<string, string>>();
+                if (two)
+                {
+                    end = X.In(string.Join("\n", code(mid)), @"br i1 %\w+, label %(\d+), label").G(1); if (end == "") throw new No("the way behind the second compares");
+                    give.AddRange(phis(mid).Where(l => X.In(l, @"phi float \[ 1\.000000e\+00, %" + first + @" \]").Success).Select(l => new KeyValuePair<string, string>(name(l), "float")));
+                    give.AddRange(phis(end).Where(l => X.In(l, @"phi (i32 \[ 0|float \[ 0\.000000e\+00), %" + mid + @" \]").Success).Select(l => new KeyValuePair<string, string>(name(l), X.In(l, @"phi (\w+)").G(1))));
+                }
+                else give.AddRange(phis(end).Where(l => X.In(l, @"phi float \[ 0\.000000e\+00, %" + first + @" \]").Success).Select(l => new KeyValuePair<string, string>(name(l), "float")));
+                if (give.Count != (two ? 4 : 1)) throw new No(give.Count + " results of a shadow");
+                string body = string.Join("\n", code(first)); var trig = L.Take(e).Select(l => X.In(l, @"(%\d+) = call float @dx\.op\.unary\.f32\(i32 (1[23]),")).Where(x => x.Success && X.In(body, X.Esc(x.G(1)) + @"\b").Success).ToList();
+                if (trig.Count != 2 || trig[0].G(2) == trig[1].G(2)) throw new No("the turn of the pattern"); string sin = trig.First(x => x.G(2) == "13").G(1), cos = trig.First(x => x.G(2) == "12").G(1);
+                int last = B[end][0], top = f + 1, bottom = last + 1; for (int i = f + 1; i < e; i++) if (L[i].Has(" = phi ")) top = i + 1; for (int i = last + 1; i < B[end][1]; i++) if (L[i].Has(" = phi ")) bottom = i + 1; int many = give.Count;
+                var H = new List<string> { "  br label " + o + ".head", "", o.Substring(1) + ".head:", "  " + o + ".i = phi i32 [ 0, %" + first + " ], [ " + o + ".i1, %" + end + " ]" }; for (int n = 0; n < many; n++) H.Add("  " + o + ".s" + n + " = phi float [ 0.000000e+00, %" + first + " ], [ " + o + ".t" + n + ", %" + end + " ]");
+                H.AddRange(new[] { ".m = urem i32 @.i, 3", ".d = udiv i32 @.i, 3", ".m3 = mul i32 @.m, 3", ".o = add i32 @.m3, @.d", ".f = uitofp i32 @.o to float", ".r = fmul fast float @.f, 0x3FE6571B80000000", ".sn = call float #dx.op.unary.f32(i32 13, float @.r)", ".cs = call float #dx.op.unary.f32(i32 12, float @.r)",
+                    ".a = fmul fast float " + sin + ", @.cs", ".b = fmul fast float " + cos + ", @.sn", ".sin = fadd fast float @.a, @.b", ".c = fmul fast float " + cos + ", @.cs", ".e = fmul fast float " + sin + ", @.sn", ".cos = fsub fast float @.c, @.e" }.Select(l => "  " + o + l.Replace("@", o).Replace("#", "@")));
+                var E = new List<string>(); var mean = new Dictionary<string, string>(); Action<string> add = l => E.Add("  " + l.Replace("@", o)); string agree = null;
+                for (int n = 0; n < many; n++) { string x = give[n].Key; if (give[n].Value == "i32") { x = o + ".x" + n; add("@.x" + n + " = bitcast i32 " + give[n].Key + " to float"); } add("@.t" + n + " = fadd fast float @.s" + n + ", " + x); }
+                add("@.i1 = add i32 @.i, 1"); add("@.n = uitofp i32 @.i1 to float"); add("@.z = icmp ult i32 @.i1, 9"); add("@.three = icmp eq i32 @.i1, 3");
+                for (int n = 0; n < many; n++)
+                {
+                    add("@.lo" + n + " = fcmp fast ole float @.t" + n + ", 0x3F1A36E2E0000000"); add("@.hi" + n + " = fcmp fast oge float @.t" + n + ", 0x4007FF2E40000000"); add("@.ag" + n + " = or i1 @.lo" + n + ", @.hi" + n);
+                    if (agree == null) agree = o + ".ag" + n; else { add("@.al" + n + " = and i1 " + agree + ", @.ag" + n); agree = o + ".al" + n; }
+                }
+                add("@.stop = and i1 @.three, " + agree); add("@.on = xor i1 @.stop, true"); add("@.more = and i1 @.z, @.on"); add("br i1 @.more, label @.head, label @.out"); E.Add(""); E.Add(o.Substring(1) + ".out:");
+                for (int n = 0; n < many; n++) { add("@.mean" + n + " = fdiv fast float @.t" + n + ", @.n"); mean[give[n].Key] = o + ".mean" + n; if (give[n].Value == "i32") { add("@.bits" + n + " = bitcast float @.mean" + n + " to i32"); mean[give[n].Key] = o + ".bits" + n; } }
+                Func<string, string, string, string> put = (l, was, now) => X.Sub(l, X.Esc(was) + @"(?!\d)", now); string h = o + ".head", u = o + ".out";
+                var inner = L.GetRange(top, bottom - top).Select(l => l.Has(" = phi ") ? X.Sub(l, ", %" + first + @" \]", ", " + h + " ]") : put(put(l, sin, o + ".sin"), cos, o + ".cos")).ToList();
+                var rest = L.Skip(bottom).Select(l => { if (l.Has(" = phi ")) l = X.Sub(l, ", %" + end + @" \]", ", " + u + " ]"); foreach (var v in mean) l = put(l, v.Key, v.Value); return l; }).ToList(); L = L.Take(top).Concat(H).Concat(inner).Concat(E).Concat(rest).ToList();
+            }
+            if (done == 0) throw new No("no soft shadow in it"); return Dxc.Make(head + string.Join("\n", L) + tail);
+        }
+
         // ---- fewer threads that do more each -------------------------------------------------------------------------------------------------------------
         // AMD's driver keeps a whole group on one unit of the card: 1,024 threads leave each 64 registers, whatever a program needs, and the rest goes into the card's memory. So: a
         // quarter or half of the threads, each doing that of K one after the other between the barriers. Nothing that differs from thread to thread may go from one part into the next

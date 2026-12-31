@@ -3338,13 +3338,14 @@ pub fn settings(blake3_hex: &str, base: usize) {
 ///
 /// From Darner's vi_patch (crates/darner-loader/src/vi_patch.rs, GPL-3.0, TrustNo1,
 /// git.gtahub.st/trustno1/Darner, release v2026.12.04.01), one of ZiZc3's VI-Patch effects.
+///
+/// [`aim_vignette_turns`] then changes it while the title runs.
 pub fn aim_vignette(blake3_hex: &str, base: usize) {
-    use larp_game::settings::ScreenEffect;
-    if larp_hle::settings::screen_effect_kept(ScreenEffect::AimVignette) {
-        return;
-    }
+    let kept = larp_hle::settings::screen_effect_kept(larp_game::settings::ScreenEffect::AimVignette);
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
-        tracing::warn!("hook: none for this build (aim and speed vignette): the aim_vignette option does nothing");
+        if !kept {
+            tracing::warn!("hook: none for this build (aim and speed vignette): the aim_vignette option does nothing");
+        }
         return;
     };
     for (rva, bytes) in p.guards {
@@ -3358,26 +3359,33 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
             return;
         }
     }
-    let [aim, fast] = p.jumps();
-    let [(_, a), (_, f)] = p.guards;
-    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
-    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, both guards
-    // compared above, and no title code runs yet; each write is a whole `jne rel8` made a
-    // `jmp rel8` with the same displacement, and the second's failure puts the first back.
-    let done = unsafe {
-        larp_loader::patch(base + aim, &jne(a), &jmp(a)).and_then(|()| {
-            larp_loader::patch(base + fast, &jne(f), &jmp(f)).inspect_err(|_| {
-                let _ = larp_loader::patch(base + aim, &jmp(a), &jne(a));
-            })
-        })
-    };
-    match done {
-        Ok(()) => tracing::info!(
-            "hook: aim and speed vignette left out (aim_vignette): jne -> jmp at title+{aim:#x} and title+{fast:#x}"
-        ),
-        Err(e) => tracing::warn!("hook: aim and speed vignette not left out: {e}"),
+    let _ = AIM_JUMPS.set(p.jumps().map(|at| base + at));
+    if !kept {
+        aim_vignette_turns();
     }
+}
+
+/// The addresses of the two jumps, compared; and whether they are the title's own.
+static AIM_JUMPS: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+static AIM_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Puts the darker vignette in or out as the option says now. Any time: of each jump one byte changes
+/// (`jne` to `jmp` or back), so a thread of the title that is there meets one or the other whole.
+pub fn aim_vignette_turns() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(jumps) = AIM_JUMPS.get() else { return };
+    let kept = larp_hle::settings::screen_effect_kept(larp_game::settings::ScreenEffect::AimVignette);
+    if AIM_KEPT.swap(kept, Relaxed) == kept {
+        return;
+    }
+    let [had, wants]: [[u8; 1]; 2] = if kept { [[0xEB], [0x75]] } else { [[0x75], [0xEB]] };
+    for &at in jumps {
+        // SAFETY: the first byte of a jump of this exact image, compared at the start and again here.
+        if let Err(e) = unsafe { larp_loader::patch(at, &had, &wants) } {
+            tracing::warn!("hook: aim and speed vignette at {at:#x} stays as it is: {e}");
+        }
+    }
+    tracing::info!("hook: aim and speed vignette {}", if kept { "as the title has it" } else { "left out (aim_vignette)" });
 }
 
 const LETTERBOX_SITE: usize = 0x191_4942;
