@@ -7,8 +7,43 @@
   },
   "rdna3": {
     "cards": "RX 7000",
-    "pengvin": "trial",
-    "proof": ""
+    "pengvin": "in use",
+    "proof": {
+      "card": "RX 7900 XTX",
+      "driver": "32.0.32031.5009",
+      "date": "2027-01-01",
+      "renderer": "Radeon native renderer",
+      "conditions": "as ours",
+      "clock": "free",
+      "laps": {
+        "without": 3,
+        "with": 3
+      },
+      "noise_fps": 0.4,
+      "fps": {
+        "without": 49.7,
+        "with": 50.1
+      },
+      "low1": {
+        "without": 22.9,
+        "with": 26.3
+      },
+      "over50": {
+        "without": 6.3,
+        "with": 4.0
+      },
+      "drive": {
+        "minutes": 29,
+        "errors_in_log": 0,
+        "card_lost": false
+      },
+      "person": {
+        "who": "Thiago Hille (thiagohille), PC owner — he drove and looked at both runs",
+        "pictures_by_day": "Run A and Run B looked exactly the same to me. By day, in natural light, everything was very good. In rain too, everything was very good.",
+        "pictures_by_night": "By night also very good: artificial light, interior and exterior. In both runs the screen trepidates at specific spots even with no input, and at night the car headlights change and the intensity of light reflected on signs and on the asphalt varies."
+      },
+      "report": "https://github.com/JonasGMorsch/Vodka-but-my-way/pull/7"
+    }
   },
   "rdna4": {
     "cards": "RX 9000",
