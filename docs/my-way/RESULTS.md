@@ -81,6 +81,27 @@ The card's own memory: 12.8 of 16 GB on 29 December.
 
 **For a PC with 16 GB this is close and not enough yet.** Windows needs some GB as well, so part of it goes to the page file. How that plays is **not measured**: our PC has 64 GB, and some stores are larger there than they would be on yours. What to try: [MEMORY.md](MEMORY.md).
 
+## Another PC: RX 7900 XTX (RDNA3), 31 December 2026
+
+Ryzen 7 9800X3D (16 threads), 32 GB, RX 7900 XTX 24 GB, driver 32.0.32031.5009, Windows 11. Main `47c4f122`, full build with clang, free clock (about 5.16 GHz): **not comparable frame-for-frame with the tables above** — compare only the two sides on this PC. Noise of this PC: **0.4 fps** (`loop.ps1 noise`, the same build four times, 50.0 and 50.0 fps). Conditions as ours throughout (native renderer with a pack made for rdna3 here, FSR 4.1 performance to 3840x2160, XeSS 2x, lap-day).
+
+| same build, 3 laps a side | fps | 1% low | longest ms | frames over 50 ms | processor ms |
+|---|---|---|---|---|---|
+| Radeon native renderer | 49.9 | 27.1 | 85 | 4.3 | 155 |
+| usual renderer | 40.8 | 14.2 | 356 | 6.7 | 213 |
+| native, PengVIn trial (`wide-tiles-pengvin`) | 50.1 | 26.3 | 122 | 4.0 | 156 |
+| native, without (`ours:` above) | 49.7 | 22.9 | 116 | 6.3 | 154 |
+
+The clock differed between the sides of both comparisons (the loop says so itself); the native-against-usual gap is far above the noise, the PengVIn fps difference (+0.4) sits exactly on it, favourable only in the lows. Full tables: [issue #5](https://github.com/JonasGMorsch/Vodka-but-my-way/issues/5).
+
+The 31 December programs by themselves, on this card: with the ten step-6 programs removed from the swap folder (the way [RADEON-NATIVE.md](../improvement-loop/RADEON-NATIVE.md) says to go without them) the same drive read 50.5 real fps against 50.1 with them, 1% low 25.7 against 20.4, processor time identical at 154 ms a frame — a cost of about 0.4 real fps, exactly the noise of this PC, every lap without them at 50.5. On the RX 6800 the whole of 31 December measured 0.35 fps; here the programs alone sit at the same edge. What that buys back in speckles is the person's look, not this table.
+
+Two long flights followed, one start each, the camera flown by VIrage while scripted captures were taken every 10 s: by day, 15 m 28 s from the first to the last log line with **0 ERROR lines and no lost card** (laps at 49.8 to 50.3 fps); by night, 15 m 04 s likewise (47.4 to 48.3 fps). The captures were looked at by the agent that ran them — sampled day and night frames show complete scenes: lit streets, traffic, shadows and signage drawn, nothing missing in the frames looked at. That is an agent's look at screenshots, **not** the picture proof `cards.ps1 accept` needs: the day/night judgement of the person at that PC, and wet asphalt under real rain, are still to come, so RDNA3 stays `trial` in `cards.json` until then.
+
+One dead end worth recording: a VIrage route with `weather = "rain"` flies without an error on 0.7.3 but renders dry and sunny, the same picture as `lap-day`. Wet asphalt was not reached that way.
+
+Also measured there, and **not** adopted: widening two `title_opt` kernels to AVX-512 (runtime-detected, AVX2 fallback) is 22% and 21% faster off-game where the work is large and bit-identical to the title's code, but the loop shows no measurable frame change alone or combined (50.0 against 49.8 fps, processor time identical). Branches and tables: [issue #6](https://github.com/JonasGMorsch/Vodka-but-my-way/issues/6).
+
 ## The processor side: for every card
 
 ![Processor time a frame at 4K and at 1440p](charts/processor.svg)
